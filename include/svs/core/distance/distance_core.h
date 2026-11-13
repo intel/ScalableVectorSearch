@@ -26,7 +26,9 @@
 
 namespace svs::distance {
 
-enum class AVX_AVAILABILITY { NONE, AVX2, AVX512 };
+// Value 3 is reserved for an AVX-512 VNNI level between AVX512 and AMX; renumbering AMX
+// would change the value of every stored or logged enumerator.
+enum class AVX_AVAILABILITY { NONE = 0, AVX2 = 1, AVX512 = 2, AMX = 4 };
 
 constexpr std::array<size_t, 9> supported_dim_list{
     64, 96, 100, 128, 160, 200, 512, 768, svs::Dynamic};

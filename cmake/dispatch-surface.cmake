@@ -82,4 +82,5 @@ set(SVS_SUPPORTED_DIMS 64 96 100 128 160 200 512 768)
 set(SVS_ISA_LEVELS
     "AVX2|haswell|avx2"
     "AVX512|cascadelake|avx512"
+    "AMX|sapphirerapids|amx"
 )
