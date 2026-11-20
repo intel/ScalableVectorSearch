@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -47,6 +48,15 @@ struct IndexVamana : public Index {
         const IDFilterInterface* id_filter,
         const lib::DefaultPredicate& cancel,
         std::atomic<bool>* hit_rate_stopped
+    ) override;
+
+    void search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter
     ) override;
 
     void save(const std::filesystem::path& directory) override {
@@ -102,6 +112,15 @@ struct DynamicIndexVamana : public DynamicIndex {
         const IDFilterInterface* id_filter,
         const lib::DefaultPredicate& cancel,
         std::atomic<bool>* hit_rate_stopped
+    ) override;
+
+    void search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter
     ) override;
 
     void save(const std::filesystem::path& directory) override;
@@ -167,6 +186,8 @@ struct DynamicIndexVamana : public DynamicIndex {
     }
 
   protected:
+    // Samples live IDs from the tracked ID range for filter hit-rate estimation.
+    std::function<size_t()> make_sample_generator() const;
     void track_id_range(std::span<const size_t> ids);
     size_t delete_points_unlocked(std::span<const size_t> ids);
     void compact_unlocked(size_t batchsize);
@@ -187,6 +208,15 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         const IDFilterInterface* id_filter,
         const lib::DefaultPredicate& cancel,
         std::atomic<bool>* hit_rate_stopped
+    ) override;
+
+    void search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter
     ) override;
 
     size_t add_points(
