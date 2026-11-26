@@ -190,6 +190,47 @@ struct SVS_RUNTIME_API GemIndex {
     virtual ~GemIndex();
 };
 
+/// Exact flat MaxSim index: the tier served for GEM segments too small for a graph to pay
+/// for itself. Holds every document's tokens verbatim and scores each query by brute-force
+/// MaxSim (`svs::distance::MaxSim<float>`); no training, no graph, no router.
+struct SVS_RUNTIME_API GemFlatIndex {
+    /// `tokens`/`offsets`: same CSR layout as `GemIndex::build`'s. Copies the tokens into
+    /// an owned fp32 store; `tokens`/`offsets` are not retained past this call.
+    static Status build(
+        GemFlatIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets
+    ) noexcept;
+
+    static Status destroy(GemFlatIndex* index) noexcept;
+
+    /// Scores are `-MaxSim` (smaller is closer), matching `GemIndex`'s native-rerank
+    /// convention. Padding when fewer than `k` results exist: `label = size_t(-1)`,
+    /// `distance = +inf`. Single-threaded per call: the host parallelises across calls.
+    virtual Status search(
+        size_t n_queries,
+        const float* query_tokens,
+        const size_t* query_offsets,
+        size_t k,
+        float* distances,
+        size_t* labels,
+        IDFilter* = nullptr
+    ) const noexcept = 0;
+
+    virtual Status save(std::ostream& out) const noexcept = 0;
+    /// Fails with `INVALID_ARGUMENT` if `in` holds a `GemIndex` stream rather than a
+    /// `GemFlatIndex` one.
+    static Status load(GemFlatIndex** index, std::istream& in) noexcept;
+
+    virtual size_t size() const noexcept = 0; // docs
+    virtual size_t dimensions() const noexcept = 0;
+    virtual size_t get_memory_usage() const noexcept = 0;
+
+    virtual ~GemFlatIndex();
+};
+
 } // SVS_DECLARE_NAMESPACE_VERSION(0)
 } // namespace runtime
 } // namespace svs

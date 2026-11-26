@@ -71,6 +71,7 @@ if (SVS_RUNTIME_ENABLE_GEM)
     )
     list(APPEND SVS_RUNTIME_SOURCES
         src/gem_index_impl.h
+        src/gem_flat_index_impl.h
         src/gem_index.cpp
     )
 else()

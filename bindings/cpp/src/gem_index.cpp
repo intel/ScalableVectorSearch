@@ -16,6 +16,7 @@
 
 #include "svs/runtime/gem_index.h"
 
+#include "gem_flat_index_impl.h"
 #include "gem_index_impl.h"
 #include "svs_runtime_utils.h"
 
@@ -343,6 +344,75 @@ Status GemTrainingData::load(GemTrainingData** training_data, std::istream& in) 
     *training_data = nullptr;
     return runtime_error_wrapper([&] {
         *training_data = new GemTrainingDataManager{GemTrainingDataImpl::load(in)};
+    });
+}
+
+namespace {
+struct GemFlatIndexManager : public GemFlatIndex {
+    std::unique_ptr<GemFlatIndexImpl> impl_;
+
+    explicit GemFlatIndexManager(std::unique_ptr<GemFlatIndexImpl> impl)
+        : impl_{std::move(impl)} {
+        assert(impl_ != nullptr);
+    }
+
+    GemFlatIndexManager(const GemFlatIndexManager&) = delete;
+    GemFlatIndexManager& operator=(const GemFlatIndexManager&) = delete;
+    GemFlatIndexManager(GemFlatIndexManager&&) = default;
+    GemFlatIndexManager& operator=(GemFlatIndexManager&&) = default;
+    ~GemFlatIndexManager() override = default;
+
+    Status search(
+        size_t n_queries,
+        const float* query_tokens,
+        const size_t* query_offsets,
+        size_t k,
+        float* distances,
+        size_t* labels,
+        IDFilter* filter
+    ) const noexcept override {
+        return runtime_error_wrapper([&] {
+            impl_->search(
+                n_queries, query_tokens, query_offsets, k, distances, labels, filter
+            );
+        });
+    }
+
+    Status save(std::ostream& out) const noexcept override {
+        return runtime_error_wrapper([&] { impl_->save(out); });
+    }
+
+    size_t size() const noexcept override { return impl_->size(); }
+    size_t dimensions() const noexcept override { return impl_->dimensions(); }
+    size_t get_memory_usage() const noexcept override { return impl_->get_memory_usage(); }
+};
+} // namespace
+
+GemFlatIndex::~GemFlatIndex() = default;
+
+Status GemFlatIndex::build(
+    GemFlatIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets
+) noexcept {
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        auto impl = std::make_unique<GemFlatIndexImpl>(dim, n_docs, tokens, offsets);
+        *index = new GemFlatIndexManager{std::move(impl)};
+    });
+}
+
+Status GemFlatIndex::destroy(GemFlatIndex* index) noexcept {
+    return runtime_error_wrapper([&] { delete index; });
+}
+
+Status GemFlatIndex::load(GemFlatIndex** index, std::istream& in) noexcept {
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        auto impl = GemFlatIndexImpl::load(in);
+        *index = new GemFlatIndexManager{std::move(impl)};
     });
 }
 

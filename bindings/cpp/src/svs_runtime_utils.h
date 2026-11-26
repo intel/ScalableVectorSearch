@@ -54,9 +54,13 @@ inline bool lvq_leanvec_enabled() { return false; }
 
 #include <algorithm>
 #include <concepts>
+#include <cstdint>
 #include <functional>
+#include <istream>
 #include <memory>
+#include <ostream>
 #include <random>
+#include <span>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -516,6 +520,32 @@ class InjectedThreadPool {
   private:
     ThreadPoolInterface* pool_;
 };
+
+// A vector-set CSR offsets array, written as a length prefix plus the raw uint64_t run,
+// shared by every binding that persists that layout to a stream (GemIndex, GemFlatIndex)
+// so the two cannot drift into incompatible on-disk layouts.
+inline void save_offsets(std::span<const uint64_t> offsets, std::ostream& out) {
+    uint64_t count = offsets.size();
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    out.write(
+        reinterpret_cast<const char*>(offsets.data()),
+        static_cast<std::streamsize>(offsets.size() * sizeof(uint64_t))
+    );
+}
+
+inline std::vector<uint64_t> load_offsets(std::istream& in) {
+    uint64_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), sizeof(count));
+    std::vector<uint64_t> offsets(count);
+    in.read(
+        reinterpret_cast<char*>(offsets.data()),
+        static_cast<std::streamsize>(count * sizeof(uint64_t))
+    );
+    if (!in) {
+        throw StatusException{ErrorCode::RUNTIME_ERROR, "load_offsets: truncated offsets"};
+    }
+    return offsets;
+}
 
 inline svs::threads::ThreadPoolHandle default_threadpool() {
     return svs::threads::ThreadPoolHandle(svs::threads::OMPThreadPool(omp_get_max_threads())
