@@ -34,6 +34,8 @@ using svs::runtime::ErrorCode;
 using svs::runtime::GemBuildParameters;
 using svs::runtime::GemIndex;
 using svs::runtime::GemSearchParameters;
+using svs::runtime::GemTrainingData;
+using svs::runtime::GemTrainingParameters;
 using svs::runtime::IDFilter;
 using svs::runtime::Status;
 
@@ -398,6 +400,213 @@ CATCH_TEST_CASE(
     );
     CATCH_REQUIRE_FALSE(status.ok());
     CATCH_REQUIRE(index == nullptr);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex build from GemTrainingData matches an internal build, same seed and data",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xeeee);
+
+    GemTrainingData* training = nullptr;
+    GemTrainingParameters train_params{};
+    train_params.num_centroids = kNumCentroids;
+    train_params.num_threads = 1;
+    Status status = GemTrainingData::build(
+        &training, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), train_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(training->num_centroids() == kNumCentroids);
+    CATCH_REQUIRE(training->dimensions() == kDim);
+
+    GemIndex* from_training = nullptr;
+    status = GemIndex::build(
+        &from_training,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        training,
+        small_build_params()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    GemIndex* from_internal = nullptr;
+    status = GemIndex::build(
+        &from_internal,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto queries = make_corpus(5, 0xffff);
+    constexpr size_t k = 10;
+    std::vector<float> distances_a(5 * k);
+    std::vector<size_t> labels_a(5 * k);
+    std::vector<float> distances_b(5 * k);
+    std::vector<size_t> labels_b(5 * k);
+    CATCH_REQUIRE(from_training
+                      ->search(
+                          5,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(from_internal
+                      ->search(
+                          5,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemIndex::destroy(from_training);
+    GemIndex::destroy(from_internal);
+    GemTrainingData::destroy(training);
+}
+
+CATCH_TEST_CASE(
+    "GemTrainingData save/load round trip gives an identical build", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1010);
+
+    GemTrainingData* training = nullptr;
+    GemTrainingParameters train_params{};
+    train_params.num_centroids = kNumCentroids;
+    train_params.num_threads = 1;
+    Status status = GemTrainingData::build(
+        &training, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), train_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    status = training->save(buffer);
+    CATCH_REQUIRE(status.ok());
+
+    GemTrainingData* reloaded = nullptr;
+    status = GemTrainingData::load(&reloaded, buffer);
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+    CATCH_REQUIRE(reloaded->num_centroids() == training->num_centroids());
+    CATCH_REQUIRE(reloaded->dimensions() == training->dimensions());
+
+    GemIndex* from_original = nullptr;
+    status = GemIndex::build(
+        &from_original,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        training,
+        small_build_params()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    GemIndex* from_reloaded = nullptr;
+    status = GemIndex::build(
+        &from_reloaded,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        reloaded,
+        small_build_params()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto queries = make_corpus(5, 0x2020);
+    constexpr size_t k = 10;
+    std::vector<float> distances_a(5 * k);
+    std::vector<size_t> labels_a(5 * k);
+    std::vector<float> distances_b(5 * k);
+    std::vector<size_t> labels_b(5 * k);
+    CATCH_REQUIRE(from_original
+                      ->search(
+                          5,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(from_reloaded
+                      ->search(
+                          5,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemIndex::destroy(from_original);
+    GemIndex::destroy(from_reloaded);
+    GemTrainingData::destroy(training);
+    GemTrainingData::destroy(reloaded);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex build from GemTrainingData rejects a dim mismatch or null training_data",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x3030);
+
+    GemTrainingData* training = nullptr;
+    GemTrainingParameters train_params{};
+    train_params.num_centroids = kNumCentroids;
+    train_params.num_threads = 1;
+    Status status = GemTrainingData::build(
+        &training, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), train_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    GemIndex* index = nullptr;
+    status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        static_cast<const GemTrainingData*>(nullptr),
+        small_build_params()
+    );
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+    CATCH_REQUIRE(index == nullptr);
+
+    status = GemIndex::build(
+        &index,
+        kDim + 1,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        training,
+        small_build_params()
+    );
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+    CATCH_REQUIRE(index == nullptr);
+
+    GemTrainingData::destroy(training);
 }
 
 CATCH_TEST_CASE(

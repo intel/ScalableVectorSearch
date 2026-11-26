@@ -93,26 +93,11 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        if (dim == 0) {
-            throw StatusException{ErrorCode::INVALID_ARGUMENT, "dim must be non-zero"};
-        }
-        if (n_docs == 0) {
-            throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
-        }
-
+        validate_build_inputs(dim, n_docs);
         auto build_start = std::chrono::steady_clock::now();
-        auto elapsed_s = [](std::chrono::steady_clock::time_point since) {
-            return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
-                .count();
-        };
 
-        std::vector<uint64_t> offsets64(offsets, offsets + n_docs + 1);
-        size_t total_tokens = static_cast<size_t>(offsets64.back());
-        auto token_view = svs::data::ConstVectorSetView<float>(
-            std::span<const float>(tokens, total_tokens * dim),
-            std::span<const uint64_t>(offsets64),
-            dim
-        );
+        auto offsets64 = make_offsets64(offsets, n_docs);
+        auto token_view = make_token_view(tokens, offsets64, dim);
 
         svs::quantization::gem::CodebookParameters codebook_params{};
         codebook_params.num_centroids = build_params.num_centroids;
@@ -120,114 +105,57 @@ class GemIndexImpl {
 
         auto [quantized, quantize_timings] =
             svs::quantization::gem::quantize_timed(token_view, codebook_params, pool);
-        double train_s =
-            quantize_timings.sample + quantize_timings.train + quantize_timings.normalize;
-        double assign_s = quantize_timings.assign;
-        double ground_s = quantize_timings.ground_table + quantize_timings.coarse;
-        num_centroids_ = quantized.K;
-        fine_centroids_ = quantized.fine_centroids;
-
-        auto entry_start = std::chrono::steady_clock::now();
-        uint32_t entry_point = svs::lib::narrow_cast<uint32_t>(
-            svs::index::vamana::extensions::gem_pooled_entry_point(
-                quantized.ids.view(), *fine_centroids_, pool
-            )
-        );
-        double entry_s = elapsed_s(entry_start);
-
-        auto router_start = std::chrono::steady_clock::now();
-        if (build_params.build_router) {
-            auto built = svs::distance::GemRouter::build(
-                quantized.coarse_of_fine,
-                quantized.num_coarse,
-                quantized.ids.view(),
-                pool,
-                default_search.router_nprobe
-            );
-            router_ = std::make_shared<const svs::distance::GemRouter>(std::move(built));
-        }
-        double router_s = elapsed_s(router_start);
-
-        auto start = build_params.start == GemTransportStart::NorthWest
-                         ? svs::distance::TransportStart::NorthWest
-                         : svs::distance::TransportStart::CheapestRow;
-        svs::distance::QEmd build_distance{
-            quantized.centroid_table,
-            build_params.route_inserts ? router_ : nullptr,
-            start};
-
-        size_t prune_to =
-            build_params.prune_to != 0
-                ? build_params.prune_to
-                : (build_params.graph_max_degree > 4 ? build_params.graph_max_degree - 4
-                                                     : build_params.graph_max_degree);
-        size_t max_pool = build_params.max_candidate_pool_size != 0
-                              ? build_params.max_candidate_pool_size
-                              : 3 * build_params.construction_window_size;
-        svs::index::vamana::VamanaBuildParameters vamana_params{
-            build_params.alpha,
-            build_params.graph_max_degree,
-            build_params.construction_window_size,
-            max_pool,
-            prune_to,
-            false};
-
-        // Explicit allocator argument (rather than build_gem_graph's hugepage default)
-        // deduces its Allocator template parameter to match Graph above.
-        auto graph_start = std::chrono::steady_clock::now();
-        auto [graph, report] = svs::index::vamana::build_gem_graph(
-            quantized.ids,
-            build_distance,
-            vamana_params,
-            pool,
-            entry_point,
-            svs::lib::Allocator<uint32_t>()
-        );
-        (void)report;
-        double graph_s = elapsed_s(graph_start);
-
-        auto tokens_start = std::chrono::steady_clock::now();
-        if (keep_tokens_) {
-            tokens_ = make_fp16_tokens(tokens, offsets64, dim, pool);
-        }
-        double tokens_s = elapsed_s(tokens_start);
-
-        auto assemble_start = std::chrono::steady_clock::now();
-        // The K*K centroid_table (build-only) is dropped here: `quantized` and
-        // `build_distance` (its last owners) go out of scope at the end of this
-        // constructor.
-        Dist serve_distance{fine_centroids_, router_};
-        index_ = std::make_unique<VIndex>(
-            std::move(graph),
-            std::move(quantized.ids),
-            entry_point,
-            std::move(serve_distance),
-            serving_pool()
-        );
-        index_->set_search_parameters(make_vamana_search_parameters(default_search_));
-        double assemble_s = elapsed_s(assemble_start);
-        double total_s = elapsed_s(build_start);
-
-        std::fprintf(
-            stderr,
-            "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
-            "train_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f router_s=%.3f "
-            "graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
+        finish_build(
             n_docs,
-            total_tokens,
-            num_centroids_,
-            pool.size(),
-            train_s,
-            assign_s,
-            ground_s,
-            entry_s,
-            router_s,
-            graph_s,
-            tokens_s,
-            assemble_s,
-            total_s
+            tokens,
+            offsets64,
+            std::move(quantized),
+            quantize_timings,
+            pool,
+            build_params,
+            build_start
         );
-        std::fflush(stderr);
+    }
+
+    // As above, but from a codebook already trained by GemTrainingData: no k-means runs,
+    // so quantize_timings' sample/train/normalize/coarse fields stay at their zero
+    // default and finish_build's train_s is correctly 0 for this path.
+    GemIndexImpl(
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        svs::threads::ThreadPoolHandle& pool,
+        const svs::quantization::gem::PretrainedCodebook& codebook,
+        const GemBuildParameters& build_params,
+        const GemSearchParameters& default_search
+    )
+        : dim_{dim}
+        , default_search_{default_search}
+        , keep_tokens_{build_params.keep_tokens_for_rerank} {
+        validate_build_inputs(dim, n_docs);
+        auto build_start = std::chrono::steady_clock::now();
+
+        auto offsets64 = make_offsets64(offsets, n_docs);
+        auto token_view = make_token_view(tokens, offsets64, dim);
+
+        // Assign/ground-structure parameters only: num_centroids/seed are training
+        // knobs, meaningless once a codebook is already trained.
+        svs::quantization::gem::CodebookParameters codebook_params{};
+
+        auto [quantized, quantize_timings] = svs::quantization::gem::quantize_timed(
+            token_view, codebook, codebook_params, pool
+        );
+        finish_build(
+            n_docs,
+            tokens,
+            offsets64,
+            std::move(quantized),
+            quantize_timings,
+            pool,
+            build_params,
+            build_start
+        );
     }
 
     size_t size() const { return index_->size(); }
@@ -393,6 +321,159 @@ class GemIndexImpl {
     }
 
   private:
+    static void validate_build_inputs(size_t dim, size_t n_docs) {
+        if (dim == 0) {
+            throw StatusException{ErrorCode::INVALID_ARGUMENT, "dim must be non-zero"};
+        }
+        if (n_docs == 0) {
+            throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
+        }
+    }
+
+    static std::vector<uint64_t> make_offsets64(const size_t* offsets, size_t n_docs) {
+        return std::vector<uint64_t>(offsets, offsets + n_docs + 1);
+    }
+
+    static svs::data::ConstVectorSetView<float> make_token_view(
+        const float* tokens, const std::vector<uint64_t>& offsets64, size_t dim
+    ) {
+        size_t total_tokens = static_cast<size_t>(offsets64.back());
+        return svs::data::ConstVectorSetView<float>(
+            std::span<const float>(tokens, total_tokens * dim),
+            std::span<const uint64_t>(offsets64),
+            dim
+        );
+    }
+
+    // Shared tail of both constructors: entry point, router, graph, optional fp16
+    // tokens, and assembly, driven only by `quantized`/`quantize_timings` so the two
+    // constructors differ only in how those are produced (full train vs. a pretrained
+    // codebook).
+    void finish_build(
+        size_t n_docs,
+        const float* tokens,
+        const std::vector<uint64_t>& offsets64,
+        svs::quantization::gem::Quantized quantized,
+        const svs::quantization::gem::QuantizeTimings& quantize_timings,
+        svs::threads::ThreadPoolHandle& pool,
+        const GemBuildParameters& build_params,
+        std::chrono::steady_clock::time_point build_start
+    ) {
+        auto elapsed_s = [](std::chrono::steady_clock::time_point since) {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
+                .count();
+        };
+        size_t total_tokens = static_cast<size_t>(offsets64.back());
+
+        double train_s =
+            quantize_timings.sample + quantize_timings.train + quantize_timings.normalize;
+        double assign_s = quantize_timings.assign;
+        double ground_s = quantize_timings.ground_table + quantize_timings.coarse;
+        num_centroids_ = quantized.K;
+        fine_centroids_ = quantized.fine_centroids;
+
+        auto entry_start = std::chrono::steady_clock::now();
+        uint32_t entry_point = svs::lib::narrow_cast<uint32_t>(
+            svs::index::vamana::extensions::gem_pooled_entry_point(
+                quantized.ids.view(), *fine_centroids_, pool
+            )
+        );
+        double entry_s = elapsed_s(entry_start);
+
+        auto router_start = std::chrono::steady_clock::now();
+        if (build_params.build_router) {
+            auto built = svs::distance::GemRouter::build(
+                quantized.coarse_of_fine,
+                quantized.num_coarse,
+                quantized.ids.view(),
+                pool,
+                default_search_.router_nprobe
+            );
+            router_ = std::make_shared<const svs::distance::GemRouter>(std::move(built));
+        }
+        double router_s = elapsed_s(router_start);
+
+        auto start = build_params.start == GemTransportStart::NorthWest
+                         ? svs::distance::TransportStart::NorthWest
+                         : svs::distance::TransportStart::CheapestRow;
+        svs::distance::QEmd build_distance{
+            quantized.centroid_table,
+            build_params.route_inserts ? router_ : nullptr,
+            start};
+
+        size_t prune_to =
+            build_params.prune_to != 0
+                ? build_params.prune_to
+                : (build_params.graph_max_degree > 4 ? build_params.graph_max_degree - 4
+                                                     : build_params.graph_max_degree);
+        size_t max_pool = build_params.max_candidate_pool_size != 0
+                              ? build_params.max_candidate_pool_size
+                              : 3 * build_params.construction_window_size;
+        svs::index::vamana::VamanaBuildParameters vamana_params{
+            build_params.alpha,
+            build_params.graph_max_degree,
+            build_params.construction_window_size,
+            max_pool,
+            prune_to,
+            false};
+
+        // Explicit allocator argument (rather than build_gem_graph's hugepage default)
+        // deduces its Allocator template parameter to match Graph above.
+        auto graph_start = std::chrono::steady_clock::now();
+        auto [graph, report] = svs::index::vamana::build_gem_graph(
+            quantized.ids,
+            build_distance,
+            vamana_params,
+            pool,
+            entry_point,
+            svs::lib::Allocator<uint32_t>()
+        );
+        (void)report;
+        double graph_s = elapsed_s(graph_start);
+
+        auto tokens_start = std::chrono::steady_clock::now();
+        if (keep_tokens_) {
+            tokens_ = make_fp16_tokens(tokens, offsets64, dim_, pool);
+        }
+        double tokens_s = elapsed_s(tokens_start);
+
+        auto assemble_start = std::chrono::steady_clock::now();
+        // The K*K centroid_table (build-only) is dropped here: `quantized` and
+        // `build_distance` (its last owners) go out of scope at the end of this call.
+        Dist serve_distance{fine_centroids_, router_};
+        index_ = std::make_unique<VIndex>(
+            std::move(graph),
+            std::move(quantized.ids),
+            entry_point,
+            std::move(serve_distance),
+            serving_pool()
+        );
+        index_->set_search_parameters(make_vamana_search_parameters(default_search_));
+        double assemble_s = elapsed_s(assemble_start);
+        double total_s = elapsed_s(build_start);
+
+        std::fprintf(
+            stderr,
+            "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
+            "train_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f router_s=%.3f "
+            "graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
+            n_docs,
+            total_tokens,
+            num_centroids_,
+            pool.size(),
+            train_s,
+            assign_s,
+            ground_s,
+            entry_s,
+            router_s,
+            graph_s,
+            tokens_s,
+            assemble_s,
+            total_s
+        );
+        std::fflush(stderr);
+    }
+
     // A host such as Knowhere loads one index per segment and searches from its own pool; a
     // per-index pool of omp_get_max_threads() workers exhausted threads and memory maps.
     static svs::threads::DefaultThreadPool serving_pool() {
@@ -577,6 +658,77 @@ class GemIndexImpl {
     std::shared_ptr<const svs::distance::GemRouter> router_;
     std::optional<svs::data::VectorSetData<svs::Float16>> tokens_;
     std::unique_ptr<VIndex> index_;
+};
+
+// GemTrainingData's implementation: a PretrainedCodebook plus the token dimension it was
+// trained on (PretrainedCodebook itself has no dim field; centroids.dimensions() serves,
+// but keeping it explicit avoids depending on centroids never becoming empty).
+class GemTrainingDataImpl {
+  public:
+    GemTrainingDataImpl(
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        const GemTrainingParameters& params,
+        svs::threads::ThreadPoolHandle& pool
+    )
+        : dim_{dim} {
+        if (dim == 0) {
+            throw StatusException{ErrorCode::INVALID_ARGUMENT, "dim must be non-zero"};
+        }
+        if (n_docs == 0) {
+            throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
+        }
+
+        std::vector<uint64_t> offsets64(offsets, offsets + n_docs + 1);
+        size_t total_tokens = static_cast<size_t>(offsets64.back());
+        auto token_view = svs::data::ConstVectorSetView<float>(
+            std::span<const float>(tokens, total_tokens * dim),
+            std::span<const uint64_t>(offsets64),
+            dim
+        );
+
+        svs::quantization::gem::CodebookParameters codebook_params{};
+        codebook_params.num_centroids = params.num_centroids;
+        codebook_params.num_sample_passages = params.num_sample_passages;
+        codebook_params.seed = params.seed;
+
+        codebook_ =
+            svs::quantization::gem::pretrain_codebook(token_view, codebook_params, pool);
+    }
+
+    explicit GemTrainingDataImpl(svs::quantization::gem::PretrainedCodebook codebook)
+        : dim_{codebook.centroids.dimensions()}
+        , codebook_{std::move(codebook)} {}
+
+    size_t dimensions() const { return dim_; }
+    size_t num_centroids() const { return codebook_.centroids.size(); }
+    const svs::quantization::gem::PretrainedCodebook& codebook() const { return codebook_; }
+
+    void save(std::ostream& out) const { codebook_.save(out); }
+
+    static GemTrainingDataImpl load(std::istream& in) {
+        return GemTrainingDataImpl{svs::quantization::gem::PretrainedCodebook::load(in)};
+    }
+
+  private:
+    size_t dim_;
+    svs::quantization::gem::PretrainedCodebook codebook_;
+};
+
+struct GemTrainingDataManager : public svs::runtime::GemTrainingData {
+    GemTrainingDataImpl impl_;
+
+    explicit GemTrainingDataManager(GemTrainingDataImpl impl)
+        : impl_{std::move(impl)} {}
+
+    Status save(std::ostream& out) const noexcept override {
+        return runtime_error_wrapper([&] { impl_.save(out); });
+    }
+
+    size_t num_centroids() const noexcept override { return impl_.num_centroids(); }
+    size_t dimensions() const noexcept override { return impl_.dimensions(); }
 };
 
 } // namespace runtime
