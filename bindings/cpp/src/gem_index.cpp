@@ -19,6 +19,8 @@
 #include "gem_index_impl.h"
 #include "svs_runtime_utils.h"
 
+#include <svs/third-party/fmt.h>
+
 #include <cassert>
 #include <memory>
 
@@ -145,6 +147,114 @@ Status GemIndex::build(
     );
 }
 
+namespace {
+// Shared by both GemIndex::build(..., training_data, ...) overloads: validates
+// training_data, then builds from its codebook on the pool `make_pool` produces.
+template <typename PoolFactory>
+Status build_with_training_data(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets,
+    const GemTrainingData* training_data,
+    PoolFactory&& make_pool,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        if (training_data == nullptr) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT, "training_data must not be null"};
+        }
+        if (training_data->dimensions() != dim) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                fmt::format(
+                    "GemIndex::build: training_data has dimensions()={}, does not match "
+                    "dim={}",
+                    training_data->dimensions(),
+                    dim
+                )};
+        }
+        if (build_params.num_centroids != 0 &&
+            build_params.num_centroids != training_data->num_centroids()) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                fmt::format(
+                    "GemIndex::build: build_params.num_centroids={} does not match "
+                    "training_data's num_centroids()={}",
+                    build_params.num_centroids,
+                    training_data->num_centroids()
+                )};
+        }
+
+        auto pool = make_pool();
+        const auto& codebook =
+            static_cast<const GemTrainingDataManager*>(training_data)->impl_.codebook();
+        auto impl = std::make_unique<GemIndexImpl>(
+            dim, n_docs, tokens, offsets, pool, codebook, build_params, default_search
+        );
+        *index = new GemIndexManager{std::move(impl)};
+    });
+}
+} // namespace
+
+Status GemIndex::build(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets,
+    const GemTrainingData* training_data,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    return build_with_training_data(
+        index,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        training_data,
+        [&] {
+            size_t num_threads = build_params.num_threads == 0
+                                     ? static_cast<size_t>(omp_get_max_threads())
+                                     : build_params.num_threads;
+            return svs::threads::ThreadPoolHandle(
+                svs::threads::DefaultThreadPool(num_threads)
+            );
+        },
+        build_params,
+        default_search
+    );
+}
+
+Status GemIndex::build(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets,
+    const GemTrainingData* training_data,
+    ThreadPoolInterface& pool,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    return build_with_training_data(
+        index,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        training_data,
+        [&] { return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool)); },
+        build_params,
+        default_search
+    );
+}
+
 Status GemIndex::destroy(GemIndex* index) noexcept {
     return runtime_error_wrapper([&] { delete index; });
 }
@@ -154,6 +264,85 @@ Status GemIndex::load(GemIndex** index, std::istream& in) noexcept {
     return runtime_error_wrapper([&] {
         auto impl = GemIndexImpl::load(in);
         *index = new GemIndexManager{std::move(impl)};
+    });
+}
+
+GemTrainingData::~GemTrainingData() = default;
+
+namespace {
+template <typename PoolFactory>
+Status build_training_data_with_pool(
+    GemTrainingData** training_data,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets,
+    PoolFactory&& make_pool,
+    const GemTrainingParameters& params
+) noexcept {
+    *training_data = nullptr;
+    return runtime_error_wrapper([&] {
+        auto pool = make_pool();
+        auto impl = GemTrainingDataImpl(dim, n_docs, tokens, offsets, params, pool);
+        *training_data = new GemTrainingDataManager{std::move(impl)};
+    });
+}
+} // namespace
+
+Status GemTrainingData::build(
+    GemTrainingData** training_data,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets,
+    const GemTrainingParameters& params
+) noexcept {
+    return build_training_data_with_pool(
+        training_data,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        [&] {
+            size_t num_threads = params.num_threads == 0
+                                     ? static_cast<size_t>(omp_get_max_threads())
+                                     : params.num_threads;
+            return svs::threads::ThreadPoolHandle(
+                svs::threads::DefaultThreadPool(num_threads)
+            );
+        },
+        params
+    );
+}
+
+Status GemTrainingData::build(
+    GemTrainingData** training_data,
+    size_t dim,
+    size_t n_docs,
+    const float* tokens,
+    const size_t* offsets,
+    ThreadPoolInterface& pool,
+    const GemTrainingParameters& params
+) noexcept {
+    return build_training_data_with_pool(
+        training_data,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        [&] { return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool)); },
+        params
+    );
+}
+
+Status GemTrainingData::destroy(GemTrainingData* training_data) noexcept {
+    return runtime_error_wrapper([&] { delete training_data; });
+}
+
+Status GemTrainingData::load(GemTrainingData** training_data, std::istream& in) noexcept {
+    *training_data = nullptr;
+    return runtime_error_wrapper([&] {
+        *training_data = new GemTrainingDataManager{GemTrainingDataImpl::load(in)};
     });
 }
 

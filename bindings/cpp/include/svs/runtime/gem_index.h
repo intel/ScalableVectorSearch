@@ -26,6 +26,54 @@ namespace svs {
 namespace runtime {
 SVS_DECLARE_NAMESPACE_VERSION(0) {
 
+/// Parameters for `GemTrainingData::build`. `num_centroids`/`num_sample_passages` mirror
+/// `GemBuildParameters`'s fields of the same name: 0 selects the core library's own
+/// default (colbert_num_partitions/colbert_sample_size).
+struct GemTrainingParameters {
+    size_t num_centroids = 0;
+    size_t num_sample_passages = 0;
+    uint32_t seed = 42;
+    size_t num_threads = 0; // 0: omp_get_max_threads(), as GemBuildParameters does
+};
+
+/// A GEM codebook trained once, independent of any index, so `GemIndex::build` can skip
+/// training when given one. Not defined in training.h: that header is built without GEM
+/// (gated by SVS_RUNTIME_ENABLE_GEM, which also requires MKL).
+struct SVS_RUNTIME_API GemTrainingData {
+    virtual ~GemTrainingData();
+
+    /// `tokens`/`offsets`: same CSR layout as `GemIndex::build`'s.
+    static Status build(
+        GemTrainingData** training_data,
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        const GemTrainingParameters& = {}
+    ) noexcept;
+
+    /// As above, but training runs on `pool` and the runtime starts no thread.
+    /// `pool` is borrowed for this call only; `GemTrainingParameters::num_threads` is
+    /// ignored.
+    static Status build(
+        GemTrainingData** training_data,
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        ThreadPoolInterface& pool,
+        const GemTrainingParameters& = {}
+    ) noexcept;
+
+    static Status destroy(GemTrainingData* training_data) noexcept;
+
+    virtual Status save(std::ostream& out) const noexcept = 0;
+    static Status load(GemTrainingData** training_data, std::istream& in) noexcept;
+
+    virtual size_t num_centroids() const noexcept = 0;
+    virtual size_t dimensions() const noexcept = 0;
+};
+
 /// Transport-simplex pivot start `QEmd` uses while building the graph. Both choices find
 /// the same optimum; they differ only in pivot count, not graph quality.
 enum class GemTransportStart { NorthWest, CheapestRow };
@@ -82,6 +130,34 @@ struct SVS_RUNTIME_API GemIndex {
         size_t n_docs,
         const float* tokens,
         const size_t* offsets,
+        ThreadPoolInterface& pool,
+        const GemBuildParameters& = {},
+        const GemSearchParameters& default_search = {}
+    ) noexcept;
+
+    /// As the first build(), but from a codebook already trained by `GemTrainingData`:
+    /// no k-means runs. `training_data` must not be null, its dimensions() must match
+    /// `dim`, and its num_centroids() must match `build_params.num_centroids` unless that
+    /// is 0 (auto); any mismatch returns INVALID_ARGUMENT naming both values.
+    static Status build(
+        GemIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        const GemTrainingData* training_data,
+        const GemBuildParameters& = {},
+        const GemSearchParameters& default_search = {}
+    ) noexcept;
+
+    /// As above, but every build step runs on `pool` and the runtime starts no thread.
+    static Status build(
+        GemIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        const GemTrainingData* training_data,
         ThreadPoolInterface& pool,
         const GemBuildParameters& = {},
         const GemSearchParameters& default_search = {}
