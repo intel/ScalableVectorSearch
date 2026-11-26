@@ -114,34 +114,32 @@ std::pair<TrainedCodebook, QuantizeTimings> train_codebook_timed(
     return {std::move(trained), std::move(timings)};
 }
 
-/// quantize, plus the full QuantizeTimings (train_codebook_timed's phases, then
-/// assign/ground_table/coarse/total). Identical result to quantize on the same input.
+/// quantize's PretrainedCodebook overload, plus timings for assign/ground_table/total.
+/// No k-means runs here, so sample/train/normalize/coarse stay at QuantizeTimings's
+/// zero default.
 template <TokenVectorStore Data, threads::ThreadPool Pool>
-std::pair<Quantized, QuantizeTimings>
-quantize_timed(const Data& tokens, const CodebookParameters& parameters, Pool& threadpool) {
+std::pair<Quantized, QuantizeTimings> quantize_timed(
+    const Data& tokens,
+    const PretrainedCodebook& codebook,
+    const CodebookParameters& parameters,
+    Pool& threadpool
+) {
     auto total_start = std::chrono::steady_clock::now();
+    QuantizeTimings timings;
 
-    auto [trained, timings] = train_codebook_timed(tokens, parameters, threadpool);
+    size_t K = codebook.centroids.size();
 
     auto assign_start = std::chrono::steady_clock::now();
-    auto ids = assign_tokens(tokens, trained.centroids, parameters, threadpool);
+    auto ids = assign_tokens(tokens, codebook.centroids, parameters, threadpool);
     timings.assign =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - assign_start)
             .count();
 
-    size_t K = trained.centroids.size();
-
     // Timed with the pairwise table build; neither has its own QuantizeTimings field.
     auto ground_start = std::chrono::steady_clock::now();
-    auto ground = build_ground_structures(trained.centroids, parameters, threadpool);
+    auto ground = build_ground_structures(codebook.centroids, parameters, threadpool);
     timings.ground_table =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - ground_start)
-            .count();
-
-    auto coarse_start = std::chrono::steady_clock::now();
-    auto coarse = coarse_clusters(trained.centroids, parameters, threadpool);
-    timings.coarse =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - coarse_start)
             .count();
 
     timings.total =
@@ -149,16 +147,51 @@ quantize_timed(const Data& tokens, const CodebookParameters& parameters, Pool& t
             .count();
 
     auto quantized = Quantized{
-        std::move(trained.centroids),
+        codebook.centroids,
         std::move(ground.fine_centroids),
         std::move(ground.centroid_table),
         std::move(ids),
+        codebook.coarse_of_fine,
+        codebook.num_coarse,
+        K,
+        codebook.objective,
+        codebook.num_sampled_passages,
+        codebook.num_training_tokens};
+    return {std::move(quantized), std::move(timings)};
+}
+
+/// quantize, plus the full QuantizeTimings (train_codebook_timed's phases, then
+/// coarse/assign/ground_table/total, the last two via the PretrainedCodebook overload
+/// above). Identical result to quantize on the same input.
+template <TokenVectorStore Data, threads::ThreadPool Pool>
+std::pair<Quantized, QuantizeTimings>
+quantize_timed(const Data& tokens, const CodebookParameters& parameters, Pool& threadpool) {
+    auto total_start = std::chrono::steady_clock::now();
+
+    auto [trained, timings] = train_codebook_timed(tokens, parameters, threadpool);
+
+    auto coarse_start = std::chrono::steady_clock::now();
+    auto coarse = coarse_clusters(trained.centroids, parameters, threadpool);
+    timings.coarse =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - coarse_start)
+            .count();
+
+    PretrainedCodebook codebook{
+        std::move(trained.centroids),
         std::move(coarse.coarse_of_fine),
         coarse.num_coarse,
-        K,
         trained.objective,
         trained.num_sampled_passages,
         trained.num_training_tokens};
+
+    auto [quantized, assign_timings] =
+        quantize_timed(tokens, codebook, parameters, threadpool);
+    timings.assign = assign_timings.assign;
+    timings.ground_table = assign_timings.ground_table;
+    timings.total =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - total_start)
+            .count();
+
     return {std::move(quantized), std::move(timings)};
 }
 
