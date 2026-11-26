@@ -503,30 +503,6 @@ class GemIndexImpl {
         uint8_t has_tokens = 0;
     };
 
-    static void save_offsets(std::span<const uint64_t> offsets, std::ostream& out) {
-        uint64_t count = offsets.size();
-        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
-        out.write(
-            reinterpret_cast<const char*>(offsets.data()),
-            static_cast<std::streamsize>(offsets.size() * sizeof(uint64_t))
-        );
-    }
-
-    static std::vector<uint64_t> load_offsets(std::istream& in) {
-        uint64_t count = 0;
-        in.read(reinterpret_cast<char*>(&count), sizeof(count));
-        std::vector<uint64_t> offsets(count);
-        in.read(
-            reinterpret_cast<char*>(offsets.data()),
-            static_cast<std::streamsize>(count * sizeof(uint64_t))
-        );
-        if (!in) {
-            throw StatusException{
-                ErrorCode::RUNTIME_ERROR, "GemIndex::load: truncated offsets"};
-        }
-        return offsets;
-    }
-
     static svs::index::vamana::VamanaSearchParameters
     make_vamana_search_parameters(const GemSearchParameters& sp) {
         size_t window = std::max(sp.search_window_size, size_t{1});

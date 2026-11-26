@@ -19,8 +19,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
@@ -32,6 +35,7 @@ namespace {
 
 using svs::runtime::ErrorCode;
 using svs::runtime::GemBuildParameters;
+using svs::runtime::GemFlatIndex;
 using svs::runtime::GemIndex;
 using svs::runtime::GemSearchParameters;
 using svs::runtime::GemTrainingData;
@@ -66,6 +70,73 @@ TokenCorpus make_corpus(size_t n_docs, unsigned int seed) {
         }
     }
     return corpus;
+}
+
+// Plain fp32 loops, independent of svs::distance::MaxSim, so the reference does not share
+// a bug with the code under test. `-MaxSim`, matching GemFlatIndex's "smaller is closer".
+float reference_maxsim_distance(
+    const float* query, size_t q_card, const float* doc, size_t d_card, size_t dim
+) {
+    if (d_card == 0) {
+        return -std::numeric_limits<float>::infinity();
+    }
+    double total = 0.0;
+    for (size_t i = 0; i < q_card; ++i) {
+        float best = -std::numeric_limits<float>::infinity();
+        for (size_t j = 0; j < d_card; ++j) {
+            float dot = 0.0F;
+            for (size_t d = 0; d < dim; ++d) {
+                dot += query[i * dim + d] * doc[j * dim + d];
+            }
+            best = std::max(best, dot);
+        }
+        total += best;
+    }
+    return -static_cast<float>(total);
+}
+
+// Brute-force top-k reference over `corpus`, skipping any id `filter` excludes.
+struct RefResult {
+    std::vector<size_t> labels;
+    std::vector<float> distances;
+};
+
+RefResult reference_topk(
+    const TokenCorpus& corpus,
+    const float* query,
+    size_t q_card,
+    size_t dim,
+    size_t k,
+    const std::function<bool(size_t)>& filter
+) {
+    size_t n_docs = corpus.offsets.size() - 1;
+    std::vector<std::pair<float, size_t>> scored;
+    for (size_t doc = 0; doc < n_docs; ++doc) {
+        if (!filter(doc)) {
+            continue;
+        }
+        size_t begin = corpus.offsets[doc];
+        size_t d_card = corpus.offsets[doc + 1] - begin;
+        float dist = reference_maxsim_distance(
+            query, q_card, corpus.tokens.data() + begin * dim, d_card, dim
+        );
+        scored.push_back({dist, doc});
+    }
+    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+
+    RefResult result;
+    size_t count = std::min(scored.size(), k);
+    for (size_t i = 0; i < count; ++i) {
+        result.distances.push_back(scored[i].first);
+        result.labels.push_back(scored[i].second);
+    }
+    for (size_t i = count; i < k; ++i) {
+        result.distances.push_back(std::numeric_limits<float>::infinity());
+        result.labels.push_back(static_cast<size_t>(-1));
+    }
+    return result;
 }
 
 GemBuildParameters small_build_params(bool keep_tokens = false) {
@@ -629,4 +700,222 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE_FALSE(status.ok());
     CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
     CATCH_REQUIRE(index == nullptr);
+}
+
+namespace {
+constexpr size_t kFlatNumDocs = 40;
+
+// Tight enough that a real mismatch (wrong id, wrong sign) fails, loose enough to absorb
+// summation-order differences between svs::distance::MaxSim's kernel and the plain loops
+// above.
+void require_close(float actual, float expected) {
+    CATCH_REQUIRE(std::abs(actual - expected) < 1e-3F);
+}
+} // namespace
+
+CATCH_TEST_CASE("GemFlatIndex search returns the exact MaxSim top-k", "[runtime][gem]") {
+    auto corpus = make_corpus(kFlatNumDocs, 0x1111);
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index, kDim, kFlatNumDocs, corpus.tokens.data(), corpus.offsets.data()
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+    CATCH_REQUIRE(index->size() == kFlatNumDocs);
+    CATCH_REQUIRE(index->dimensions() == kDim);
+    CATCH_REQUIRE(index->get_memory_usage() > 0);
+
+    auto queries = make_corpus(3, 0x2222);
+    constexpr size_t k = 5;
+    std::vector<float> distances(3 * k);
+    std::vector<size_t> labels(3 * k);
+    status = index->search(
+        3, queries.tokens.data(), queries.offsets.data(), k, distances.data(), labels.data()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    for (size_t q = 0; q < 3; ++q) {
+        size_t q_begin = queries.offsets[q];
+        size_t q_card = queries.offsets[q + 1] - q_begin;
+        auto ref = reference_topk(
+            corpus,
+            queries.tokens.data() + q_begin * kDim,
+            q_card,
+            kDim,
+            k,
+            [](size_t) { return true; }
+        );
+        for (size_t i = 0; i < k; ++i) {
+            CATCH_REQUIRE(labels[q * k + i] == ref.labels[i]);
+            require_close(distances[q * k + i], ref.distances[i]);
+        }
+    }
+
+    GemFlatIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("GemFlatIndex pads when k exceeds the document count", "[runtime][gem]") {
+    auto corpus = make_corpus(kFlatNumDocs, 0x3333);
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index, kDim, kFlatNumDocs, corpus.tokens.data(), corpus.offsets.data()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto queries = make_corpus(1, 0x4444);
+    size_t k = kFlatNumDocs + 10;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    status = index->search(
+        1, queries.tokens.data(), queries.offsets.data(), k, distances.data(), labels.data()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    for (size_t i = 0; i < kFlatNumDocs; ++i) {
+        CATCH_REQUIRE(labels[i] != static_cast<size_t>(-1));
+    }
+    for (size_t i = kFlatNumDocs; i < k; ++i) {
+        CATCH_REQUIRE(labels[i] == static_cast<size_t>(-1));
+        CATCH_REQUIRE(distances[i] == std::numeric_limits<float>::infinity());
+    }
+
+    GemFlatIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("GemFlatIndex search respects an IDFilter", "[runtime][gem]") {
+    auto corpus = make_corpus(kFlatNumDocs, 0x5555);
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index, kDim, kFlatNumDocs, corpus.tokens.data(), corpus.offsets.data()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    ExcludeFilter filter;
+    for (size_t id = 0; id < kFlatNumDocs; ++id) {
+        if (id % 2 == 0) {
+            filter.excluded.insert(id);
+        }
+    }
+
+    auto queries = make_corpus(1, 0x6666);
+    constexpr size_t k = 5;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    status = index->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &filter
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto ref = reference_topk(
+        corpus,
+        queries.tokens.data(),
+        queries.offsets[1] - queries.offsets[0],
+        kDim,
+        k,
+        [&](size_t id) { return filter.is_member(id); }
+    );
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(labels[i] == ref.labels[i]);
+        if (labels[i] != static_cast<size_t>(-1)) {
+            CATCH_REQUIRE(filter.excluded.count(labels[i]) == 0);
+            require_close(distances[i], ref.distances[i]);
+        }
+    }
+
+    GemFlatIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex save/load round trip gives identical results", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x7777);
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index, kDim, kFlatNumDocs, corpus.tokens.data(), corpus.offsets.data()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    status = index->save(buffer);
+    CATCH_REQUIRE(status.ok());
+
+    GemFlatIndex* reloaded = nullptr;
+    status = GemFlatIndex::load(&reloaded, buffer);
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+    CATCH_REQUIRE(reloaded->size() == index->size());
+    CATCH_REQUIRE(reloaded->dimensions() == index->dimensions());
+
+    auto queries = make_corpus(3, 0x8888);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data()
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemFlatIndex::destroy(index);
+    GemFlatIndex::destroy(reloaded);
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex::load rejects a GemIndex stream with a clear error", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x9090);
+
+    GemIndex* gem_index = nullptr;
+    Status status = GemIndex::build(
+        &gem_index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    status = gem_index->save(buffer);
+    CATCH_REQUIRE(status.ok());
+
+    GemFlatIndex* flat_index = nullptr;
+    status = GemFlatIndex::load(&flat_index, buffer);
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(flat_index == nullptr);
+
+    GemIndex::destroy(gem_index);
 }
