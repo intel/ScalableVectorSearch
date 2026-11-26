@@ -54,9 +54,12 @@ endif()
 
 add_executable(svs_runtime_test ${TEST_SOURCES})
 
-# Link with the runtime library
+# Link with the runtime library. svs::svs is linked directly (not just transitively
+# through svs_runtime, which links it PRIVATE) so the GEM test can build a legacy fp16
+# token stream with the core library's own save_to_stream/SimpleData<Float16>.
 target_link_libraries(svs_runtime_test PRIVATE
     svs_runtime
+    svs::svs
     Catch2::Catch2WithMain
 )
 
