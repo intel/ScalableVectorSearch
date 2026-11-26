@@ -41,8 +41,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <istream>
 #include <limits>
 #include <memory>
+#include <ostream>
 #include <random>
 #include <type_traits>
 #include <utility>
@@ -122,6 +124,8 @@ struct CodebookParameters {
     uint32_t seed = 42;
     double heldout_fraction = 0.05;
     size_t heldout_cap = 50'000;
+    /// Passages sampled for training; 0 selects colbert_sample_size(num_passages).
+    size_t num_sample_passages = 0;
     /// Number of coarse clusters. 0 selects max(1, num_centroids * 5 / 32).
     size_t num_coarse = 0;
     size_t coarse_iterations = 4;
@@ -414,7 +418,16 @@ SampledTrainingTokens sample_training_tokens(
         );
     }
 
-    size_t sample_size = colbert_sample_size(num_passages);
+    size_t sample_size = parameters.num_sample_passages == 0
+                             ? colbert_sample_size(num_passages)
+                             : parameters.num_sample_passages;
+    if (sample_size > num_passages) {
+        throw ANNEXCEPTION(
+            "sample_training_tokens: num_sample_passages={} exceeds the passage count {}",
+            sample_size,
+            num_passages
+        );
+    }
 
     std::vector<size_t> passage_ids(sample_size);
     svs::kmeans::generate_unique_ids(passage_ids, num_passages, rng);
@@ -798,6 +811,114 @@ CoarseClusters coarse_clusters(
     return CoarseClusters{std::move(coarse_of_fine), num_coarse};
 }
 
+/// A codebook trained once and reusable across builds: normalized fp32 fine centroids
+/// plus their coarse clustering, so a build from this runs no k-means at all.
+struct PretrainedCodebook {
+    svs::data::SimpleData<float> centroids;
+    std::vector<uint32_t> coarse_of_fine;
+    size_t num_coarse = 0;
+    double objective = 0.0;
+    size_t num_sampled_passages = 0;
+    size_t num_training_tokens = 0;
+
+    // Fixed-size header, then the raw coarse_of_fine array, then centroids via the
+    // library's own stream serialization; mirrors GemRouter::save's stream layout.
+    void save(std::ostream& out) const {
+        struct Header {
+            uint64_t num_coarse;
+            double objective;
+            uint64_t num_sampled_passages;
+            uint64_t num_training_tokens;
+            uint64_t coarse_count;
+        };
+        Header header{
+            num_coarse,
+            objective,
+            num_sampled_passages,
+            num_training_tokens,
+            coarse_of_fine.size()};
+        out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        out.write(
+            reinterpret_cast<const char*>(coarse_of_fine.data()),
+            static_cast<std::streamsize>(coarse_of_fine.size() * sizeof(uint32_t))
+        );
+        svs::lib::save_to_stream(centroids, out);
+        if (!out) {
+            throw ANNEXCEPTION("PretrainedCodebook::save: short write to stream");
+        }
+    }
+
+    static PretrainedCodebook load(std::istream& in) {
+        struct Header {
+            uint64_t num_coarse;
+            double objective;
+            uint64_t num_sampled_passages;
+            uint64_t num_training_tokens;
+            uint64_t coarse_count;
+        };
+        Header header{};
+        in.read(reinterpret_cast<char*>(&header), sizeof(header));
+        if (!in) {
+            throw ANNEXCEPTION("PretrainedCodebook::load: stream too short for a header");
+        }
+
+        std::vector<uint32_t> coarse_of_fine(header.coarse_count);
+        in.read(
+            reinterpret_cast<char*>(coarse_of_fine.data()),
+            static_cast<std::streamsize>(header.coarse_count * sizeof(uint32_t))
+        );
+        if (!in) {
+            throw ANNEXCEPTION("PretrainedCodebook::load: stream truncated before centroids"
+            );
+        }
+
+        auto centroids = svs::lib::load_from_stream<svs::data::SimpleData<float>>(in);
+        size_t K = centroids.size();
+        if (coarse_of_fine.size() != K) {
+            throw ANNEXCEPTION(
+                "PretrainedCodebook::load: coarse_of_fine has {} entries, expected K={}",
+                coarse_of_fine.size(),
+                K
+            );
+        }
+        for (auto id : coarse_of_fine) {
+            if (id >= header.num_coarse) {
+                throw ANNEXCEPTION(
+                    "PretrainedCodebook::load: coarse id {} is out of range for "
+                    "num_coarse={}",
+                    id,
+                    header.num_coarse
+                );
+            }
+        }
+
+        return PretrainedCodebook{
+            std::move(centroids),
+            std::move(coarse_of_fine),
+            header.num_coarse,
+            header.objective,
+            header.num_sampled_passages,
+            header.num_training_tokens};
+    }
+};
+
+/// Composes train_codebook and coarse_clusters: trains a codebook once so it can be
+/// reused, saved, or loaded without any later build running k-means again.
+template <TokenVectorStore Data, threads::ThreadPool Pool>
+PretrainedCodebook pretrain_codebook(
+    const Data& tokens, const CodebookParameters& parameters, Pool& threadpool
+) {
+    auto trained = train_codebook(tokens, parameters, threadpool);
+    auto coarse = coarse_clusters(trained.centroids, parameters, threadpool);
+    return PretrainedCodebook{
+        std::move(trained.centroids),
+        std::move(coarse.coarse_of_fine),
+        coarse.num_coarse,
+        trained.objective,
+        trained.num_sampled_passages,
+        trained.num_training_tokens};
+}
+
 /// build_ground_structures's output: the bf16 FineCentroids and pairwise CentroidTable
 /// GEM's distances need, built from the same trained centroids.
 struct GroundStructures {
@@ -852,29 +973,39 @@ struct Quantized {
     size_t num_training_tokens = 0;
 };
 
-/// Composes train_codebook, assign_tokens, build_ground_structures and coarse_clusters:
-/// the pipeline a caller wanting plain results (no phase timing) runs end to end.
+/// Assigns tokens against an already-trained codebook and builds the ground structures:
+/// no k-means runs here, so this is the pipeline a build from a PretrainedCodebook uses.
 template <TokenVectorStore Data, threads::ThreadPool Pool>
-Quantized
-quantize(const Data& tokens, const CodebookParameters& parameters, Pool& threadpool) {
-    auto trained = train_codebook(tokens, parameters, threadpool);
-    auto ids = assign_tokens(tokens, trained.centroids, parameters, threadpool);
-
-    size_t K = trained.centroids.size();
-    auto ground = build_ground_structures(trained.centroids, parameters, threadpool);
-    auto coarse = coarse_clusters(trained.centroids, parameters, threadpool);
+Quantized quantize(
+    const Data& tokens,
+    const PretrainedCodebook& codebook,
+    const CodebookParameters& parameters,
+    Pool& threadpool
+) {
+    size_t K = codebook.centroids.size();
+    auto ids = assign_tokens(tokens, codebook.centroids, parameters, threadpool);
+    auto ground = build_ground_structures(codebook.centroids, parameters, threadpool);
 
     return Quantized{
-        std::move(trained.centroids),
+        codebook.centroids,
         std::move(ground.fine_centroids),
         std::move(ground.centroid_table),
         std::move(ids),
-        std::move(coarse.coarse_of_fine),
-        coarse.num_coarse,
+        codebook.coarse_of_fine,
+        codebook.num_coarse,
         K,
-        trained.objective,
-        trained.num_sampled_passages,
-        trained.num_training_tokens};
+        codebook.objective,
+        codebook.num_sampled_passages,
+        codebook.num_training_tokens};
+}
+
+/// Composes pretrain_codebook and the PretrainedCodebook overload above: the pipeline a
+/// caller wanting plain results (no phase timing, no codebook reuse) runs end to end.
+template <TokenVectorStore Data, threads::ThreadPool Pool>
+Quantized
+quantize(const Data& tokens, const CodebookParameters& parameters, Pool& threadpool) {
+    auto codebook = pretrain_codebook(tokens, parameters, threadpool);
+    return quantize(tokens, codebook, parameters, threadpool);
 }
 
 } // namespace svs::quantization::gem

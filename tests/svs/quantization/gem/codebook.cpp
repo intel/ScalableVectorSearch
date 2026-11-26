@@ -33,6 +33,7 @@
 #include <limits>
 #include <random>
 #include <span>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -374,6 +375,82 @@ CATCH_TEST_CASE("GEM Codebook - quantize pipeline", "[quantization][gem]") {
         CATCH_REQUIRE(timings.assign >= 0.0);
         CATCH_REQUIRE(timings.ground_table >= 0.0);
         CATCH_REQUIRE(timings.coarse >= 0.0);
+    }
+
+    CATCH_SECTION(
+        "quantize(tokens, pretrain_codebook(tokens, ...), ...) equals quantize(tokens, "
+        "...)"
+    ) {
+        auto codebook = gem::pretrain_codebook(corpus, parameters, threadpool);
+        auto from_pretrained = gem::quantize(corpus, codebook, parameters, threadpool);
+
+        CATCH_REQUIRE(from_pretrained.K == result.K);
+        CATCH_REQUIRE(from_pretrained.num_coarse == result.num_coarse);
+        CATCH_REQUIRE(from_pretrained.coarse_of_fine == result.coarse_of_fine);
+        CATCH_REQUIRE(flatten_ids(from_pretrained.ids) == flatten_ids(result.ids));
+        for (size_t i = 0; i < from_pretrained.centroids.size(); ++i) {
+            auto a = from_pretrained.centroids.get_datum(i);
+            auto b = result.centroids.get_datum(i);
+            for (size_t d = 0; d < a.size(); ++d) {
+                CATCH_REQUIRE(a[d] == b[d]);
+            }
+        }
+    }
+}
+
+CATCH_TEST_CASE("GEM Codebook - num_sample_passages", "[quantization][gem]") {
+    constexpr size_t DIM = 16;
+    constexpr size_t NUM_PASSAGES = 100;
+    auto centers = make_random_centers(16, DIM, 0x9999);
+    auto corpus = make_clustered_corpus(
+        centers, 16, DIM, std::vector<size_t>(NUM_PASSAGES, 2), 0x1357, 0.1F
+    );
+    auto threadpool = svs::threads::as_threadpool(2);
+
+    CATCH_SECTION("an explicit value is honored and reported back") {
+        gem::CodebookParameters parameters;
+        parameters.num_sample_passages = 40;
+        auto trained = gem::train_codebook(corpus, parameters, threadpool);
+        CATCH_REQUIRE(trained.num_sampled_passages == 40);
+    }
+
+    CATCH_SECTION("a value above the passage count throws") {
+        gem::CodebookParameters parameters;
+        parameters.num_sample_passages = NUM_PASSAGES + 1;
+        CATCH_REQUIRE_THROWS(gem::train_codebook(corpus, parameters, threadpool));
+    }
+}
+
+CATCH_TEST_CASE(
+    "GEM Codebook - PretrainedCodebook save/load round trip", "[quantization][gem]"
+) {
+    constexpr size_t DIM = 16;
+    constexpr size_t NUM_PASSAGES = 100;
+    auto centers = make_random_centers(16, DIM, 0x9999);
+    auto corpus = make_clustered_corpus(
+        centers, 16, DIM, std::vector<size_t>(NUM_PASSAGES, 2), 0x1357, 0.1F
+    );
+    gem::CodebookParameters parameters;
+    auto threadpool = svs::threads::as_threadpool(2);
+    auto codebook = gem::pretrain_codebook(corpus, parameters, threadpool);
+
+    std::stringstream buffer;
+    codebook.save(buffer);
+    auto reloaded = gem::PretrainedCodebook::load(buffer);
+
+    CATCH_REQUIRE(reloaded.num_coarse == codebook.num_coarse);
+    CATCH_REQUIRE(reloaded.objective == codebook.objective);
+    CATCH_REQUIRE(reloaded.num_sampled_passages == codebook.num_sampled_passages);
+    CATCH_REQUIRE(reloaded.num_training_tokens == codebook.num_training_tokens);
+    CATCH_REQUIRE(reloaded.coarse_of_fine == codebook.coarse_of_fine);
+    CATCH_REQUIRE(reloaded.centroids.size() == codebook.centroids.size());
+    CATCH_REQUIRE(reloaded.centroids.dimensions() == codebook.centroids.dimensions());
+    for (size_t i = 0; i < codebook.centroids.size(); ++i) {
+        auto a = codebook.centroids.get_datum(i);
+        auto b = reloaded.centroids.get_datum(i);
+        for (size_t d = 0; d < a.size(); ++d) {
+            CATCH_REQUIRE(a[d] == b[d]);
+        }
     }
 }
 
