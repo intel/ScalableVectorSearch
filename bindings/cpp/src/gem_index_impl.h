@@ -170,7 +170,7 @@ class GemIndexImpl {
         }
         if (tokens_) {
             total +=
-                tokens_->tokens().size() * tokens_->dimensions() * sizeof(svs::Float16);
+                tokens_->tokens().size() * tokens_->dimensions() * sizeof(svs::BFloat16);
         }
         return total;
     }
@@ -232,7 +232,8 @@ class GemIndexImpl {
         header.default_search_window = default_search_.search_window_size;
         header.default_router_nprobe = default_search_.router_nprobe;
         header.has_router = router_ ? 1 : 0;
-        header.has_tokens = keep_tokens_ ? 1 : 0;
+        header.has_tokens =
+            keep_tokens_ ? 2 : 0; // 2: bf16 tokens; 1 is the legacy fp16 layout
         out.write(reinterpret_cast<const char*>(&header), sizeof(header));
 
         const IdSets& ids = index_->view_data();
@@ -287,12 +288,25 @@ class GemIndexImpl {
             );
         }
 
-        std::optional<svs::data::VectorSetData<svs::Float16>> tokens;
-        if (header.has_tokens != 0) {
+        std::optional<svs::data::VectorSetData<svs::BFloat16>> tokens;
+        if (header.has_tokens == 2) {
             auto token_matrix =
-                svs::lib::load_from_stream<svs::data::SimpleData<svs::Float16>>(in);
+                svs::lib::load_from_stream<svs::data::SimpleData<svs::BFloat16>>(in);
             auto token_offsets = load_offsets(in);
             tokens.emplace(std::move(token_matrix), std::move(token_offsets));
+        } else if (header.has_tokens == 1) {
+            // Legacy fp16 stream: convert once at load so native_rerank always sees bf16.
+            auto fp16_matrix =
+                svs::lib::load_from_stream<svs::data::SimpleData<svs::Float16>>(in);
+            auto token_offsets = load_offsets(in);
+            tokens.emplace(bf16_from_fp16(fp16_matrix), std::move(token_offsets));
+        } else if (header.has_tokens != 0) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR,
+                fmt::format(
+                    "GemIndex::load: unknown has_tokens value {}",
+                    static_cast<unsigned>(header.has_tokens)
+                )};
         }
 
         auto result = std::make_unique<GemIndexImpl>(PrivateLoadTag{});
@@ -433,7 +447,7 @@ class GemIndexImpl {
 
         auto tokens_start = std::chrono::steady_clock::now();
         if (keep_tokens_) {
-            tokens_ = make_fp16_tokens(tokens, offsets64, dim_, pool);
+            tokens_ = make_bf16_tokens(tokens, offsets64, dim_, pool);
         }
         double tokens_s = elapsed_s(tokens_start);
 
@@ -511,25 +525,38 @@ class GemIndexImpl {
 
     // The flat input buffer is already laid out exactly as the CSR token matrix wants it
     // (same order, same row width), so this is a per-element cast, not a per-document copy.
-    static svs::data::VectorSetData<svs::Float16> make_fp16_tokens(
+    static svs::data::VectorSetData<svs::BFloat16> make_bf16_tokens(
         const float* tokens,
         const std::vector<uint64_t>& offsets64,
         size_t dim,
         svs::threads::ThreadPoolHandle& pool
     ) {
         size_t total = static_cast<size_t>(offsets64.back());
-        auto matrix = svs::data::SimpleData<svs::Float16>(total, dim);
-        svs::Float16* dst = matrix.data();
+        auto matrix = svs::data::SimpleData<svs::BFloat16>(total, dim);
+        svs::BFloat16* dst = matrix.data();
         svs::threads::parallel_for(
             pool,
             svs::threads::StaticPartition{total * dim},
             [&](const auto& range, uint64_t /*tid*/) {
                 for (size_t i : range) {
-                    dst[i] = svs::Float16(tokens[i]);
+                    dst[i] = svs::BFloat16(tokens[i]);
                 }
             }
         );
-        return svs::data::VectorSetData<svs::Float16>(std::move(matrix), offsets64);
+        return svs::data::VectorSetData<svs::BFloat16>(std::move(matrix), offsets64);
+    }
+
+    // Legacy load path only: converts a fp16 token matrix saved by has_tokens=1 streams
+    // once, so native_rerank always runs the bf16 kernel regardless of on-disk vintage.
+    static svs::data::SimpleData<svs::BFloat16>
+    bf16_from_fp16(const svs::data::SimpleData<svs::Float16>& fp16) {
+        auto matrix = svs::data::SimpleData<svs::BFloat16>(fp16.size(), fp16.dimensions());
+        svs::BFloat16* dst = matrix.data();
+        const svs::Float16* src = fp16.data();
+        for (size_t i = 0, n = fp16.size() * fp16.dimensions(); i < n; ++i) {
+            dst[i] = svs::BFloat16(static_cast<float>(src[i]));
+        }
+        return matrix;
     }
 
     // Upcasts the bf16 fine centroids this index already holds, rather than keeping a
@@ -550,9 +577,9 @@ class GemIndexImpl {
     // One query's qCH search plus, with a filter, growing the window until `k` filtered
     // matches are found or the whole index has been scanned; with native_rerank, every
     // surviving candidate in the final window is rescored by exact MaxSim over the kept
-    // fp16 tokens and re-sorted, matching the design note's "exact MaxSim over the search
-    // buffer". The sign is flipped (-score) to keep this API's "smaller is closer"
-    // contract for every search, routed or reranked.
+    // bf16 tokens (AMX kernel) and re-sorted, matching the design note's "exact MaxSim
+    // over the search buffer". The sign is flipped (-score) to keep this API's "smaller is
+    // closer" contract for every search, routed or reranked.
     void run_one_query(
         const svs::data::ConstVectorSet<float>& query,
         VIndex::scratchspace_type& scratch,
@@ -600,7 +627,7 @@ class GemIndexImpl {
         }
 
         if (sp.native_rerank) {
-            svs::distance::MaxSim<svs::Float16> maxsim{};
+            svs::distance::MaxSim<svs::BFloat16> maxsim{};
             maxsim.fix_argument(query);
             for (auto& candidate : picked) {
                 auto doc = tokens_->get_datum(candidate.id);
@@ -632,7 +659,7 @@ class GemIndexImpl {
     bool keep_tokens_ = false;
     std::shared_ptr<const svs::distance::FineCentroids> fine_centroids_;
     std::shared_ptr<const svs::distance::GemRouter> router_;
-    std::optional<svs::data::VectorSetData<svs::Float16>> tokens_;
+    std::optional<svs::data::VectorSetData<svs::BFloat16>> tokens_;
     std::unique_ptr<VIndex> index_;
 };
 

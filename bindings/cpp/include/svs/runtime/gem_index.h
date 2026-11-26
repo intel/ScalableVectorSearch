@@ -93,7 +93,8 @@ struct GemBuildParameters {
     bool route_inserts = false; // route graph inserts too (GEM-style); off keeps the
                                 // reference graph
     uint32_t seed = 42;
-    bool keep_tokens_for_rerank = false; // opt-in: keeps fp16 tokens for native re-rank
+    bool keep_tokens_for_rerank =
+        false;              // opt-in: keeps bf16 tokens for the AMX MaxSim re-rank
     size_t num_threads = 0; // 0: omp_get_max_threads(), as the IVF runtime does
 };
 

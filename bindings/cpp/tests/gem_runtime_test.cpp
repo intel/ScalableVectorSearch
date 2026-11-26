@@ -19,8 +19,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+// Only used to hand-build a pre-bf16 (has_tokens=1) stream for the legacy-load regression
+// test below; GemIndex's own save/load path never names these core types directly.
+#include <svs/core/data/simple.h>
+#include <svs/lib/float16.h>
+#include <svs/lib/saveload.h>
+
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -408,6 +415,292 @@ CATCH_TEST_CASE("GemIndex native_rerank works when tokens are kept", "[runtime][
     CATCH_REQUIRE(labels[0] < kNumDocs);
 
     GemIndex::destroy(index);
+}
+
+namespace {
+
+// bf16 has an 8-bit mantissa, so a value's relative rounding error is at most 2^-8; both
+// the query and the kept documents are rounded to bf16 before the dot product, so the
+// score (a sum of up to 12 per-token dot products, kDim-wide) carries roughly twice that
+// relative error times the summation length. 5% of the magnitude (floor 0.5, since scores
+// near zero would otherwise get an unreasonably tight bound) covers that with margin while
+// still catching a wrong-sign or wrong-id bug, which is off by a large multiple of this.
+void require_close_bf16(float actual, float expected) {
+    float tol = std::max(0.5F, std::abs(expected) * 0.05F);
+    CATCH_REQUIRE(std::abs(actual - expected) < tol);
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "GemIndex native_rerank matches the fp32 MaxSim reference within bf16 tolerance",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xabcd);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true)
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto queries = make_corpus(1, 0xabce);
+    // k == kNumDocs with the default (1000) search window makes the ANN candidate set
+    // effectively exhaustive, so this checks the rerank itself rather than ANN recall.
+    constexpr size_t k = kNumDocs;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    status = index->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &search_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    // Every returned candidate's bf16 rerank score matches the fp32 reference for the
+    // same document. Order is checked only over the top 10: with 300 candidates the tail
+    // has many near-tied true distances (unrelated random documents score alike), where
+    // bf16 rounding legitimately swaps neighbors; the top of a well-mixed random corpus
+    // has wider gaps and is where a real top-k consumer would notice reordering.
+    constexpr size_t kOrderCheck = 10;
+    std::vector<float> reference_for_returned(k);
+    for (size_t i = 0; i < k; ++i) {
+        size_t label = labels[i];
+        CATCH_REQUIRE(label < kNumDocs);
+        size_t begin = corpus.offsets[label];
+        size_t d_card = corpus.offsets[label + 1] - begin;
+        reference_for_returned[i] = reference_maxsim_distance(
+            queries.tokens.data(),
+            queries.offsets[1] - queries.offsets[0],
+            corpus.tokens.data() + begin * kDim,
+            d_card,
+            kDim
+        );
+        require_close_bf16(distances[i], reference_for_returned[i]);
+    }
+    CATCH_REQUIRE(std::is_sorted(
+        reference_for_returned.begin(), reference_for_returned.begin() + kOrderCheck
+    ));
+
+    GemIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex native_rerank save/load round trip with bf16 tokens gives identical results",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xcccc);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true)
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+
+    GemIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&reloaded, buffer).ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+
+    auto queries = make_corpus(3, 0xdddd);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data(),
+                          &search_params
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data(),
+                          &search_params
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemIndex::destroy(index);
+    GemIndex::destroy(reloaded);
+}
+
+namespace {
+
+// The CSR offsets format `GemIndex::save` writes for both the id-set and the kept-token
+// offsets: a uint64_t count, then that many raw uint64_t entries. Duplicated here (rather
+// than reused from the binding's private src/) because this test builds a stream in a
+// format (has_tokens=1, fp16 tokens) GemIndex itself no longer writes.
+void write_legacy_offsets(const std::vector<uint64_t>& offsets, std::ostream& out) {
+    uint64_t count = offsets.size();
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    out.write(
+        reinterpret_cast<const char*>(offsets.data()),
+        static_cast<std::streamsize>(offsets.size() * sizeof(uint64_t))
+    );
+}
+
+// Locates the on-disk `has_tokens` byte without depending on GemIndexImpl's private
+// header layout: builds the same corpus/seed/threads twice, once with tokens kept
+// (today's has_tokens=2 stream) and once without (has_tokens=0, no tail at all), which
+// are byte-identical up to that single flag. Returns the has_tokens=0 stream (a complete,
+// self-contained prefix) and the byte offset of the flag within it.
+struct HasTokensProbe {
+    std::string without_tokens_stream;
+    size_t offset;
+};
+
+HasTokensProbe
+locate_has_tokens_byte(const TokenCorpus& corpus, size_t n_docs, size_t dim) {
+    GemIndex* index_with = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index_with,
+                      dim,
+                      n_docs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params(/*keep_tokens=*/true)
+    )
+                      .ok());
+    GemIndex* index_without = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index_without,
+                      dim,
+                      n_docs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params(/*keep_tokens=*/false)
+    )
+                      .ok());
+
+    std::stringstream buf_with;
+    std::stringstream buf_without;
+    CATCH_REQUIRE(index_with->save(buf_with).ok());
+    CATCH_REQUIRE(index_without->save(buf_without).ok());
+    GemIndex::destroy(index_with);
+    GemIndex::destroy(index_without);
+
+    std::string with_s = buf_with.str();
+    std::string without_s = buf_without.str();
+    size_t diff_offset = 0;
+    while (diff_offset < without_s.size() && with_s[diff_offset] == without_s[diff_offset]
+    ) {
+        ++diff_offset;
+    }
+    CATCH_REQUIRE(diff_offset < without_s.size());
+    return HasTokensProbe{std::move(without_s), diff_offset};
+}
+
+// Builds a `has_tokens=1` (legacy fp16) stream for `corpus`: the has_tokens=0 prefix with
+// that byte patched to 1, followed by a hand-built fp16 token tail in the old writer's
+// layout (SimpleData<Float16> then its CSR offsets).
+std::string build_legacy_fp16_stream(const TokenCorpus& corpus, size_t n_docs, size_t dim) {
+    auto probe = locate_has_tokens_byte(corpus, n_docs, dim);
+    std::string legacy = std::move(probe.without_tokens_stream);
+    legacy[probe.offset] = static_cast<char>(1); // has_tokens = 1: legacy fp16 layout
+
+    size_t total_tokens = corpus.tokens.size() / dim;
+    auto fp16_matrix = svs::data::SimpleData<svs::Float16>(total_tokens, dim);
+    svs::Float16* dst = fp16_matrix.data();
+    for (size_t i = 0; i < total_tokens * dim; ++i) {
+        dst[i] = svs::Float16(corpus.tokens[i]);
+    }
+    std::vector<uint64_t> offsets64(corpus.offsets.begin(), corpus.offsets.end());
+
+    std::ostringstream tail;
+    svs::lib::save_to_stream(fp16_matrix, tail);
+    write_legacy_offsets(offsets64, tail);
+    legacy += tail.str();
+    return legacy;
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "GemIndex loads a legacy fp16 token stream and native_rerank still works",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xeeee);
+    std::string legacy = build_legacy_fp16_stream(corpus, kNumDocs, kDim);
+
+    std::stringstream legacy_stream(legacy);
+    GemIndex* reloaded = nullptr;
+    Status status = GemIndex::load(&reloaded, legacy_stream);
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+
+    auto queries = make_corpus(1, 0xffff);
+    constexpr size_t k = 5;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    status = reloaded->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &search_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(labels[0] < kNumDocs);
+
+    GemIndex::destroy(reloaded);
+}
+
+CATCH_TEST_CASE("GemIndex load rejects an unknown has_tokens value", "[runtime][gem]") {
+    auto corpus = make_corpus(kNumDocs, 0x1234);
+    auto probe = locate_has_tokens_byte(corpus, kNumDocs, kDim);
+
+    std::string corrupted_bytes = std::move(probe.without_tokens_stream);
+    corrupted_bytes[probe.offset] = static_cast<char>(5); // not 0, 1 or 2
+
+    std::stringstream corrupted(corrupted_bytes);
+    GemIndex* reloaded = nullptr;
+    Status status = GemIndex::load(&reloaded, corrupted);
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(reloaded == nullptr);
 }
 
 CATCH_TEST_CASE("GemIndex build runs on the injected pool", "[runtime][gem]") {
