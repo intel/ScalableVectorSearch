@@ -43,6 +43,10 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 namespace svs {
 namespace quantization {
 namespace pq {
@@ -55,8 +59,10 @@ inline constexpr size_t max_centroids_per_subspace = 256;
 
 /// Element type a per-query lookup table is stored as. `UInt8` additionally carries a
 /// per-subspace (scale, min) pair. `AsymmetricDistance` defaults to `Float32`; fp16 and
-/// uint8 showed no speed gain in benchmarking and uint8 costs up to 10% relative error.
-enum class TableType { Float32, Float16, UInt8 };
+/// uint8 showed no speed gain in single-core benchmarking and uint8 costs up to 10%
+/// relative error. `Auto` (the `PQDataset` default) instead picks by whether the table
+/// fits L2, which only shows up under full-socket load; see `resolve_auto_table_type`.
+enum class TableType { Float32, Float16, UInt8, Auto };
 
 namespace detail {
 
@@ -388,6 +394,61 @@ inline float table_lookup_sum_u8(
     );
 }
 
+// Per-core L2 size in bytes, or 1 MiB if the host does not report one (`sysconf`
+// returns -1 on a kernel/libc that lacks `_SC_LEVEL2_CACHE_SIZE`, e.g. non-Linux).
+inline size_t l2_cache_bytes_per_core() {
+#if defined(_SC_LEVEL2_CACHE_SIZE)
+    long sz = sysconf(_SC_LEVEL2_CACHE_SIZE);
+    if (sz > 0) {
+        return static_cast<size_t>(sz);
+    }
+#endif
+    return size_t{1} << 20;
+}
+
+// Bytes a table of `type` occupies for `num_subspaces * num_centroids` entries,
+// including the uint8 path's per-subspace scale array.
+inline size_t table_type_bytes(TableType type, size_t num_subspaces, size_t num_centroids) {
+    size_t entries = num_subspaces * num_centroids;
+    switch (type) {
+        case TableType::Float32:
+            return entries * sizeof(float);
+        case TableType::Float16:
+            return entries * sizeof(Float16);
+        case TableType::UInt8:
+            return entries * sizeof(code_type) + num_subspaces * sizeof(float);
+        case TableType::Auto:
+            break;
+    }
+    throw ANNEXCEPTION("Unreachable: table_type_bytes called with TableType::Auto!");
+}
+
+// Picks the widest table representation (fp32, then fp16, then uint8) whose bytes fit
+// `budget_bytes`, falling back to uint8 (the narrowest) when even that does not fit:
+// a table that spills L2 sends every subsequent gather to DRAM under full-socket load,
+// so narrower is still better than spilling. Takes an explicit budget so it is
+// deterministic in tests; the runtime entry point below supplies the real one.
+inline TableType
+resolve_auto_table_type(size_t num_subspaces, size_t num_centroids, size_t budget_bytes) {
+    if (table_type_bytes(TableType::Float32, num_subspaces, num_centroids) <=
+        budget_bytes) {
+        return TableType::Float32;
+    }
+    if (table_type_bytes(TableType::Float16, num_subspaces, num_centroids) <=
+        budget_bytes) {
+        return TableType::Float16;
+    }
+    return TableType::UInt8;
+}
+
+// Runtime `Auto` rule: budget is half the per-core L2, because the table shares L2 with
+// the graph-node and code-row working set under full-socket load.
+inline TableType resolve_auto_table_type(size_t num_subspaces, size_t num_centroids) {
+    return resolve_auto_table_type(
+        num_subspaces, num_centroids, l2_cache_bytes_per_core() / 2
+    );
+}
+
 } // namespace detail
 
 /// @brief Parameters controlling per-subspace k-means training.
@@ -666,6 +727,9 @@ encode(const Dataset& data, const Codebooks& codebooks, Pool& threadpool) {
 /// rather than baked into the type.
 class QuantizedTable {
   public:
+    // `type` must already be a literal type (`Float32`/`Float16`/`UInt8`); callers
+    // resolve `Auto` first, since the resolution needs the codebook shape this function
+    // already has but a caller holding only a `TableType` may not.
     template <typename Distance, typename T>
     void build(
         const Codebooks& codebooks,
@@ -686,6 +750,9 @@ class QuantizedTable {
             case TableType::UInt8:
                 quantize_u8();
                 break;
+            case TableType::Auto:
+                throw ANNEXCEPTION("Unreachable: QuantizedTable::build got TableType::Auto!"
+                );
         }
     }
 
@@ -700,6 +767,8 @@ class QuantizedTable {
                            u8_.data(), scale_.data(), codes.data(), ns_, nc_
                        ) +
                        bias_total_;
+            case TableType::Auto:
+                break;
         }
         throw ANNEXCEPTION("Unreachable: unknown PQ table type!");
     }
@@ -780,10 +849,24 @@ template <typename MetricDistance> class AsymmetricDistance {
         return AsymmetricDistance(*codebooks_, table_type_);
     }
 
+    // Returns the configured type, which may be `Auto`; see `resolved_table_type` for
+    // what a query actually builds.
     TableType table_type() const { return table_type_; }
 
+    // The literal type `fix_argument` resolves `Auto` to for this codebook shape;
+    // identical to `table_type()` when the configured type is already literal.
+    TableType resolved_table_type() const {
+        return table_type_ == TableType::Auto
+                   ? detail::resolve_auto_table_type(
+                         codebooks_->num_subspaces(), codebooks_->num_centroids()
+                     )
+                   : table_type_;
+    }
+
     template <typename T> void fix_argument(const std::span<T>& query) {
-        table_.build(*codebooks_, MetricDistance{}, std::span<const T>(query), table_type_);
+        table_.build(
+            *codebooks_, MetricDistance{}, std::span<const T>(query), resolved_table_type()
+        );
     }
 
     template <typename T>
@@ -894,6 +977,11 @@ class PQDataset {
 
     const Codebooks& get_codebooks() const { return codebooks_; }
 
+    // Search-time only: not part of the save format, so codes saved before this setting
+    // existed still load, and reloading never silently changes which table a query gets.
+    TableType table_type() const { return table_type_; }
+    void set_table_type(TableType type) { table_type_ = type; }
+
     const_value_type get_datum(size_t i) const { return codes_.get_datum(i); }
     value_type get_datum(size_t i) { return codes_.get_datum(i); }
 
@@ -977,6 +1065,7 @@ class PQDataset {
   private:
     Codebooks codebooks_;
     data_type codes_;
+    TableType table_type_ = TableType::Auto;
 };
 
 /// @brief Adapts an `AsymmetricDistance` for node-to-node comparisons during Vamana
@@ -1022,7 +1111,8 @@ template <IsPQData Data, typename Distance>
 DecodeAdaptor<AsymmetricDistance<Distance>>
 adapt_for_self(const Data& data, const Distance& SVS_UNUSED(distance)) {
     return DecodeAdaptor<AsymmetricDistance<Distance>>(
-        AsymmetricDistance<Distance>(data.get_codebooks()), data.get_codebooks()
+        AsymmetricDistance<Distance>(data.get_codebooks(), data.table_type()),
+        data.get_codebooks()
     );
 }
 
