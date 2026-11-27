@@ -463,7 +463,9 @@ template <AVX_AVAILABILITY Avx> struct TransportSimplex {
             size_t m = transposed ? ub : ua;
             size_t k = transposed ? ua : ub;
 
-            thread_local SolverWorkspace ws;
+            // initial-exec drops the per-access __tls_get_addr lookup; it needs this .so
+            // resident at process start, so a later dlopen of it risks static TLS space.
+            [[gnu::tls_model("initial-exec")]] thread_local SolverWorkspace ws;
             size_t padded_k = transport_detail::pad_to_lanes(k);
             ws.reserve(m, k, padded_k);
             size_t n = m + k;
