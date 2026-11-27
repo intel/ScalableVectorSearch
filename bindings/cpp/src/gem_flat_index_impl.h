@@ -18,6 +18,7 @@
 
 #include "svs/runtime/gem_index.h"
 
+#include "gem_stream_magic.h"
 #include "svs_runtime_utils.h"
 
 #include <svs/core/data/simple.h>
@@ -25,6 +26,8 @@
 #include <svs/core/data/vector_set_view.h>
 #include <svs/core/distance/maxsim.h>
 #include <svs/lib/saveload.h>
+
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -119,10 +122,21 @@ class GemFlatIndexImpl {
                 "GemFlatIndex::load: stream too short for a header"};
         }
         if (header.magic != kMagic) {
+            // Names the GemIndex case specifically because it is the one real stream type
+            // this can collide with; anything else is reported by its raw magic value.
+            if (header.magic == detail::kGemIndexStreamMagic) {
+                throw StatusException{
+                    ErrorCode::INVALID_ARGUMENT,
+                    "GemFlatIndex::load: stream is a GemIndex stream, not a GemFlatIndex "
+                    "stream"};
+            }
             throw StatusException{
                 ErrorCode::INVALID_ARGUMENT,
-                "GemFlatIndex::load: stream is not a GemFlatIndex stream (header magic "
-                "mismatch; this may be a GemIndex stream)"};
+                fmt::format(
+                    "GemFlatIndex::load: stream is not a GemFlatIndex stream (header "
+                    "magic 0x{:016x})",
+                    header.magic
+                )};
         }
 
         auto token_matrix = svs::lib::load_from_stream<svs::data::SimpleData<float>>(in);
@@ -221,7 +235,7 @@ class GemFlatIndexImpl {
         uint64_t dim = 0;
     };
 
-    static constexpr uint64_t kMagic = 0x47454d464c415401ULL; // "GEMFLAT", version 1
+    static constexpr uint64_t kMagic = detail::kGemFlatIndexStreamMagic;
 
     size_t dim_ = 0;
     std::optional<Store> store_;

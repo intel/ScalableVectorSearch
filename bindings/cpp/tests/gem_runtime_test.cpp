@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -701,6 +702,143 @@ CATCH_TEST_CASE("GemIndex load rejects an unknown has_tokens value", "[runtime][
     Status status = GemIndex::load(&reloaded, corrupted);
     CATCH_REQUIRE_FALSE(status.ok());
     CATCH_REQUIRE(reloaded == nullptr);
+}
+
+namespace {
+
+// Reconstructs the pre-magic on-disk layout every GemIndex stream used before the header
+// grew a magic/version tag: strips the 2 leading uint64_t fields `GemIndex::save` now
+// writes right after the stream-wide magic, leaving every other byte untouched.
+std::string strip_gem_index_header_magic(const std::string& stream) {
+    std::ostringstream probe;
+    svs::lib::begin_serialization(probe);
+    size_t prefix = probe.str().size();
+    std::string legacy = stream.substr(0, prefix);
+    legacy += stream.substr(prefix + 2 * sizeof(uint64_t));
+    return legacy;
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "GemIndex loads a legacy (pre-magic) stream and gives identical search results",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x5f5f);
+
+    GemIndex* index = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index,
+                      kDim,
+                      kNumDocs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params()
+    )
+                      .ok());
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+    std::string legacy_bytes = strip_gem_index_header_magic(buffer.str());
+
+    std::stringstream legacy_stream(legacy_bytes);
+    GemIndex* reloaded = nullptr;
+    Status status = GemIndex::load(&reloaded, legacy_stream);
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+
+    auto queries = make_corpus(3, 0x6060);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data()
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemIndex::destroy(index);
+    GemIndex::destroy(reloaded);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex::load rejects a GemFlatIndex stream with a clear error", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x9191);
+
+    GemFlatIndex* flat_index = nullptr;
+    Status status = GemFlatIndex::build(
+        &flat_index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data()
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    status = flat_index->save(buffer);
+    CATCH_REQUIRE(status.ok());
+
+    GemIndex* gem_index = nullptr;
+    status = GemIndex::load(&gem_index, buffer);
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(gem_index == nullptr);
+
+    GemFlatIndex::destroy(flat_index);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex load rejects an unknown GemIndex stream version", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x7171);
+
+    GemIndex* index = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index,
+                      kDim,
+                      kNumDocs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params()
+    )
+                      .ok());
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+    std::string bytes = buffer.str();
+
+    std::ostringstream probe;
+    svs::lib::begin_serialization(probe);
+    size_t version_offset = probe.str().size() + sizeof(uint64_t);
+    uint64_t bogus_version = 999;
+    std::memcpy(bytes.data() + version_offset, &bogus_version, sizeof(bogus_version));
+
+    std::stringstream corrupted(bytes);
+    GemIndex* reloaded = nullptr;
+    Status status = GemIndex::load(&reloaded, corrupted);
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(reloaded == nullptr);
+
+    GemIndex::destroy(index);
 }
 
 CATCH_TEST_CASE("GemIndex build runs on the injected pool", "[runtime][gem]") {
