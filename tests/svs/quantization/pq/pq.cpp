@@ -17,6 +17,10 @@
 // svs
 #include "svs/quantization/pq/pq.h"
 #include "svs/core/data/simple.h"
+#include "svs/extensions/flat/pq.h"
+#include "svs/extensions/vamana/pq.h"
+#include "svs/index/flat/flat.h"
+#include "svs/index/vamana/extensions.h"
 #include "svs/lib/avx_detection.h"
 #include "svs/lib/threads.h"
 
@@ -281,6 +285,76 @@ CATCH_TEST_CASE("PQ Default Table Type Is Float32", "[quantization][pq]") {
 
     pq::AsymmetricDistance<svs::distance::DistanceL2> dist{codebooks};
     CATCH_REQUIRE(dist.table_type() == pq::TableType::Float32);
+}
+
+CATCH_TEST_CASE("PQ Dataset Table Type Defaults To Auto", "[quantization][pq]") {
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 64;
+    auto data = random_dataset(300, 64, 0x7ab1e);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    using DataType = pq::PQDataset<svs::Dynamic, svs::lib::Allocator<pq::code_type>>;
+    auto pq_data = DataType::compress(data, subspace_width, num_centroids, threadpool);
+    CATCH_REQUIRE(pq_data.table_type() == pq::TableType::Auto);
+
+    pq_data.set_table_type(pq::TableType::UInt8);
+    CATCH_REQUIRE(pq_data.table_type() == pq::TableType::UInt8);
+}
+
+CATCH_TEST_CASE(
+    "PQ Vamana And Flat Extensions Honor An Explicit Table Type", "[quantization][pq]"
+) {
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 64;
+    auto data = random_dataset(300, 64, 0x7ab1e);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    using DataType = pq::PQDataset<svs::Dynamic, svs::lib::Allocator<pq::code_type>>;
+    auto pq_data = DataType::compress(data, subspace_width, num_centroids, threadpool);
+
+    for (auto type :
+         {pq::TableType::Float32, pq::TableType::Float16, pq::TableType::UInt8}) {
+        pq_data.set_table_type(type);
+
+        auto vamana_dist = svs::index::vamana::extensions::single_search_setup(
+            pq_data, svs::distance::DistanceL2{}
+        );
+        CATCH_REQUIRE(vamana_dist.table_type() == type);
+
+        auto flat_dist =
+            svs::index::flat::extensions::distance(pq_data, svs::distance::DistanceL2{});
+        CATCH_REQUIRE(flat_dist.table_type() == type);
+    }
+}
+
+CATCH_TEST_CASE(
+    "PQ Auto Table Type Picks The Widest Fit Within Budget", "[quantization][pq]"
+) {
+    // width 8 at 20,480 dims: 2,560 subspaces * 256 centroids.
+    const size_t ns = 2560;
+    const size_t nc = 256;
+
+    // Generous budget: fp32 (2,621,440 B) fits.
+    CATCH_REQUIRE(
+        pq::detail::resolve_auto_table_type(ns, nc, 4 << 20) == pq::TableType::Float32
+    );
+    // Budget between fp16 (1,310,720 B) and fp32: picks fp16.
+    CATCH_REQUIRE(
+        pq::detail::resolve_auto_table_type(ns, nc, 2 << 20) == pq::TableType::Float16
+    );
+    // Budget below uint8's own size (665,600 B): still falls back to uint8, the
+    // narrowest type, rather than spilling further.
+    CATCH_REQUIRE(
+        pq::detail::resolve_auto_table_type(ns, nc, 1024) == pq::TableType::UInt8
+    );
+
+    // width 4 at 20,480 dims: 5,120 subspaces * 256 centroids. uint8 alone (1,331,200 B)
+    // exceeds a 1 MiB budget, so Auto still returns uint8: the best available, not a
+    // failure.
+    const size_t ns_w4 = 5120;
+    CATCH_REQUIRE(
+        pq::detail::resolve_auto_table_type(ns_w4, nc, 1 << 20) == pq::TableType::UInt8
+    );
 }
 
 CATCH_TEST_CASE("PQ Save and Load", "[quantization][pq]") {
