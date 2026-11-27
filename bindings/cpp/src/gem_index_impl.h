@@ -18,6 +18,7 @@
 
 #include "svs/runtime/gem_index.h"
 
+#include "gem_stream_magic.h"
 #include "svs_runtime_utils.h"
 
 #include <svs/core/data/simple.h>
@@ -263,11 +264,59 @@ class GemIndexImpl {
         // every component after this point is its own metadata-table-plus-payload unit.
         svs::lib::detail::Deserializer::build(in);
 
-        ConfigHeader header{};
-        in.read(reinterpret_cast<char*>(&header), sizeof(header));
+        auto header_start = in.tellg();
+        uint64_t magic = 0;
+        in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
         if (!in) {
             throw StatusException{
                 ErrorCode::RUNTIME_ERROR, "GemIndex::load: stream too short for a header"};
+        }
+        in.seekg(header_start);
+
+        ConfigHeader header{};
+        if (magic == detail::kGemFlatIndexStreamMagic) {
+            // Named specifically because it is the one real stream type this can collide
+            // with; a GemFlatIndex header would otherwise be misread as a legacy GemIndex
+            // header (no magic field) instead of failing.
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "GemIndex::load: stream is a GemFlatIndex stream, not a GemIndex stream"};
+        }
+        if (magic == detail::kGemIndexStreamMagic) {
+            in.read(reinterpret_cast<char*>(&header), sizeof(header));
+            if (!in) {
+                throw StatusException{
+                    ErrorCode::RUNTIME_ERROR,
+                    "GemIndex::load: stream too short for a header"};
+            }
+            if (header.version != kCurrentVersion) {
+                throw StatusException{
+                    ErrorCode::INVALID_ARGUMENT,
+                    fmt::format(
+                        "GemIndex::load: unsupported GemIndex stream version {} "
+                        "(expected {})",
+                        header.version,
+                        kCurrentVersion
+                    )};
+            }
+        } else {
+            // No real GemIndex/GemFlatIndex header ever has `dim` (its leading field)
+            // equal to the fixed `kGemIndexStreamMagic` bit pattern, so a mismatch here
+            // means "stream predates the magic field", not corruption.
+            LegacyConfigHeader legacy{};
+            in.read(reinterpret_cast<char*>(&legacy), sizeof(legacy));
+            if (!in) {
+                throw StatusException{
+                    ErrorCode::RUNTIME_ERROR,
+                    "GemIndex::load: stream too short for a header"};
+            }
+            header.dim = legacy.dim;
+            header.num_centroids = legacy.num_centroids;
+            header.entry_point = legacy.entry_point;
+            header.default_search_window = legacy.default_search_window;
+            header.default_router_nprobe = legacy.default_router_nprobe;
+            header.has_router = legacy.has_router;
+            header.has_tokens = legacy.has_tokens;
         }
 
         auto token_ids = svs::lib::load_from_stream<svs::data::SimpleData<uint32_t>>(in);
@@ -506,8 +555,12 @@ class GemIndexImpl {
   private:
     // On-disk layout: a fixed POD header (not the TOML SaveTable the rest of the library
     // uses), matching GemRouter's own header convention (gem_router.h) rather than
-    // pulling lib::SaveTable machinery in for a handful of scalars.
+    // pulling lib::SaveTable machinery in for a handful of scalars. `magic`/`version`
+    // are this type's own tag, matching GemFlatIndex's convention: without them, loading
+    // a GemFlatIndex stream here would silently misread its header instead of failing.
     struct ConfigHeader {
+        uint64_t magic = detail::kGemIndexStreamMagic;
+        uint64_t version = kCurrentVersion;
         uint64_t dim = 0;
         uint64_t num_centroids = 0;
         uint64_t entry_point = 0;
@@ -516,6 +569,21 @@ class GemIndexImpl {
         uint8_t has_router = 0;
         uint8_t has_tokens = 0;
     };
+
+    // Pre-magic layout every stream written before this change used (every existing
+    // Knowhere/Milvus SVS_GEM index, including v4): same fields, no magic/version.
+    // `load` falls back to this whenever the leading 8 bytes are not `ConfigHeader::magic`.
+    struct LegacyConfigHeader {
+        uint64_t dim = 0;
+        uint64_t num_centroids = 0;
+        uint64_t entry_point = 0;
+        uint64_t default_search_window = 0;
+        uint64_t default_router_nprobe = 0;
+        uint8_t has_router = 0;
+        uint8_t has_tokens = 0;
+    };
+
+    static constexpr uint64_t kCurrentVersion = 1;
 
     static svs::index::vamana::VamanaSearchParameters
     make_vamana_search_parameters(const GemSearchParameters& sp) {
