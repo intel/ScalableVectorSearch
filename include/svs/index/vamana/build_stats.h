@@ -17,6 +17,9 @@
 #pragma once
 
 #include "svs/concepts/distance.h"
+// Pulls in DistanceL2/DistanceIP's `compute` overloads: CountingDistance::compute below
+// calls them qualified, so lookup is fixed here at definition time, not by ADL later.
+#include "svs/core/distance.h"
 
 #include <algorithm>
 #include <chrono>
