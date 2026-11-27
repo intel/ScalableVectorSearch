@@ -162,6 +162,9 @@ set(TEST_SOURCES
     # Global scalar quantization
     ${TEST_DIR}/svs/quantization/scalar/scalar.cpp
 
+    # Product quantization
+    ${TEST_DIR}/svs/quantization/pq/pq.cpp
+
     ${TEST_DIR}/svs/index/vamana/dynamic_index.cpp
 
     # Concurrent (lock-free search / concurrent mutation) Vamana index.
@@ -196,6 +199,9 @@ SET(INTEGRATION_TESTS
     ${TEST_DIR}/integration/vamana/scalar_search.cpp
     ${TEST_DIR}/integration/vamana/scalar_build.cpp
     ${TEST_DIR}/integration/vamana/scalar_iterator.cpp
+    ${TEST_DIR}/integration/vamana/pq_build.cpp
+    ${TEST_DIR}/integration/vamana/pq_search.cpp
+    ${TEST_DIR}/integration/flat/pq_search.cpp
     ${TEST_DIR}/integration/inverted/build.cpp
     ${TEST_DIR}/integration/cancel.cpp
     # ${TEST_DIR}/integration/numa_search.cpp -- requires SVS_EXPERIMENTAL_ENABLE_NUMA
