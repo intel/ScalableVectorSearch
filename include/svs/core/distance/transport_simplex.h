@@ -1090,16 +1090,23 @@ template <AVX_AVAILABILITY Avx> struct TransportSimplex {
             float* const __restrict u_f = ws.u_f.data();
             double* const __restrict v_d = ws.v_d.data();
             float* const __restrict v_f = ws.v_f.data();
+            float sigma_f = static_cast<float>(sigma);
             size_t end = thread[ws.last_succ[u_in]];
+            // Indexed by is_source(node, m) (0 = sink, 1 = source): a ternary on this
+            // mispredicts about half the time (the moved subtree is walked in
+            // thread/preorder, not grouped by side), and a `?:`-written select still
+            // compiled to a branch here. Array indexing instead compiles to a load, no
+            // branch. Negation is exact in IEEE-754, so d_deltas[1]/f_deltas[1] stay
+            // bit-identical to the branching form's in-place a-b and -(float)b.
+            double d_deltas[2] = {sigma, -sigma};
+            float f_deltas[2] = {sigma_f, -sigma_f};
+            double* const d_arrs[2] = {v_d, u_d};
+            float* const f_arrs[2] = {v_f, u_f};
             for (size_t node = u_in; node != end; node = thread[node]) {
-                if (is_source(node, m)) {
-                    u_d[node] -= sigma;
-                    u_f[node] -= static_cast<float>(sigma);
-                } else {
-                    size_t j = node - m;
-                    v_d[j] += sigma;
-                    v_f[j] += static_cast<float>(sigma);
-                }
+                size_t src = static_cast<size_t>(is_source(node, m));
+                size_t idx = node - m + src * m;
+                d_arrs[src][idx] += d_deltas[src];
+                f_arrs[src][idx] += f_deltas[src];
             }
         }
     };
