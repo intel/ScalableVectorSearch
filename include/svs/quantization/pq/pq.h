@@ -201,6 +201,29 @@ class Codebooks {
             lib::load_at<size_t>(table, "num_centroids")};
     }
 
+    // Single-stream save/load: a Vamana/flat index type-erases over its data type, so
+    // every data type must support `save(ostream&)`, not just the directory format above.
+    lib::SaveTable metadata() const {
+        return lib::SaveTable(
+            serialization_schema,
+            save_version,
+            {{"centroids", lib::detail::exit_hook(centroids_.metadata())},
+             {"num_subspaces", lib::save(num_subspaces_)},
+             {"num_centroids", lib::save(num_centroids_)}}
+        );
+    }
+
+    void save(std::ostream& os) const { centroids_.save(os); }
+
+    template <typename... Args>
+    static Codebooks
+    load(const lib::ContextFreeLoadTable& table, std::istream& is, Args&&... args) {
+        return Codebooks{
+            SVS_LOAD_MEMBER_AT_(table, centroids, is, std::forward<Args>(args)...),
+            lib::load_at<size_t>(table, "num_subspaces"),
+            lib::load_at<size_t>(table, "num_centroids")};
+    }
+
   private:
     data::SimpleData<float> centroids_;
     size_t num_subspaces_ = 0;
@@ -224,8 +247,7 @@ data::SimpleData<float> sample_training_set(
 // Train one subspace's codebook: slice the shared sample down to its `width` columns,
 // then run the shared Lloyd trainer (always L2, per Jegou et al. 2011: the per-subspace
 // quantizer minimizes residual error, independent of the whole-vector metric).
-template <threads::ThreadPool Pool>
-void train_subspace(
+inline void train_subspace(
     const data::SimpleData<float>& sample,
     size_t subspace,
     size_t width,
@@ -530,16 +552,37 @@ class PQDataset {
         );
     }
 
-    /// @brief Load dataset from a saved directory.
-    ///
-    /// This dataset does not support the context-free, single-stream load that
-    /// `scalar::SQDataset` offers for memory-mapped views: codebooks always load through
-    /// the normal `SaveContext`-based directory format.
     template <typename... Args>
     static PQDataset load(const lib::LoadTable& table, Args&&... args) {
         return PQDataset{
             SVS_LOAD_MEMBER_AT_(table, codes, std::forward<Args>(args)...),
             SVS_LOAD_MEMBER_AT_(table, codebooks)};
+    }
+
+    // Single-stream save/load (required by the type-erased Vamana/flat orchestrators,
+    // which call `save(ostream&)` on their data member regardless of whether a given
+    // test exercises that path): codes and codebooks' centroids are written back to back,
+    // in the same order their metadata nests them in.
+    lib::SaveTable metadata() const {
+        return lib::SaveTable(
+            serialization_schema,
+            save_version,
+            {{"codes", lib::detail::exit_hook(codes_.metadata())},
+             {"codebooks", lib::detail::exit_hook(codebooks_.metadata())}}
+        );
+    }
+
+    void save(std::ostream& os) const {
+        codes_.save(os);
+        codebooks_.save(os);
+    }
+
+    template <typename... Args>
+    static PQDataset
+    load(const lib::ContextFreeLoadTable& table, std::istream& is, Args&&... args) {
+        return PQDataset{
+            SVS_LOAD_MEMBER_AT_(table, codes, is, std::forward<Args>(args)...),
+            SVS_LOAD_MEMBER_AT_(table, codebooks, is)};
     }
 
     void prefetch(size_t i) const { codes_.prefetch(i); }
