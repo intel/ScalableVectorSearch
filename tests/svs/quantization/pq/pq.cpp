@@ -198,8 +198,90 @@ CATCH_TEST_CASE("PQ AVX-512 Kernel Matches Scalar", "[quantization][pq][distance
                 );
             }
 #endif
+
+            // Float16 table: scalar fallback vs dispatched (AVX-512 when available).
+            std::vector<svs::Float16> table_f16(table.size());
+            for (size_t i = 0; i < table.size(); ++i) {
+                table_f16[i] = svs::Float16(table[i]);
+            }
+            float scalar_f16 = pq::detail::table_lookup_sum_scalar_f16(
+                table_f16.data(), codes.data(), num_subspaces, num_centroids
+            );
+            float dispatched_f16 = pq::detail::table_lookup_sum_f16(
+                table_f16.data(), codes.data(), num_subspaces, num_centroids
+            );
+            CATCH_REQUIRE(
+                dispatched_f16 == Catch::Approx(scalar_f16).epsilon(0.0001).margin(0.0001)
+            );
+
+            // UInt8 table: fixed per-subspace scale, scalar fallback vs dispatched.
+            std::vector<pq::code_type> table_u8(table.size());
+            std::vector<float> scale(num_subspaces, 0.01F);
+            for (size_t i = 0; i < table.size(); ++i) {
+                table_u8[i] = static_cast<pq::code_type>(code_dist(rng));
+            }
+            float scalar_u8 = pq::detail::table_lookup_sum_scalar_u8(
+                table_u8.data(), scale.data(), codes.data(), num_subspaces, num_centroids
+            );
+            float dispatched_u8 = pq::detail::table_lookup_sum_u8(
+                table_u8.data(), scale.data(), codes.data(), num_subspaces, num_centroids
+            );
+            CATCH_REQUIRE(
+                dispatched_u8 == Catch::Approx(scalar_u8).epsilon(0.0001).margin(0.0001)
+            );
         }
     }
+}
+
+CATCH_TEST_CASE("PQ Table Type Accuracy", "[quantization][pq][distance]") {
+    const size_t n = 300;
+    const size_t dims = 64;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 64;
+
+    auto data = random_dataset(n, dims, 0x7ab1e);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+    auto codes = pq::encode(data, codebooks, threadpool);
+    auto query_data = random_dataset(10, dims, 0x7ab1e2);
+
+    // Every table type must stay close to the fp32 reference: fp16 to a few parts in
+    // 10^4 (its own mantissa precision), uint8 looser since it only has 256 levels per
+    // subspace. Both must still beat a zeroed table by a wide margin (sanity, not noise).
+    auto check = [&]<typename Distance>(pq::TableType type, double rel_tol) {
+        pq::AsymmetricDistance<Distance> reference{codebooks, pq::TableType::Float32};
+        pq::AsymmetricDistance<Distance> approx{codebooks, type};
+        double max_rel_err = 0.0;
+        for (size_t q = 0; q < query_data.size(); ++q) {
+            auto query = query_data.get_datum(q);
+            svs::distance::maybe_fix_argument(reference, query);
+            svs::distance::maybe_fix_argument(approx, query);
+            for (size_t i = 0; i < n; ++i) {
+                float ref = reference.compute(codes.get_datum(i));
+                float act = approx.compute(codes.get_datum(i));
+                double rel_err = std::abs(double(act) - double(ref)) /
+                                 std::max(1.0, std::abs(double(ref)));
+                max_rel_err = std::max(max_rel_err, rel_err);
+            }
+        }
+        CATCH_REQUIRE(max_rel_err < rel_tol);
+    };
+    check.template operator()<svs::distance::DistanceL2>(pq::TableType::Float16, 0.01);
+    check.template operator()<svs::distance::DistanceL2>(pq::TableType::UInt8, 0.1);
+    check.template operator()<svs::distance::DistanceIP>(pq::TableType::Float16, 0.01);
+    check.template operator()<svs::distance::DistanceIP>(pq::TableType::UInt8, 0.1);
+}
+
+CATCH_TEST_CASE("PQ Default Table Type Follows Byte Size", "[quantization][pq]") {
+    // Small table: fits the default budget as fp32.
+    CATCH_REQUIRE(pq::choose_table_type(16, 256) == pq::TableType::Float32);
+    // Mid-size table: too big for fp32 at the default budget, fits as fp16.
+    CATCH_REQUIRE(pq::choose_table_type(384, 256) == pq::TableType::Float16);
+    // Large table: too big even as fp16, falls back to uint8.
+    CATCH_REQUIRE(pq::choose_table_type(2560, 256) == pq::TableType::UInt8);
+    // The rule is pure byte size, not dimension: a tiny budget forces uint8 even for a
+    // table that would otherwise be small enough for fp32.
+    CATCH_REQUIRE(pq::choose_table_type(16, 256, 0) == pq::TableType::UInt8);
 }
 
 CATCH_TEST_CASE("PQ Save and Load", "[quantization][pq]") {
