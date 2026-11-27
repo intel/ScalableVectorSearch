@@ -410,6 +410,8 @@ CATCH_TEST_CASE("GEM Codebook - num_sample_passages", "[quantization][gem]") {
     CATCH_SECTION("an explicit value is honored and reported back") {
         gem::CodebookParameters parameters;
         parameters.num_sample_passages = 40;
+        // Auto K is sized from all 200 tokens (128) and exceeds the 80 sampled ones.
+        parameters.num_centroids = 16;
         auto trained = gem::train_codebook(corpus, parameters, threadpool);
         CATCH_REQUIRE(trained.num_sampled_passages == 40);
     }
