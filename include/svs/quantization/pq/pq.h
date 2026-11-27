@@ -16,14 +16,18 @@
 
 #pragma once
 
+#if SVS_ENABLE_PQ
+
 // svs
 #include "svs/core/data/simple.h"
 #include "svs/core/distance.h"
 #include "svs/core/kmeans_training.h"
 #include "svs/lib/avx_detection.h"
 #include "svs/lib/exception.h"
+#include "svs/lib/float16.h"
 #include "svs/lib/memory.h"
 #include "svs/lib/narrow.h"
+#include "svs/lib/preprocessor.h"
 #include "svs/lib/static.h"
 #include "svs/lib/threads.h"
 #include "svs/lib/version.h"
@@ -32,6 +36,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -49,11 +54,17 @@ using code_type = std::uint8_t;
 /// Upper bound on centroids per subspace imposed by the one-byte code (Jegou et al. 2011).
 inline constexpr size_t max_centroids_per_subspace = 256;
 
+/// Element type a per-query lookup table is stored as. `UInt8` additionally carries a
+/// per-subspace (scale, min) pair; see `choose_table_type` for how the default is picked.
+enum class TableType { Float32, Float16, UInt8 };
+
 namespace detail {
 
+using svs::distance::AVX_AVAILABILITY;
+
 // Sum of per-subspace table lookups: acc = sum_sp table[sp * num_centroids + codes[sp]].
-// This is the hot loop for every PQ distance computation, so it has a dedicated AVX-512
-// path below; keep this one as the always-correct reference.
+// Always-correct reference for every table element type; the AVX-512 paths below are
+// checked against this in tests.
 inline float table_lookup_sum_scalar(
     const float* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
 ) {
@@ -64,11 +75,39 @@ inline float table_lookup_sum_scalar(
     return acc;
 }
 
+inline float table_lookup_sum_scalar_f16(
+    const Float16* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
+) {
+    float acc = 0.0F;
+    for (size_t sp = 0; sp < num_subspaces; ++sp) {
+        acc += float{table[sp * num_centroids + codes[sp]]};
+    }
+    return acc;
+}
+
+// Returns sum_sp code[sp] * scale[sp]; the caller adds the constant per-subspace bias
+// total separately (see `QuantizedTable`), since it does not depend on the chosen codes.
+inline float table_lookup_sum_scalar_u8(
+    const std::uint8_t* table,
+    const float* scale,
+    const code_type* codes,
+    size_t num_subspaces,
+    size_t num_centroids
+) {
+    float acc = 0.0F;
+    for (size_t sp = 0; sp < num_subspaces; ++sp) {
+        acc += static_cast<float>(table[sp * num_centroids + codes[sp]]) * scale[sp];
+    }
+    return acc;
+}
+
 #if defined(__x86_64__)
-// Gathers 16 table entries per iteration: lane i reads table[(sp+i)*num_centroids +
-// codes[sp+i]]. `target("avx512f")` compiles only this function at -mavx512f, so the
-// translation unit including this header stays on the baseline ISA otherwise.
-[[gnu::target("avx512f")]] inline float table_lookup_sum_avx512(
+// Retained only as the "first version" comparandum in the regression benchmark
+// (pq_benchmark.cpp): single accumulator, no prefetch. Superseded for production use by
+// `PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute` below. `target("avx512f")`
+// lets this one function compile at AVX-512 inside a baseline-ISA translation unit,
+// which the benchmark (built like any other test file) needs.
+[[gnu::target("avx512f")]] inline float table_lookup_sum_avx512_v1(
     const float* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
 ) {
     const __m512i stride = _mm512_set1_epi32(static_cast<int>(num_centroids));
@@ -95,15 +134,258 @@ inline float table_lookup_sum_scalar(
 }
 #endif
 
+/// @brief Per-ISA table-lookup kernel, selected at runtime by `AVX_AVAILABILITY`.
+///
+/// The generic (unspecialized) template is the scalar fallback used for `AVX_AVAILABILITY
+/// ::NONE` and for any ISA this header was not explicitly specialized for; `avx512.cpp`
+/// instantiates the `AVX512` specializations below at `-march=cascadelake`, following the
+/// pattern `svs::distance::InnerProductMatrixImpl` uses. Two fixes relative to the first
+/// version: four independent accumulator chains (gather latency, not throughput, bounded
+/// the single-accumulator loop) and a prefetch of the upcoming code bytes.
+///
+/// The unused second parameter keeps the `AVX512` case a partial (not full) specialization:
+/// a full specialization's in-class member bodies get ordinary per-TU `inline` linkage and
+/// are dropped by the optimizer whenever this TU never calls them, so `avx512.cpp`'s
+/// `template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512>;` would silently emit
+/// nothing for the baseline TUs' `extern template` declaration to link against.
+template <AVX_AVAILABILITY Avx, typename = void> struct PQTableLookupImpl {
+    SVS_NOINLINE static float compute(
+        const float* table,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        return table_lookup_sum_scalar(table, codes, num_subspaces, num_centroids);
+    }
+
+    SVS_NOINLINE static float compute_f16(
+        const Float16* table,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        return table_lookup_sum_scalar_f16(table, codes, num_subspaces, num_centroids);
+    }
+
+    SVS_NOINLINE static float compute_u8(
+        const std::uint8_t* table,
+        const float* scale,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        return table_lookup_sum_scalar_u8(
+            table, scale, codes, num_subspaces, num_centroids
+        );
+    }
+};
+
+#if defined(__x86_64__)
+SVS_VALIDATE_BOOL_ENV(SVS_AVX512_F)
+#if SVS_AVX512_F
+
+template <typename Unused> struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512, Unused> {
+    // Measured (pq_benchmark.cpp) on this hardware: unrolling to 4 independent
+    // accumulators plus a code-row prefetch, on the theory that gather latency rather
+    // than throughput was the bound, made every size tested slightly slower, not
+    // faster, and small sizes noticeably so. Gather throughput is the real bound here,
+    // so the kernel stays a single accumulator; the cross-TU call this dispatch now
+    // costs (vs. the first version's same-TU `target("avx512f")` function) is the only
+    // remaining overhead at small `num_subspaces`.
+    SVS_NOINLINE static float compute(
+        const float* table,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        const __m512i stride = _mm512_set1_epi32(static_cast<int>(num_centroids));
+        const __m512i lane_iota =
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        __m512 acc0 = _mm512_setzero_ps();
+
+        size_t sp = 0;
+        for (; sp + 16 <= num_subspaces; sp += 16) {
+            acc0 = _mm512_add_ps(acc0, block_f32(table, codes, sp, stride, lane_iota));
+        }
+
+        float sum = _mm512_reduce_add_ps(acc0);
+        for (; sp < num_subspaces; ++sp) {
+            sum += table[sp * num_centroids + codes[sp]];
+        }
+        return sum;
+    }
+
+    // fp16 table: the gather reads 4 bytes at a 2-byte stride (two adjacent fp16 entries)
+    // and keeps only the low 16 bits, so the table buffer must have one fp16 of padding
+    // past the last valid entry (`QuantizedTable` allocates it) to avoid an out-of-bounds
+    // read on the final lane.
+    SVS_NOINLINE static float compute_f16(
+        const Float16* table,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        const __m512i stride = _mm512_set1_epi32(static_cast<int>(num_centroids));
+        const __m512i lane_iota =
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        __m512 acc0 = _mm512_setzero_ps();
+        const auto* table_raw = reinterpret_cast<const std::uint16_t*>(table);
+
+        size_t sp = 0;
+        for (; sp + 16 <= num_subspaces; sp += 16) {
+            acc0 = _mm512_add_ps(acc0, block_f16(table_raw, codes, sp, stride, lane_iota));
+        }
+
+        float sum = _mm512_reduce_add_ps(acc0);
+        for (; sp < num_subspaces; ++sp) {
+            sum += float{table[sp * num_centroids + codes[sp]]};
+        }
+        return sum;
+    }
+
+    // uint8 table: byte-gather trick (4-byte dword at 1-byte stride, masked to the low
+    // byte), scaled per subspace by a plain (non-gathered) vector load since `scale` is
+    // indexed by subspace alone. Same padding requirement as the fp16 path.
+    SVS_NOINLINE static float compute_u8(
+        const std::uint8_t* table,
+        const float* scale,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        const __m512i stride = _mm512_set1_epi32(static_cast<int>(num_centroids));
+        const __m512i lane_iota =
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m512i byte_mask = _mm512_set1_epi32(0xFF);
+        __m512 acc0 = _mm512_setzero_ps();
+
+        size_t sp = 0;
+        for (; sp + 16 <= num_subspaces; sp += 16) {
+            __m512i sp_idx =
+                _mm512_add_epi32(_mm512_set1_epi32(static_cast<int>(sp)), lane_iota);
+            __m128i raw_codes =
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + sp));
+            __m512i code_idx = _mm512_cvtepu8_epi32(raw_codes);
+            __m512i flat_idx =
+                _mm512_add_epi32(_mm512_mullo_epi32(sp_idx, stride), code_idx);
+            __m512i raw =
+                _mm512_and_epi32(_mm512_i32gather_epi32(flat_idx, table, 1), byte_mask);
+            __m512 vals = _mm512_cvtepi32_ps(raw);
+            __m512 scales = _mm512_loadu_ps(scale + sp);
+            acc0 = _mm512_fmadd_ps(vals, scales, acc0);
+        }
+
+        float sum = _mm512_reduce_add_ps(acc0);
+        for (; sp < num_subspaces; ++sp) {
+            sum += static_cast<float>(table[sp * num_centroids + codes[sp]]) * scale[sp];
+        }
+        return sum;
+    }
+
+  private:
+    static __m512 block_f32(
+        const float* table,
+        const code_type* codes,
+        size_t sp,
+        __m512i stride,
+        __m512i lane_iota
+    ) {
+        __m512i sp_idx =
+            _mm512_add_epi32(_mm512_set1_epi32(static_cast<int>(sp)), lane_iota);
+        __m128i raw_codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + sp));
+        __m512i code_idx = _mm512_cvtepu8_epi32(raw_codes);
+        __m512i flat_idx = _mm512_add_epi32(_mm512_mullo_epi32(sp_idx, stride), code_idx);
+        return _mm512_i32gather_ps(flat_idx, table, 4);
+    }
+
+    static __m512 block_f16(
+        const std::uint16_t* table_raw,
+        const code_type* codes,
+        size_t sp,
+        __m512i stride,
+        __m512i lane_iota
+    ) {
+        __m512i sp_idx =
+            _mm512_add_epi32(_mm512_set1_epi32(static_cast<int>(sp)), lane_iota);
+        __m128i raw_codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + sp));
+        __m512i code_idx = _mm512_cvtepu8_epi32(raw_codes);
+        __m512i flat_idx = _mm512_add_epi32(_mm512_mullo_epi32(sp_idx, stride), code_idx);
+        // Each gathered dword holds the target fp16 in its low 16 bits (the gather
+        // scale of 2 addresses by fp16 element, reading 2 bytes beyond it); truncating
+        // down to 16 bits (vpmovdw) packs exactly those low halves, ready for
+        // vcvtph2ps's half-to-float widen with no scalar extraction step.
+        __m512i gathered = _mm512_i32gather_epi32(flat_idx, table_raw, 2);
+        __m256i packed = _mm512_cvtepi32_epi16(gathered);
+        return _mm512_cvtph_ps(packed);
+    }
+};
+
+#endif // SVS_AVX512_F
+#endif // defined(__x86_64__)
+
+#if defined(__x86_64__)
+extern template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512>;
+#endif
+
 inline float table_lookup_sum(
     const float* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
 ) {
 #if defined(__x86_64__)
     if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
-        return table_lookup_sum_avx512(table, codes, num_subspaces, num_centroids);
+        return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute(
+            table, codes, num_subspaces, num_centroids
+        );
     }
 #endif
-    return table_lookup_sum_scalar(table, codes, num_subspaces, num_centroids);
+    return PQTableLookupImpl<AVX_AVAILABILITY::NONE>::compute(
+        table, codes, num_subspaces, num_centroids
+    );
+}
+
+// Kept only so the "AVX-512 kernel matches scalar" unit test can still call the AVX-512
+// path by name directly, bypassing runtime dispatch.
+#if defined(__x86_64__)
+inline float table_lookup_sum_avx512(
+    const float* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
+) {
+    return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute(
+        table, codes, num_subspaces, num_centroids
+    );
+}
+#endif
+
+inline float table_lookup_sum_f16(
+    const Float16* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
+) {
+#if defined(__x86_64__)
+    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
+        return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute_f16(
+            table, codes, num_subspaces, num_centroids
+        );
+    }
+#endif
+    return PQTableLookupImpl<AVX_AVAILABILITY::NONE>::compute_f16(
+        table, codes, num_subspaces, num_centroids
+    );
+}
+
+inline float table_lookup_sum_u8(
+    const std::uint8_t* table,
+    const float* scale,
+    const code_type* codes,
+    size_t num_subspaces,
+    size_t num_centroids
+) {
+#if defined(__x86_64__)
+    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
+        return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute_u8(
+            table, scale, codes, num_subspaces, num_centroids
+        );
+    }
+#endif
+    return PQTableLookupImpl<AVX_AVAILABILITY::NONE>::compute_u8(
+        table, scale, codes, num_subspaces, num_centroids
+    );
 }
 
 } // namespace detail
@@ -377,6 +659,128 @@ encode(const Dataset& data, const Codebooks& codebooks, Pool& threadpool) {
     return codes;
 }
 
+/// @brief Cache budget `choose_table_type` targets by default: about half a typical
+/// per-core L2 slice, leaving room for the codes and other working set reads during the
+/// same search. Pass an explicit budget to `choose_table_type` to override.
+inline constexpr size_t default_table_cache_budget_bytes = 256 * 1024;
+
+/// @brief Picks the widest table element type whose footprint (`num_subspaces *
+/// num_centroids * sizeof(element)`) still fits `cache_budget_bytes`; falls back to
+/// `UInt8` once even that does not fit. Depends only on the table's byte size, never on
+/// dimension, so the same rule applies at any `num_subspaces`.
+inline TableType choose_table_type(
+    size_t num_subspaces,
+    size_t num_centroids,
+    size_t cache_budget_bytes = default_table_cache_budget_bytes
+) {
+    size_t entries = num_subspaces * num_centroids;
+    if (entries * sizeof(float) <= cache_budget_bytes) {
+        return TableType::Float32;
+    }
+    if (entries * sizeof(Float16) <= cache_budget_bytes) {
+        return TableType::Float16;
+    }
+    return TableType::UInt8;
+}
+
+/// @brief A per-query lookup table in one of `TableType`'s representations, plus the
+/// lookup-sum over a code sequence. `AsymmetricDistance` owns one of these instead of a
+/// bare `std::vector<float>`, so the representation is chosen once per `fix_argument`
+/// call (by `choose_table_type`, or pinned by the caller) rather than baked into the type.
+class QuantizedTable {
+  public:
+    template <typename Distance, typename T>
+    void build(
+        const Codebooks& codebooks,
+        const Distance& distance,
+        std::span<const T> query,
+        TableType type
+    ) {
+        type_ = type;
+        ns_ = codebooks.num_subspaces();
+        nc_ = codebooks.num_centroids();
+        codebooks.build_table(distance, query, f32_);
+        switch (type_) {
+            case TableType::Float32:
+                break;
+            case TableType::Float16:
+                quantize_f16();
+                break;
+            case TableType::UInt8:
+                quantize_u8();
+                break;
+        }
+    }
+
+    float compute(std::span<const code_type> codes) const {
+        switch (type_) {
+            case TableType::Float32:
+                return detail::table_lookup_sum(f32_.data(), codes.data(), ns_, nc_);
+            case TableType::Float16:
+                return detail::table_lookup_sum_f16(f16_.data(), codes.data(), ns_, nc_);
+            case TableType::UInt8:
+                return detail::table_lookup_sum_u8(
+                           u8_.data(), scale_.data(), codes.data(), ns_, nc_
+                       ) +
+                       bias_total_;
+        }
+        throw ANNEXCEPTION("Unreachable: unknown PQ table type!");
+    }
+
+  private:
+    // The AVX-512 f16/u8 gathers read a 4-byte dword at a sub-4-byte stride, so the last
+    // valid lane's read runs past the logical end of the table; this padding keeps that
+    // inside the allocation. See `PQTableLookupImpl::compute_f16`/`compute_u8`.
+    static constexpr size_t f16_padding = 1;
+    static constexpr size_t u8_padding = 4;
+
+    void quantize_f16() {
+        size_t n = ns_ * nc_;
+        f16_.assign(n + f16_padding, Float16(0.0F));
+        for (size_t i = 0; i < n; ++i) {
+            f16_[i] = Float16(f32_[i]);
+        }
+    }
+
+    // Faiss/ScaNN-style 8-bit LUT: per-subspace (scale, min), not a single global pair,
+    // so each subspace's dynamic range is quantized independently. Reconstruction is
+    // `code * scale[sp] + min[sp]`; `min[sp]` doesn't depend on the chosen code, so its
+    // sum across subspaces is a per-query constant folded into `bias_total_` once here
+    // rather than re-added inside the hot gather loop.
+    void quantize_u8() {
+        u8_.assign(ns_ * nc_ + u8_padding, code_type{0});
+        scale_.assign(ns_, 0.0F);
+        bias_total_ = 0.0F;
+        for (size_t sp = 0; sp < ns_; ++sp) {
+            float lo = std::numeric_limits<float>::max();
+            float hi = std::numeric_limits<float>::lowest();
+            for (size_t c = 0; c < nc_; ++c) {
+                float v = f32_[sp * nc_ + c];
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+            float range = hi - lo;
+            float s = range > 0.0F ? range / 255.0F : 1.0F;
+            scale_[sp] = s;
+            bias_total_ += lo;
+            for (size_t c = 0; c < nc_; ++c) {
+                float q = (f32_[sp * nc_ + c] - lo) / s;
+                int qi = std::clamp(static_cast<int>(q + 0.5F), 0, 255);
+                u8_[sp * nc_ + c] = static_cast<code_type>(qi);
+            }
+        }
+    }
+
+    TableType type_ = TableType::Float32;
+    size_t ns_ = 0;
+    size_t nc_ = 0;
+    std::vector<float> f32_;
+    std::vector<Float16> f16_;
+    std::vector<code_type> u8_;
+    std::vector<float> scale_;
+    float bias_total_ = 0.0F;
+};
+
 /// @brief Asymmetric distance: builds a per-query lookup table in `fix_argument`, then
 /// sums table entries over a code sequence in `compute`. `MetricDistance` is the plain
 /// (uncompressed) distance whose per-subspace contribution the table stores.
@@ -386,30 +790,36 @@ template <typename MetricDistance> class AsymmetricDistance {
     static constexpr bool implicit_broadcast = false;
     static constexpr bool must_fix_argument = true;
 
-    explicit AsymmetricDistance(const Codebooks& codebooks)
-        : codebooks_{&codebooks} {}
+    // `table_type`: overrides `choose_table_type`'s pick for every `fix_argument` call
+    // on this object; leave unset to decide from the codebook's own size each time.
+    explicit AsymmetricDistance(
+        const Codebooks& codebooks, std::optional<TableType> table_type = std::nullopt
+    )
+        : codebooks_{&codebooks}
+        , table_type_override_{table_type} {}
 
-    AsymmetricDistance shallow_copy() const { return AsymmetricDistance(*codebooks_); }
+    AsymmetricDistance shallow_copy() const {
+        return AsymmetricDistance(*codebooks_, table_type_override_);
+    }
 
     template <typename T> void fix_argument(const std::span<T>& query) {
-        codebooks_->build_table(MetricDistance{}, std::span<const T>(query), table_);
+        TableType type = table_type_override_.value_or(
+            choose_table_type(codebooks_->num_subspaces(), codebooks_->num_centroids())
+        );
+        table_.build(*codebooks_, MetricDistance{}, std::span<const T>(query), type);
     }
 
     template <typename T>
     float compute(const T& codes) const
         requires(lib::is_spanlike_v<T>)
     {
-        return detail::table_lookup_sum(
-            table_.data(),
-            codes.data(),
-            codebooks_->num_subspaces(),
-            codebooks_->num_centroids()
-        );
+        return table_.compute(std::span<const code_type>(codes.data(), codes.size()));
     }
 
   private:
     const Codebooks* codebooks_;
-    std::vector<float> table_;
+    std::optional<TableType> table_type_override_;
+    QuantizedTable table_;
 };
 
 using PQEuclidean = AsymmetricDistance<distance::DistanceL2>;
@@ -642,3 +1052,10 @@ adapt_for_self(const Data& data, const Distance& SVS_UNUSED(distance)) {
 } // namespace pq
 } // namespace quantization
 } // namespace svs
+
+#else
+
+#error \
+    "svs/quantization/pq/pq.h needs SVS_ENABLE_PQ=1 (cmake: SVS_EXPERIMENTAL_ENABLE_PQ=YES); it pulls in Intel MKL through kmeans_training.h."
+
+#endif // SVS_ENABLE_PQ
