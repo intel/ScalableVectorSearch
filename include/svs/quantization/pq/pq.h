@@ -36,7 +36,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <random>
 #include <vector>
 
@@ -55,7 +54,8 @@ using code_type = std::uint8_t;
 inline constexpr size_t max_centroids_per_subspace = 256;
 
 /// Element type a per-query lookup table is stored as. `UInt8` additionally carries a
-/// per-subspace (scale, min) pair; see `choose_table_type` for how the default is picked.
+/// per-subspace (scale, min) pair. `AsymmetricDistance` defaults to `Float32`; fp16 and
+/// uint8 showed no speed gain in benchmarking and uint8 costs up to 10% relative error.
 enum class TableType { Float32, Float16, UInt8 };
 
 namespace detail {
@@ -659,34 +659,11 @@ encode(const Dataset& data, const Codebooks& codebooks, Pool& threadpool) {
     return codes;
 }
 
-/// @brief Cache budget `choose_table_type` targets by default: about half a typical
-/// per-core L2 slice, leaving room for the codes and other working set reads during the
-/// same search. Pass an explicit budget to `choose_table_type` to override.
-inline constexpr size_t default_table_cache_budget_bytes = 256 * 1024;
-
-/// @brief Picks the widest table element type whose footprint (`num_subspaces *
-/// num_centroids * sizeof(element)`) still fits `cache_budget_bytes`; falls back to
-/// `UInt8` once even that does not fit. Depends only on the table's byte size, never on
-/// dimension, so the same rule applies at any `num_subspaces`.
-inline TableType choose_table_type(
-    size_t num_subspaces,
-    size_t num_centroids,
-    size_t cache_budget_bytes = default_table_cache_budget_bytes
-) {
-    size_t entries = num_subspaces * num_centroids;
-    if (entries * sizeof(float) <= cache_budget_bytes) {
-        return TableType::Float32;
-    }
-    if (entries * sizeof(Float16) <= cache_budget_bytes) {
-        return TableType::Float16;
-    }
-    return TableType::UInt8;
-}
-
 /// @brief A per-query lookup table in one of `TableType`'s representations, plus the
 /// lookup-sum over a code sequence. `AsymmetricDistance` owns one of these instead of a
-/// bare `std::vector<float>`, so the representation is chosen once per `fix_argument`
-/// call (by `choose_table_type`, or pinned by the caller) rather than baked into the type.
+/// bare `std::vector<float>`, so the representation (fp32 by default, or whatever
+/// `AsymmetricDistance` was constructed with) is chosen once per `fix_argument` call
+/// rather than baked into the type.
 class QuantizedTable {
   public:
     template <typename Distance, typename T>
@@ -790,23 +767,23 @@ template <typename MetricDistance> class AsymmetricDistance {
     static constexpr bool implicit_broadcast = false;
     static constexpr bool must_fix_argument = true;
 
-    // `table_type`: overrides `choose_table_type`'s pick for every `fix_argument` call
-    // on this object; leave unset to decide from the codebook's own size each time.
+    // The benchmark found no speed gain from fp16 or uint8 tables at any size tried, and
+    // uint8 adds up to 10% relative distance error, so the default is always fp32; pass
+    // `table_type` explicitly to opt into fp16 or uint8.
     explicit AsymmetricDistance(
-        const Codebooks& codebooks, std::optional<TableType> table_type = std::nullopt
+        const Codebooks& codebooks, TableType table_type = TableType::Float32
     )
         : codebooks_{&codebooks}
-        , table_type_override_{table_type} {}
+        , table_type_{table_type} {}
 
     AsymmetricDistance shallow_copy() const {
-        return AsymmetricDistance(*codebooks_, table_type_override_);
+        return AsymmetricDistance(*codebooks_, table_type_);
     }
 
+    TableType table_type() const { return table_type_; }
+
     template <typename T> void fix_argument(const std::span<T>& query) {
-        TableType type = table_type_override_.value_or(
-            choose_table_type(codebooks_->num_subspaces(), codebooks_->num_centroids())
-        );
-        table_.build(*codebooks_, MetricDistance{}, std::span<const T>(query), type);
+        table_.build(*codebooks_, MetricDistance{}, std::span<const T>(query), table_type_);
     }
 
     template <typename T>
@@ -818,7 +795,7 @@ template <typename MetricDistance> class AsymmetricDistance {
 
   private:
     const Codebooks* codebooks_;
-    std::optional<TableType> table_type_override_;
+    TableType table_type_;
     QuantizedTable table_;
 };
 

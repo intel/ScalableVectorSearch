@@ -272,16 +272,15 @@ CATCH_TEST_CASE("PQ Table Type Accuracy", "[quantization][pq][distance]") {
     check.template operator()<svs::distance::DistanceIP>(pq::TableType::UInt8, 0.1);
 }
 
-CATCH_TEST_CASE("PQ Default Table Type Follows Byte Size", "[quantization][pq]") {
-    // Small table: fits the default budget as fp32.
-    CATCH_REQUIRE(pq::choose_table_type(16, 256) == pq::TableType::Float32);
-    // Mid-size table: too big for fp32 at the default budget, fits as fp16.
-    CATCH_REQUIRE(pq::choose_table_type(384, 256) == pq::TableType::Float16);
-    // Large table: too big even as fp16, falls back to uint8.
-    CATCH_REQUIRE(pq::choose_table_type(2560, 256) == pq::TableType::UInt8);
-    // The rule is pure byte size, not dimension: a tiny budget forces uint8 even for a
-    // table that would otherwise be small enough for fp32.
-    CATCH_REQUIRE(pq::choose_table_type(16, 256, 0) == pq::TableType::UInt8);
+CATCH_TEST_CASE("PQ Default Table Type Is Float32", "[quantization][pq]") {
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 64;
+    auto data = random_dataset(300, 64, 0x7ab1e);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+
+    pq::AsymmetricDistance<svs::distance::DistanceL2> dist{codebooks};
+    CATCH_REQUIRE(dist.table_type() == pq::TableType::Float32);
 }
 
 CATCH_TEST_CASE("PQ Save and Load", "[quantization][pq]") {
