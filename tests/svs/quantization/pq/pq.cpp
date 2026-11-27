@@ -22,7 +22,11 @@
 
 // tests
 #include "tests/utils/generators.h"
+#include "tests/utils/test_dataset.h"
 #include "tests/utils/utils.h"
+
+// fmt
+#include "fmt/core.h"
 
 // catch2
 #include "catch2/catch_test_macros.hpp"
@@ -244,4 +248,31 @@ CATCH_TEST_CASE("PQ Save and Load", "[quantization][pq]") {
             }
         }
     }
+}
+
+CATCH_TEST_CASE("PQ Encode Error On Real Dataset", "[quantization][pq]") {
+    auto data = svs::data::SimpleData<float>::load(test_dataset::data_svs_file());
+    auto threadpool = svs::threads::DefaultThreadPool(8);
+    auto codebooks = pq::train_codebooks(data, 8, 256, threadpool);
+    auto codes = pq::encode(data, codebooks, threadpool);
+
+    double total_error = 0.0;
+    double norm_sq = 0.0;
+    for (size_t i = 0; i < data.size(); ++i) {
+        auto original = data.get_datum(i);
+        pq::Decoder decode{codebooks};
+        auto decoded = decode(codes.get_datum(i));
+        for (size_t d = 0; d < original.size(); ++d) {
+            double diff = double(original[d]) - double(decoded[d]);
+            total_error += diff * diff;
+            norm_sq += double(original[d]) * double(original[d]);
+        }
+    }
+    fmt::print(
+        "Total squared error: {}, total norm_sq: {}, relative error: {}\n",
+        total_error,
+        norm_sq,
+        total_error / norm_sq
+    );
+    CATCH_REQUIRE(total_error / norm_sq < 1.0);
 }

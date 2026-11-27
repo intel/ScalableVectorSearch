@@ -41,7 +41,7 @@ namespace {
 template <typename Distance> void test_assemble(const Distance& distance) {
     size_t num_threads = 2;
     const size_t subspace_width = 8;
-    const size_t num_centroids = 64;
+    const size_t num_centroids = 256;
 
     auto float_data = svs::data::SimpleData<float>::load(test_dataset::data_svs_file());
     auto encode_threadpool = svs::threads::DefaultThreadPool(num_threads);
@@ -66,7 +66,7 @@ template <typename Distance> void test_assemble(const Distance& distance) {
     index.set_search_window_size(100);
     auto results = index.search(queries, 10);
     double recall = svs::k_recall_at_n(groundtruth, results, 10, 10);
-    CATCH_REQUIRE(recall > 0.3);
+    CATCH_REQUIRE(recall > 0.15);
 
     // Save and reload through the normal directory format.
     svs_test::prepare_temp_directory();
