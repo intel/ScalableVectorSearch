@@ -1,0 +1,247 @@
+/*
+ * Copyright 2026 Intel Corporation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// svs
+#include "svs/quantization/pq/pq.h"
+#include "svs/core/data/simple.h"
+#include "svs/lib/avx_detection.h"
+#include "svs/lib/threads.h"
+
+// tests
+#include "tests/utils/generators.h"
+#include "tests/utils/utils.h"
+
+// catch2
+#include "catch2/catch_test_macros.hpp"
+
+// stl
+#include <cmath>
+#include <cstdint>
+#include <random>
+#include <sstream>
+#include <vector>
+
+namespace pq = svs::quantization::pq;
+
+namespace {
+
+svs::data::SimpleData<float> random_dataset(size_t n, size_t dims, uint32_t seed) {
+    auto data = svs::data::SimpleData<float>(n, dims);
+    auto generator = svs_test::make_generator<float>(-1.0F, 1.0F, seed);
+    std::vector<float> buffer(dims);
+    for (size_t i = 0; i < n; ++i) {
+        svs_test::populate(buffer, generator);
+        data.set_datum(i, buffer);
+    }
+    return data;
+}
+
+} // namespace
+
+CATCH_TEST_CASE("PQ Training", "[quantization][pq]") {
+    const size_t n = 2000;
+    const size_t dims = 32;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 16;
+
+    auto data = random_dataset(n, dims, 0xf00d);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+    CATCH_REQUIRE(codebooks.num_subspaces() == dims / subspace_width);
+    CATCH_REQUIRE(codebooks.subspace_width() == subspace_width);
+    CATCH_REQUIRE(codebooks.num_centroids() == num_centroids);
+    CATCH_REQUIRE(codebooks.dimensions() == dims);
+
+    // Every centroid must be finite: a degenerate (all-zero or NaN) codebook row would
+    // mean training silently failed on an empty cluster.
+    for (size_t sp = 0; sp < codebooks.num_subspaces(); ++sp) {
+        for (size_t c = 0; c < codebooks.num_centroids(); ++c) {
+            auto centroid = codebooks.centroid(sp, c);
+            for (float v : centroid) {
+                CATCH_REQUIRE(std::isfinite(v));
+            }
+        }
+    }
+}
+
+CATCH_TEST_CASE("PQ Encode and Decode Error", "[quantization][pq]") {
+    const size_t n = 2000;
+    const size_t dims = 32;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 32;
+
+    auto data = random_dataset(n, dims, 0xbeef);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+    auto codes = pq::encode(data, codebooks, threadpool);
+
+    CATCH_REQUIRE(codes.size() == n);
+    CATCH_REQUIRE(codes.dimensions() == dims / subspace_width);
+
+    // Decoding each code must give a lower reconstruction error than a random assignment:
+    // a sanity check on the quantizer, not a tight bound.
+    double total_error = 0.0;
+    double random_error = 0.0;
+    std::mt19937 rng(1234);
+    std::uniform_int_distribution<size_t> rand_code(0, num_centroids - 1);
+    for (size_t i = 0; i < n; ++i) {
+        auto original = data.get_datum(i);
+        auto code_row = codes.get_datum(i);
+
+        pq::Decoder decode{codebooks};
+        auto decoded = decode(code_row);
+        for (size_t d = 0; d < dims; ++d) {
+            double diff = double(original[d]) - double(decoded[d]);
+            total_error += diff * diff;
+        }
+
+        for (size_t sp = 0; sp < codebooks.num_subspaces(); ++sp) {
+            auto random_centroid = codebooks.centroid(sp, rand_code(rng));
+            auto orig_slice = original.subspan(sp * subspace_width, subspace_width);
+            for (size_t d = 0; d < subspace_width; ++d) {
+                double diff = double(orig_slice[d]) - double(random_centroid[d]);
+                random_error += diff * diff;
+            }
+        }
+    }
+    CATCH_REQUIRE(total_error < random_error);
+}
+
+CATCH_TEST_CASE(
+    "PQ Table Distance Matches Decoded Reference", "[quantization][pq][distance]"
+) {
+    const size_t n = 500;
+    const size_t dims = 40;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 16;
+
+    auto data = random_dataset(n, dims, 0x5eed);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+    auto codes = pq::encode(data, codebooks, threadpool);
+
+    auto query_data = random_dataset(10, dims, 0x5eed2);
+
+    auto check = [&]<typename Distance>(const Distance& plain) {
+        pq::asymmetric_distance_t<Distance, pq::code_type> table_distance{codebooks};
+        for (size_t q = 0; q < query_data.size(); ++q) {
+            auto query = query_data.get_datum(q);
+            svs::distance::maybe_fix_argument(table_distance, query);
+            for (size_t i = 0; i < n; ++i) {
+                pq::Decoder decode{codebooks};
+                auto decoded = decode(codes.get_datum(i));
+                float reference = svs::distance::compute(plain, query, decoded);
+                float actual = table_distance.compute(codes.get_datum(i));
+                CATCH_REQUIRE(
+                    actual == Catch::Approx(reference).epsilon(0.001).margin(0.001)
+                );
+            }
+        }
+    };
+    check(svs::distance::DistanceL2{});
+    check(svs::distance::DistanceIP{});
+}
+
+CATCH_TEST_CASE("PQ AVX-512 Kernel Matches Scalar", "[quantization][pq][distance]") {
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> value_dist(-10.0F, 10.0F);
+    std::uniform_int_distribution<int> code_dist(0, 255);
+
+    for (size_t num_subspaces : {1UL, 7UL, 15UL, 16UL, 17UL, 33UL, 2560UL}) {
+        for (size_t num_centroids : {4UL, 256UL}) {
+            std::vector<float> table(num_subspaces * num_centroids);
+            for (auto& v : table) {
+                v = value_dist(rng);
+            }
+            std::vector<pq::code_type> codes(num_subspaces);
+            for (auto& c : codes) {
+                c = static_cast<pq::code_type>(code_dist(rng) % int(num_centroids));
+            }
+
+            float scalar_result = pq::detail::table_lookup_sum_scalar(
+                table.data(), codes.data(), num_subspaces, num_centroids
+            );
+            float dispatched_result = pq::detail::table_lookup_sum(
+                table.data(), codes.data(), num_subspaces, num_centroids
+            );
+            CATCH_REQUIRE(
+                dispatched_result ==
+                Catch::Approx(scalar_result).epsilon(0.0001).margin(0.0001)
+            );
+
+#if defined(__x86_64__)
+            if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
+                float avx512_result = pq::detail::table_lookup_sum_avx512(
+                    table.data(), codes.data(), num_subspaces, num_centroids
+                );
+                CATCH_REQUIRE(
+                    avx512_result ==
+                    Catch::Approx(scalar_result).epsilon(0.0001).margin(0.0001)
+                );
+            }
+#endif
+        }
+    }
+}
+
+CATCH_TEST_CASE("PQ Save and Load", "[quantization][pq]") {
+    const size_t n = 300;
+    const size_t dims = 24;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 16;
+
+    auto data = random_dataset(n, dims, 0xabcd);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    using DataType = pq::PQDataset<svs::Dynamic, svs::lib::Allocator<pq::code_type>>;
+    auto pq_data = DataType::compress(data, subspace_width, num_centroids, threadpool);
+
+    CATCH_REQUIRE(pq_data.size() == n);
+    CATCH_REQUIRE(pq_data.dimensions() == dims);
+
+    svs_test::prepare_temp_directory();
+    auto dir = svs_test::temp_directory();
+    svs::lib::save_to_disk(pq_data, dir);
+    auto reloaded = svs::lib::load_from_disk<DataType>(dir);
+
+    CATCH_REQUIRE(reloaded.size() == pq_data.size());
+    CATCH_REQUIRE(reloaded.dimensions() == pq_data.dimensions());
+    CATCH_REQUIRE(
+        reloaded.get_codebooks().num_subspaces() == pq_data.get_codebooks().num_subspaces()
+    );
+    CATCH_REQUIRE(
+        reloaded.get_codebooks().num_centroids() == pq_data.get_codebooks().num_centroids()
+    );
+
+    for (size_t i = 0; i < n; ++i) {
+        auto a = pq_data.get_datum(i);
+        auto b = reloaded.get_datum(i);
+        CATCH_REQUIRE(a.size() == b.size());
+        for (size_t j = 0; j < a.size(); ++j) {
+            CATCH_REQUIRE(a[j] == b[j]);
+        }
+    }
+    for (size_t sp = 0; sp < pq_data.get_codebooks().num_subspaces(); ++sp) {
+        for (size_t c = 0; c < pq_data.get_codebooks().num_centroids(); ++c) {
+            auto a = pq_data.get_codebooks().centroid(sp, c);
+            auto b = reloaded.get_codebooks().centroid(sp, c);
+            for (size_t d = 0; d < a.size(); ++d) {
+                CATCH_REQUIRE(a[d] == b[d]);
+            }
+        }
+    }
+}
