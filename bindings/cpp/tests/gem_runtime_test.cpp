@@ -718,6 +718,43 @@ std::string strip_gem_index_header_magic(const std::string& stream) {
     return legacy;
 }
 
+// Mirrors faiss's ReaderStreambuf (thirdparty/faiss/faiss/impl/svs_io.h), which is what
+// Knowhere actually wraps GemIndex::load's istream with: overrides only underflow/xsgetn,
+// no seekoff/seekpos, so tellg/seekg fail. Exercises that GemIndex::load never seeks.
+class NonSeekableStreambuf : public std::streambuf {
+  public:
+    explicit NonSeekableStreambuf(std::string data)
+        : data_{std::move(data)} {
+        char* begin = data_.data();
+        setg(begin, begin, begin + data_.size());
+    }
+
+  protected:
+    int_type underflow() override {
+        return gptr() < egptr() ? traits_type::to_int_type(*gptr()) : traits_type::eof();
+    }
+
+    std::streamsize xsgetn(char* dst, std::streamsize count) override {
+        auto avail = static_cast<std::streamsize>(egptr() - gptr());
+        std::streamsize n = std::min(count, avail);
+        std::memcpy(dst, gptr(), static_cast<size_t>(n));
+        gbump(static_cast<int>(n));
+        return n;
+    }
+
+  private:
+    std::string data_;
+};
+
+// Base-before-istream declaration order (not initializer-list order) guarantees the
+// streambuf is fully constructed before `std::istream(this)` runs.
+class NonSeekableStream : private NonSeekableStreambuf, public std::istream {
+  public:
+    explicit NonSeekableStream(std::string data)
+        : NonSeekableStreambuf(std::move(data))
+        , std::istream(static_cast<std::streambuf*>(this)) {}
+};
+
 } // namespace
 
 CATCH_TEST_CASE(
@@ -839,6 +876,65 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(reloaded == nullptr);
 
     GemIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex::load never seeks: works through a non-seekable stream for a new stream, "
+    "a legacy stream, and rejects a GemFlatIndex stream",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xa1a1);
+
+    GemIndex* index = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index,
+                      kDim,
+                      kNumDocs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params()
+    )
+                      .ok());
+    std::stringstream new_buffer;
+    CATCH_REQUIRE(index->save(new_buffer).ok());
+    std::string new_bytes = new_buffer.str();
+    std::string legacy_bytes = strip_gem_index_header_magic(new_bytes);
+
+    GemFlatIndex* flat_index = nullptr;
+    CATCH_REQUIRE(
+        GemFlatIndex::build(
+            &flat_index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data()
+        )
+            .ok()
+    );
+    std::stringstream flat_buffer;
+    CATCH_REQUIRE(flat_index->save(flat_buffer).ok());
+    std::string flat_bytes = flat_buffer.str();
+
+    {
+        NonSeekableStream stream(new_bytes);
+        GemIndex* reloaded = nullptr;
+        CATCH_REQUIRE(GemIndex::load(&reloaded, stream).ok());
+        CATCH_REQUIRE(reloaded != nullptr);
+        GemIndex::destroy(reloaded);
+    }
+    {
+        NonSeekableStream stream(legacy_bytes);
+        GemIndex* reloaded = nullptr;
+        CATCH_REQUIRE(GemIndex::load(&reloaded, stream).ok());
+        CATCH_REQUIRE(reloaded != nullptr);
+        GemIndex::destroy(reloaded);
+    }
+    {
+        NonSeekableStream stream(flat_bytes);
+        GemIndex* reloaded = nullptr;
+        Status status = GemIndex::load(&reloaded, stream);
+        CATCH_REQUIRE_FALSE(status.ok());
+        CATCH_REQUIRE(reloaded == nullptr);
+    }
+
+    GemIndex::destroy(index);
+    GemFlatIndex::destroy(flat_index);
 }
 
 CATCH_TEST_CASE("GemIndex build runs on the injected pool", "[runtime][gem]") {

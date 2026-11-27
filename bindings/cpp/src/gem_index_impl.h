@@ -264,14 +264,16 @@ class GemIndexImpl {
         // every component after this point is its own metadata-table-plus-payload unit.
         svs::lib::detail::Deserializer::build(in);
 
-        auto header_start = in.tellg();
+        // Streams may be non-seekable (e.g. Knowhere wraps this call with a streambuf
+        // that only implements forward reads), so the header is never rewound: the
+        // leading magic, once classified below, is spliced into the matching struct
+        // instead of being re-read from the start.
         uint64_t magic = 0;
         in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
         if (!in) {
             throw StatusException{
                 ErrorCode::RUNTIME_ERROR, "GemIndex::load: stream too short for a header"};
         }
-        in.seekg(header_start);
 
         ConfigHeader header{};
         if (magic == detail::kGemFlatIndexStreamMagic) {
@@ -283,7 +285,11 @@ class GemIndexImpl {
                 "GemIndex::load: stream is a GemFlatIndex stream, not a GemIndex stream"};
         }
         if (magic == detail::kGemIndexStreamMagic) {
-            in.read(reinterpret_cast<char*>(&header), sizeof(header));
+            header.magic = magic;
+            in.read(
+                reinterpret_cast<char*>(&header) + sizeof(magic),
+                sizeof(header) - sizeof(magic)
+            );
             if (!in) {
                 throw StatusException{
                     ErrorCode::RUNTIME_ERROR,
@@ -300,11 +306,16 @@ class GemIndexImpl {
                     )};
             }
         } else {
-            // No real GemIndex/GemFlatIndex header ever has `dim` (its leading field)
-            // equal to the fixed `kGemIndexStreamMagic` bit pattern, so a mismatch here
-            // means "stream predates the magic field", not corruption.
+            // No real GemIndex/GemFlatIndex header ever has `dim` (its leading field,
+            // also a uint64_t) equal to the fixed `kGemIndexStreamMagic` bit pattern, so
+            // a mismatch here means "stream predates the magic field", not corruption;
+            // `magic` is that legacy stream's already-consumed `dim` field.
             LegacyConfigHeader legacy{};
-            in.read(reinterpret_cast<char*>(&legacy), sizeof(legacy));
+            legacy.dim = magic;
+            in.read(
+                reinterpret_cast<char*>(&legacy) + sizeof(magic),
+                sizeof(legacy) - sizeof(magic)
+            );
             if (!in) {
                 throw StatusException{
                     ErrorCode::RUNTIME_ERROR,
