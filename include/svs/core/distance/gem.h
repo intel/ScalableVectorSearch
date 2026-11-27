@@ -37,11 +37,18 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+#ifdef SVS_GEM_QEMD_COUNT
+#include <array>
+#include <atomic>
+#include <chrono>
+#endif
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -401,6 +408,22 @@ inline void require_id_dimensions(size_t dims) {
     }
 }
 
+#ifdef SVS_GEM_QEMD_COUNT
+// Item 3 step 1 measurement only: s thresholds swept in one counting build, and the
+// global counters QEmd::compute/count_candidate update. Never compiled into a build
+// that is not explicitly measuring the lower-bound skip.
+inline constexpr std::array<float, 5> kQemdCountSValues{0.0F, 0.05F, 0.1F, 0.2F, 0.4F};
+
+struct QemdCounters {
+    std::atomic<uint64_t> total_solves{0};
+    std::atomic<uint64_t> search_candidates{0};
+    std::atomic<uint64_t> bound_calls{0};
+    std::atomic<uint64_t> bound_ns_total{0};
+    std::array<std::atomic<uint64_t>, kQemdCountSValues.size()> skip_at_s{};
+};
+inline QemdCounters qemd_counters;
+#endif
+
 } // namespace gem_detail
 
 // Instantiated per ISA in svs/multi-arch/x86; without SVS_NOINLINE the caller inlines the
@@ -439,6 +462,70 @@ template <AVX_AVAILABILITY Avx> struct QEmdImpl {
         return static_cast<float>(cost);
     }
 
+    // Relaxed EMD (Kusner et al. 2015's RWMD, see
+    // notes/research/2026-11-27-emd-lower-bounds.md): each side's cheapest match on the
+    // other side, weighted and summed; the true qEMD can only be larger, so this is a
+    // valid lower bound that never falsely certifies a skip. `s` scales the bound up
+    // (`bound * (1 + s)`) to skip more aggressively at the cost of exactness; `s == 0`
+    // never skips a candidate the exact solve would have kept.
+    static float lower_bound_decoded(
+        const CentroidTable& table,
+        const uint32_t* ids_a,
+        const double* w_a,
+        size_t ua,
+        const uint32_t* ids_b,
+        const double* w_b,
+        size_t ub,
+        float s
+    ) {
+        std::vector<float> row_min(ua, std::numeric_limits<float>::infinity());
+        std::vector<float> col_min(ub, std::numeric_limits<float>::infinity());
+        for (size_t i = 0; i < ua; ++i) {
+            for (size_t j = 0; j < ub; ++j) {
+                float c = table(ids_a[i], ids_b[j]);
+                row_min[i] = std::min(row_min[i], c);
+                col_min[j] = std::min(col_min[j], c);
+            }
+        }
+        double sum_a = 0.0;
+        for (size_t i = 0; i < ua; ++i) {
+            sum_a += w_a[i] * static_cast<double>(row_min[i]);
+        }
+        double sum_b = 0.0;
+        for (size_t j = 0; j < ub; ++j) {
+            sum_b += w_b[j] * static_cast<double>(col_min[j]);
+        }
+        double bound = std::max(sum_a, sum_b);
+        return static_cast<float>(bound * (1.0 + static_cast<double>(s)));
+    }
+
+    // Decodes and merges both ids-sets the same way compute() does, then applies
+    // lower_bound_decoded. Kept separate from compute()'s own merge scratch so a caller
+    // computing both (e.g. instrumentation) does not have one clobber the other mid-call.
+    SVS_NOINLINE static float lower_bound(
+        const CentroidTable& table,
+        const uint32_t* ids_a,
+        size_t na,
+        const uint32_t* ids_b,
+        size_t nb,
+        float s
+    ) {
+        thread_local gem_detail::MergeScratch bound_scratch_a;
+        thread_local gem_detail::MergeScratch bound_scratch_b;
+        size_t ua = merge_duplicates(ids_a, na, bound_scratch_a);
+        size_t ub = merge_duplicates(ids_b, nb, bound_scratch_b);
+        return lower_bound_decoded(
+            table,
+            bound_scratch_a.ids.data(),
+            bound_scratch_a.weights.data(),
+            ua,
+            bound_scratch_b.ids.data(),
+            bound_scratch_b.weights.data(),
+            ub,
+            s
+        );
+    }
+
     // Decodes both ids-sets' own uint32_t storage, merges each set's duplicates into
     // weighted unique ids, then solves the transportation problem over the result.
     SVS_NOINLINE static float compute(
@@ -449,6 +536,11 @@ template <AVX_AVAILABILITY Avx> struct QEmdImpl {
         size_t nb,
         TransportStart start
     ) {
+#ifdef SVS_GEM_QEMD_COUNT
+        // Every qEMD solve, from search or from pruning, passes through here; item 3
+        // step 1 gets the prune share as this total minus count_candidate's search share.
+        gem_detail::qemd_counters.total_solves.fetch_add(1, std::memory_order_relaxed);
+#endif
         thread_local gem_detail::MergeScratch scratch_a;
         thread_local gem_detail::MergeScratch scratch_b;
         size_t ua = merge_duplicates(ids_a, na, scratch_a);
@@ -578,14 +670,25 @@ class QEmd {
     static constexpr bool implicit_broadcast = true;
     static constexpr std::string_view name = "gem_qemd";
 
+    // qemd_skip_s is the greedy-search skip aggressiveness (unset: the skip is never
+    // computed, see lower_bound() below). It is not saved with an index: like `start`,
+    // it changes build-time search cost, not what the build is allowed to converge to.
     explicit QEmd(
         std::shared_ptr<const CentroidTable> table,
         std::shared_ptr<const GemRouter> router = nullptr,
-        TransportStart start = TransportStart::NorthWest
+        TransportStart start = TransportStart::NorthWest,
+        std::optional<float> qemd_skip_s = std::nullopt
     )
         : table_{std::move(table)}
         , router_{std::move(router)}
-        , start_{start} {}
+        , start_{start}
+        , skip_s_{qemd_skip_s} {
+        if (skip_s_ && *skip_s_ < 0.0F) {
+            throw std::invalid_argument(
+                "QEmd: qemd_skip_s must be >= 0, got " + std::to_string(*skip_s_)
+            );
+        }
+    }
 
     const std::shared_ptr<const GemRouter>& router() const { return router_; }
 
@@ -622,10 +725,82 @@ class QEmd {
         );
     }
 
+    /// Cheap pre-filter for greedy_search (see `distance::HasTwoArgLowerBound`):
+    /// `-infinity` when `qemd_skip_s` is unset, so `search_buffer.can_skip()` on the
+    /// result is always false and no table lookup happens; a real bound otherwise.
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+        requires std::unsigned_integral<typename Sa::element_type> &&
+                 std::unsigned_integral<typename Sb::element_type>
+    float lower_bound(const Sa& a, const Sb& b) const {
+        if (!skip_s_) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        return raw_lower_bound(a, b, *skip_s_);
+    }
+
+#ifdef SVS_GEM_QEMD_COUNT
+    // Measurement only (item 3, step 1), called from greedy_search's inner loop for
+    // every candidate it would otherwise call compute() on. Logs the search/prune split
+    // and, once the window is full, what the exact bound (s == 0) and a few candidate
+    // s values would have skipped; it never changes the search, so results are exact.
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+        requires std::unsigned_integral<typename Sa::element_type> &&
+                 std::unsigned_integral<typename Sb::element_type>
+    void count_candidate(const Sa& a, const Sb& b, bool window_full, float worst) const {
+        auto& counters = gem_detail::qemd_counters;
+        counters.search_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (!window_full) {
+            return;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        float bound = raw_lower_bound(a, b, 0.0F);
+        auto bound_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0
+        )
+                            .count();
+        counters.bound_ns_total.fetch_add(
+            static_cast<uint64_t>(bound_ns), std::memory_order_relaxed
+        );
+        counters.bound_calls.fetch_add(1, std::memory_order_relaxed);
+        for (size_t k = 0; k < gem_detail::kQemdCountSValues.size(); ++k) {
+            float threshold = bound * (1.0F + gem_detail::kQemdCountSValues[k]);
+            if (threshold > worst) {
+                counters.skip_at_s[k].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+#endif
+
   private:
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+    float raw_lower_bound(const Sa& a, const Sb& b, float s) const {
+        gem_detail::require_id_dimensions(a.dimensions());
+        gem_detail::require_id_dimensions(b.dimensions());
+        thread_local std::vector<uint32_t> bound_buf_a;
+        thread_local std::vector<uint32_t> bound_buf_b;
+        const uint32_t* ids_a = gem_detail::id_span(a.data(), a.cardinality(), bound_buf_a);
+        const uint32_t* ids_b = gem_detail::id_span(b.data(), b.cardinality(), bound_buf_b);
+        size_t na = a.cardinality();
+        size_t nb = b.cardinality();
+        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
+            return QEmdImpl<AVX_AVAILABILITY::AVX512>::lower_bound(
+                *table_, ids_a, na, ids_b, nb, s
+            );
+        }
+        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
+            return QEmdImpl<AVX_AVAILABILITY::AVX2>::lower_bound(
+                *table_, ids_a, na, ids_b, nb, s
+            );
+        }
+        return QEmdImpl<AVX_AVAILABILITY::NONE>::lower_bound(
+            *table_, ids_a, na, ids_b, nb, s
+        );
+    }
+
     std::shared_ptr<const CentroidTable> table_;
     std::shared_ptr<const GemRouter> router_;
     TransportStart start_;
+    std::optional<float> skip_s_;
 };
 
 inline constexpr bool operator==(const QEmd&, const QEmd&) { return true; }

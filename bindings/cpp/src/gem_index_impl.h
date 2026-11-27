@@ -42,12 +42,15 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <istream>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace svs {
@@ -408,6 +411,26 @@ class GemIndexImpl {
         return std::vector<uint64_t>(offsets, offsets + n_docs + 1);
     }
 
+    // SVS_GEM_QEMD_SKIP_S is the only way to reach the greedy-search lower-bound skip
+    // from this runtime: it can't be a GemBuildParameters field without breaking the
+    // struct's layout for Knowhere's already-linked .so (see item 3 steering doc, the
+    // "Where to work" section). Unset (the default) means skip_s stays nullopt, which
+    // QEmd treats as off.
+    static std::optional<float> qemd_skip_s_from_env() {
+        const char* raw = std::getenv("SVS_GEM_QEMD_SKIP_S");
+        if (raw == nullptr || raw[0] == '\0') {
+            return std::nullopt;
+        }
+        try {
+            return std::stof(raw);
+        } catch (const std::exception& e) {
+            throw std::invalid_argument(
+                std::string("SVS_GEM_QEMD_SKIP_S='") + raw +
+                "' is not a valid float: " + e.what()
+            );
+        }
+    }
+
     static svs::data::ConstVectorSetView<float> make_token_view(
         const float* tokens, const std::vector<uint64_t>& offsets64, size_t dim
     ) {
@@ -473,7 +496,8 @@ class GemIndexImpl {
         svs::distance::QEmd build_distance{
             quantized.centroid_table,
             build_params.route_inserts ? router_ : nullptr,
-            start};
+            start,
+            qemd_skip_s_from_env()};
 
         size_t prune_to =
             build_params.prune_to != 0
@@ -504,6 +528,43 @@ class GemIndexImpl {
         );
         (void)report;
         double graph_s = elapsed_s(graph_start);
+
+#ifdef SVS_GEM_QEMD_COUNT
+        // Item 3 step 1 measurement build only; never compiled into a runtime a build
+        // config doesn't explicitly request. See gem.h's QemdCounters.
+        {
+            const auto& qc = svs::distance::gem_detail::qemd_counters;
+            uint64_t total = qc.total_solves.load();
+            uint64_t search = qc.search_candidates.load();
+            uint64_t prune = total > search ? total - search : 0;
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT total_solves=%lu search_candidates=%lu "
+                "prune_solves=%lu bound_calls=%lu mean_bound_ns=%.1f\n",
+                static_cast<unsigned long>(total),
+                static_cast<unsigned long>(search),
+                static_cast<unsigned long>(prune),
+                static_cast<unsigned long>(qc.bound_calls.load()),
+                qc.bound_calls.load() == 0 ? 0.0
+                                           : static_cast<double>(qc.bound_ns_total.load()) /
+                                                 static_cast<double>(qc.bound_calls.load())
+            );
+            for (size_t i = 0; i < svs::distance::gem_detail::kQemdCountSValues.size();
+                 ++i) {
+                std::fprintf(
+                    stderr,
+                    "SVS_GEM_QEMD_COUNT s=%.2f would_skip=%lu share=%.4f\n",
+                    static_cast<double>(svs::distance::gem_detail::kQemdCountSValues[i]),
+                    static_cast<unsigned long>(qc.skip_at_s[i].load()),
+                    qc.bound_calls.load() == 0
+                        ? 0.0
+                        : static_cast<double>(qc.skip_at_s[i].load()) /
+                              static_cast<double>(qc.bound_calls.load())
+                );
+            }
+            std::fflush(stderr);
+        }
+#endif
 
         auto tokens_start = std::chrono::steady_clock::now();
         if (keep_tokens_) {
