@@ -37,7 +37,8 @@ auto svs_invoke(
     const Data& data,
     const Distance& SVS_UNUSED(distance)
 ) {
-    return asymmetric_distance_t<Distance, typename Data::element_type>(data.get_codebooks()
+    return asymmetric_distance_t<Distance, typename Data::element_type>(
+        data.get_codebooks(), data.table_type()
     );
 }
 
