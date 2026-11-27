@@ -81,10 +81,11 @@ include("cmake/spdlog.cmake")
 include("cmake/toml.cmake")
 
 # IVF, multi-vector and PQ all train k-means codebooks (svs/core/kmeans_training.h),
-# which need Intel(R) MKL support; PQ is not behind an experimental flag, so MKL is now
-# an unconditional dependency of the core library rather than only of those two options.
-include("cmake/mkl.cmake")
-target_compile_options(${SVS_LIB} INTERFACE "-DSVS_HAVE_MKL=1")
+# which need Intel(R) MKL support.
+if(SVS_EXPERIMENTAL_ENABLE_IVF OR SVS_EXPERIMENTAL_ENABLE_MULTI_VECTOR OR SVS_EXPERIMENTAL_ENABLE_PQ)
+    include("cmake/mkl.cmake")
+    target_compile_options(${SVS_LIB} INTERFACE "-DSVS_HAVE_MKL=1")
+endif()
 
 add_library(svs_x86_options_base INTERFACE)
 add_library(svs::x86_options_base ALIAS svs_x86_options_base)
