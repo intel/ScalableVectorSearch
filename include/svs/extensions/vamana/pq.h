@@ -16,6 +16,8 @@
 
 #pragma once
 
+#if SVS_ENABLE_PQ
+
 #include "svs/index/vamana/extensions.h"
 #include "svs/quantization/pq/pq.h"
 
@@ -97,3 +99,10 @@ VamanaBuildAdaptor<Data, Distance> svs_invoke(
 }
 
 } // namespace svs::quantization::pq
+
+#else
+
+#error \
+    "svs/extensions/vamana/pq.h needs SVS_ENABLE_PQ=1 (cmake: SVS_EXPERIMENTAL_ENABLE_PQ=YES); it pulls in Intel MKL through svs/quantization/pq/pq.h."
+
+#endif // SVS_ENABLE_PQ
