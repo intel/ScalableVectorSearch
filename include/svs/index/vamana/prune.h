@@ -23,6 +23,7 @@
 #include "svs/lib/type_traits.h"
 
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <type_traits>
@@ -205,11 +206,13 @@ void heuristic_prune_neighbors(
     std::vector<float> pruned(poolsize, type_traits::tombstone_v<float, decltype(cmp)>);
 
     // False for distances without lower_bound, so the skip below compiles away, as
-    // greedy_search.h's does.
+    // greedy_search.h's does. Also requires smaller-is-better: the bound-vs-ratio
+    // inequality below only holds under that ordering.
     constexpr bool has_lower_bound = distance::HasTwoArgLowerBound<
-        Dist,
-        data::const_value_type_t<Data>,
-        data::const_value_type_t<Data>>;
+                                         Dist,
+                                         data::const_value_type_t<Data>,
+                                         data::const_value_type_t<Data>> &&
+                                     std::same_as<decltype(cmp), std::less<>>;
 
     float current_alpha = 1.0f;
     while (result.size() < max_result_size && !cmp(alpha, current_alpha)) {
