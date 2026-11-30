@@ -252,6 +252,7 @@ if (SVS_EXPERIMENTAL_ENABLE_PQ)
     message("Enabling PQ tests!")
     list(APPEND TEST_SOURCES
         ${TEST_DIR}/svs/quantization/pq/pq.cpp
+        ${TEST_DIR}/svs/quantization/pq/pq_benchmark.cpp
     )
 endif()
 
