@@ -541,3 +541,95 @@ CATCH_TEST_CASE("GEM Codebook - k-means algorithm selection", "[quantization][ge
         CATCH_REQUIRE(std::isfinite(result.objective));
     }
 }
+
+CATCH_TEST_CASE("GEM Codebook - refine from a PretrainedCodebook", "[quantization][gem]") {
+    constexpr size_t DIM = 16;
+    constexpr size_t K = 16;
+    constexpr size_t NUM_PASSAGES = 100;
+
+    // The shared codebook is pretrained on one corpus; refine then runs on a second,
+    // differently-centered corpus, so a successful refine must move centroids toward it.
+    auto shared_centers = make_random_centers(K, DIM, 0x1111);
+    auto shared_corpus = make_clustered_corpus(
+        shared_centers, K, DIM, std::vector<size_t>(NUM_PASSAGES, 2), 0x2222, 0.1F
+    );
+    gem::CodebookParameters parameters;
+    parameters.num_centroids = K;
+    auto threadpool = svs::threads::as_threadpool(2);
+    auto shared_codebook = gem::pretrain_codebook(shared_corpus, parameters, threadpool);
+
+    auto segment_centers = make_random_centers(K, DIM, 0x3333);
+    auto segment_corpus = make_clustered_corpus(
+        segment_centers, K, DIM, std::vector<size_t>(NUM_PASSAGES, 2), 0x4444, 0.1F
+    );
+
+    CATCH_SECTION("refine_epochs == 0 (default) leaves the codebook unchanged") {
+        CATCH_REQUIRE(gem::CodebookParameters{}.refine_epochs == 0);
+        auto result =
+            gem::quantize(segment_corpus, shared_codebook, parameters, threadpool);
+        CATCH_REQUIRE(result.objective == shared_codebook.objective);
+        for (size_t i = 0; i < result.centroids.size(); ++i) {
+            auto a = result.centroids.get_datum(i);
+            auto b = shared_codebook.centroids.get_datum(i);
+            for (size_t d = 0; d < a.size(); ++d) {
+                CATCH_REQUIRE(a[d] == b[d]);
+            }
+        }
+    }
+
+    CATCH_SECTION("refine_epochs > 0 moves centroids toward the segment's own tokens") {
+        gem::CodebookParameters refine_parameters = parameters;
+        refine_parameters.refine_epochs = 3;
+
+        auto refined = gem::refine_codebook(
+            segment_corpus, shared_codebook, refine_parameters, threadpool
+        );
+        CATCH_REQUIRE(refined.centroids.size() == K);
+        CATCH_REQUIRE(refined.centroids.dimensions() == DIM);
+        CATCH_REQUIRE(std::isfinite(refined.objective));
+
+        bool any_moved = false;
+        for (size_t i = 0; i < K; ++i) {
+            auto a = refined.centroids.get_datum(i);
+            auto b = shared_codebook.centroids.get_datum(i);
+            for (size_t d = 0; d < DIM; ++d) {
+                if (std::abs(a[d] - b[d]) > TOL) {
+                    any_moved = true;
+                }
+            }
+        }
+        CATCH_REQUIRE(any_moved);
+
+        // refine_codebook leaves coarse_of_fine alone, so the pretrained routing carries
+        // over.
+        auto result =
+            gem::quantize(segment_corpus, shared_codebook, refine_parameters, threadpool);
+        CATCH_REQUIRE(result.K == K);
+        CATCH_REQUIRE(result.coarse_of_fine == shared_codebook.coarse_of_fine);
+        CATCH_REQUIRE(result.num_coarse == shared_codebook.num_coarse);
+        CATCH_REQUIRE(std::isfinite(result.objective));
+        CATCH_REQUIRE(result.objective != shared_codebook.objective);
+    }
+
+    CATCH_SECTION("refine_codebook rejects refine_epochs == 0") {
+        CATCH_REQUIRE(parameters.refine_epochs == 0);
+        CATCH_REQUIRE_THROWS(
+            gem::refine_codebook(segment_corpus, shared_codebook, parameters, threadpool)
+        );
+    }
+
+    CATCH_SECTION("quantize_timed reports refine time only when refine_epochs > 0") {
+        gem::CodebookParameters refine_parameters = parameters;
+        refine_parameters.refine_epochs = 2;
+        auto [quantized, timings] = gem::quantize_timed(
+            segment_corpus, shared_codebook, refine_parameters, threadpool
+        );
+        (void)quantized;
+        CATCH_REQUIRE(timings.refine >= 0.0);
+
+        auto [unrefined, zero_timings] =
+            gem::quantize_timed(segment_corpus, shared_codebook, parameters, threadpool);
+        (void)unrefined;
+        CATCH_REQUIRE(zero_timings.refine == 0.0);
+    }
+}
