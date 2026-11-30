@@ -169,6 +169,45 @@ struct SVS_RUNTIME_API VamanaIndexLeanVec : public VamanaIndex {
         const VamanaIndex::SearchParams& default_search_params = {}
     ) noexcept;
 };
+
+/// Element type of the per-query PQ distance lookup table. `Auto` picks the widest type
+/// whose table fits half the per-core L2; FP16 and UInt8 approximate the FP32 distances.
+enum class PQTableType { Auto, FP32, FP16, UInt8 };
+
+struct PQParameters {
+    /// Dimensions per subspace; must divide the index dimensionality.
+    size_t subspace_width = Unspecify<size_t>();
+    /// Centroids per subspace, at most 256 (one byte per code). Unspecified means 256.
+    size_t num_centroids = Unspecify<size_t>();
+    PQTableType table_type = PQTableType::Auto;
+};
+
+// Static Vamana over product-quantized codes (StorageKind::PQ). Requires a runtime built
+// with SVS_RUNTIME_ENABLE_PQ; otherwise every entry point returns NOT_IMPLEMENTED.
+struct SVS_RUNTIME_API VamanaIndexPQ : public VamanaIndex {
+    static Status build(
+        VamanaIndex** index,
+        size_t dim,
+        MetricType metric,
+        const PQParameters& pq_params,
+        const VamanaIndex::BuildParams& params = {},
+        const VamanaIndex::SearchParams& default_search_params = {}
+    ) noexcept;
+
+    // The table type is not part of the saved index, so every load names it.
+    static Status load(
+        VamanaIndex** index, std::istream& in, MetricType metric, PQTableType table_type
+    ) noexcept;
+
+    static Status map_to_memory(
+        VamanaIndex** index,
+        void* data,
+        size_t size,
+        MetricType metric,
+        PQTableType table_type,
+        size_t* read_bytes = nullptr
+    ) noexcept;
+};
 } // SVS_DECLARE_NAMESPACE_VERSION(0)
 } // namespace runtime
 } // namespace svs

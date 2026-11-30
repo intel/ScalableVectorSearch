@@ -24,6 +24,9 @@ option(SVS_RUNTIME_ENABLE_IVF "Enable compilation of SVS runtime with IVF suppor
 # SVS_RUNTIME_ENABLE_LVQ_LEANVEC check below.
 option(SVS_RUNTIME_ENABLE_GEM "Enable compilation of SVS runtime with GEM (multi-vector) support (requires MKL)" OFF)
 
+# PQ needs MKL for its per-subspace k-means trainer and, like GEM, builds only from source.
+option(SVS_RUNTIME_ENABLE_PQ "Enable compilation of SVS runtime with product quantization (PQ) Vamana support (requires MKL)" OFF)
+
 set(SVS_RUNTIME_HEADERS
     include/svs/runtime/version.h
     include/svs/runtime/api_defs.h
@@ -93,6 +96,20 @@ if (SVS_RUNTIME_ENABLE_GEM AND SVS_RUNTIME_ENABLE_LVQ_LEANVEC)
         "inner SVS build), while the LVQ/LeanVec path links a pre-built svs library. "
         "Configure with -DSVS_RUNTIME_ENABLE_LVQ_LEANVEC=OFF."
     )
+endif()
+if (SVS_RUNTIME_ENABLE_PQ AND SVS_RUNTIME_ENABLE_LVQ_LEANVEC)
+    message(FATAL_ERROR
+        "SVS_RUNTIME_ENABLE_PQ cannot be combined with SVS_RUNTIME_ENABLE_LVQ_LEANVEC: "
+        "PQ needs SVS_EXPERIMENTAL_ENABLE_PQ on the inner SVS source build, which the "
+        "pre-built LVQ/LeanVec library does not have. "
+        "Configure with -DSVS_RUNTIME_ENABLE_LVQ_LEANVEC=OFF."
+    )
+endif()
+if (SVS_RUNTIME_ENABLE_PQ)
+    message(STATUS "SVS runtime will be built with PQ support (requires MKL)")
+    list(APPEND SVS_RUNTIME_SOURCES src/vamana_pq_index_impl.h)
+else()
+    message(STATUS "SVS runtime will be built without PQ support")
 endif()
 if (SVS_RUNTIME_ENABLE_LVQ_LEANVEC)
     message(STATUS "SVS runtime will be built with LVQ support")
@@ -233,6 +250,9 @@ else()
         if (SVS_RUNTIME_ENABLE_GEM)
             set(SVS_EXPERIMENTAL_ENABLE_MULTI_VECTOR ON CACHE BOOL "" FORCE)
         endif()
+        if (SVS_RUNTIME_ENABLE_PQ)
+            set(SVS_EXPERIMENTAL_ENABLE_PQ ON CACHE BOOL "" FORCE)
+        endif()
         add_subdirectory("../.." "${CMAKE_CURRENT_BINARY_DIR}/svs")
     endif()
     target_link_libraries(${TARGET_NAME} PRIVATE
@@ -246,7 +266,7 @@ else()
     # does not propagate back out (CMake functions, unlike variables, only flow down a
     # directory tree). Re-including the script here, in this directory's scope, is the
     # smallest way to get a callable `link_mkl_static` for this target.
-    if (SVS_RUNTIME_ENABLE_GEM)
+    if (SVS_RUNTIME_ENABLE_GEM OR SVS_RUNTIME_ENABLE_PQ)
         set(SVS_EXPERIMENTAL_LINK_STATIC_MKL ON)
         include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/mkl.cmake")
         link_mkl_static(${TARGET_NAME})
@@ -265,6 +285,15 @@ if (SVS_RUNTIME_ENABLE_GEM)
     target_compile_definitions(${TARGET_NAME}
         PRIVATE SVS_RUNTIME_ENABLE_GEM SVS_HAVE_MKL=1
         PUBLIC SVS_RUNTIME_HAS_GEM=1
+    )
+endif()
+
+# SVS_RUNTIME_HAS_PQ is PUBLIC for the same reason as SVS_RUNTIME_HAS_GEM: a consumer
+# built against a runtime without PQ must compile its PQ paths out.
+if (SVS_RUNTIME_ENABLE_PQ)
+    target_compile_definitions(${TARGET_NAME}
+        PRIVATE SVS_RUNTIME_ENABLE_PQ SVS_HAVE_MKL=1
+        PUBLIC SVS_RUNTIME_HAS_PQ=1
     )
 endif()
 

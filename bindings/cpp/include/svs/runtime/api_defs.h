@@ -107,6 +107,9 @@ enum class StorageKind {
     LeanVec4x4,
     LeanVec4x8,
     LeanVec8x8,
+    // Built and loaded only through `VamanaIndexPQ`: the generic factories carry no PQ
+    // training parameters.
+    PQ,
 };
 
 enum class ErrorCode {
