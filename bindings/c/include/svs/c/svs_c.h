@@ -1655,29 +1655,26 @@ SVS_API bool svs_index_dynamic_delete_points(
 /// @param index The dynamic index handle
 /// @param ids Pointer to the vector IDs to delete (size_t array)
 /// @param num_ids The number of vector IDs to delete
-/// @param follow_up Receives the task on success, not written on failure.
-//  Free it with svs_task_free()
 /// @param out_deleted_count Optional pointer to store the number of successfully deleted
 /// vectors
 /// @param out_err An optional error handle to capture errors
-/// @return true on success, false on failure
+/// @return A handle to the follow-up deletion task. Free it with svs_task_free()
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index doesn't use SVS_SYNC_KIND_FINE_GRAIN or
 /// @p num_ids is greater than 1
-SVS_API bool svs_index_dynamic_mark_points_deleted(
+SVS_API svs_task_h svs_task_create_points_deletion(
     svs_index_h index,
     const size_t* ids,
     size_t num_ids,
-    svs_task_h* follow_up,
     size_t* out_deleted_count /*=NULL*/,
     svs_error_h out_err /*=NULL*/
 );
 
-/// @brief Finalize a two-stage task being started by one of the following calls:
-//  svs_index_dynamic_mark_points_deleted()
+/// @brief Execute a multi-stage task being started by one of the following calls:
+//  svs_task_create_points_deletion()
 /// @param task The task handle
 /// @param out_err An optional error handle to capture errors
 /// @return true on success, false on failure
-SVS_API bool svs_execute_task(
+SVS_API bool svs_task_execute(
     svs_task_h task, svs_error_h out_err /*=NULL*/
 );
 
