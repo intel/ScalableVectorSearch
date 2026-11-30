@@ -551,6 +551,36 @@ class GemIndexImpl {
                               static_cast<double>(qc.bound_calls.load())
                 );
             }
+            // Prune pairs counted separately from search's share above.
+            uint64_t prune_pairs = qc.prune_candidates.load();
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT prune_pairs=%lu prune_decided=%lu "
+                "prune_decided_share=%.4f prune_bound_mean_ns=%.1f "
+                "prune_solve_mean_ns=%.1f "
+                "prune_nw_decided=%lu prune_nw_decided_share=%.4f prune_nw_mean_ns=%.1f\n",
+                static_cast<unsigned long>(prune_pairs),
+                static_cast<unsigned long>(qc.prune_decided.load()),
+                prune_pairs == 0 ? 0.0
+                                 : static_cast<double>(qc.prune_decided.load()) /
+                                       static_cast<double>(prune_pairs),
+                qc.prune_bound_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_bound_ns_total.load()) /
+                          static_cast<double>(qc.prune_bound_calls.load()),
+                qc.prune_solve_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_solve_ns_total.load()) /
+                          static_cast<double>(qc.prune_solve_calls.load()),
+                static_cast<unsigned long>(qc.prune_nw_decided.load()),
+                prune_pairs == 0 ? 0.0
+                                 : static_cast<double>(qc.prune_nw_decided.load()) /
+                                       static_cast<double>(prune_pairs),
+                qc.prune_nw_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_nw_ns_total.load()) /
+                          static_cast<double>(qc.prune_nw_calls.load())
+            );
             std::fflush(stderr);
         }
 #endif

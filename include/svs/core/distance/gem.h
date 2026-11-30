@@ -420,6 +420,17 @@ struct QemdCounters {
     std::atomic<uint64_t> bound_calls{0};
     std::atomic<uint64_t> bound_ns_total{0};
     std::array<std::atomic<uint64_t>, kQemdCountSValues.size()> skip_at_s{};
+    // Robust-prune pairs, counted separately so their share/cost don't mix with search's.
+    std::atomic<uint64_t> prune_candidates{0};
+    std::atomic<uint64_t> prune_bound_calls{0};
+    std::atomic<uint64_t> prune_bound_ns_total{0};
+    std::atomic<uint64_t> prune_decided{0};
+    std::atomic<uint64_t> prune_solve_calls{0};
+    std::atomic<uint64_t> prune_solve_ns_total{0};
+    // Parked northwest-corner upper bound: measurement only, never used to skip a solve.
+    std::atomic<uint64_t> prune_nw_calls{0};
+    std::atomic<uint64_t> prune_nw_ns_total{0};
+    std::atomic<uint64_t> prune_nw_decided{0};
 };
 inline QemdCounters qemd_counters;
 #endif
@@ -525,6 +536,63 @@ template <AVX_AVAILABILITY Avx> struct QEmdImpl {
             s
         );
     }
+
+#ifdef SVS_GEM_QEMD_COUNT
+    // Measurement only, never used to skip a solve: a feasible but unoptimized matching,
+    // so its cost upper-bounds the true qEMD.
+    static float nw_corner_cost_decoded(
+        const CentroidTable& table,
+        const uint32_t* ids_a,
+        const double* w_a,
+        size_t ua,
+        const uint32_t* ids_b,
+        const double* w_b,
+        size_t ub
+    ) {
+        thread_local std::vector<double> supply;
+        thread_local std::vector<double> demand;
+        supply.assign(w_a, w_a + ua);
+        demand.assign(w_b, w_b + ub);
+        double cost = 0.0;
+        size_t i = 0;
+        size_t j = 0;
+        while (i < ua && j < ub) {
+            double x = std::min(supply[i], demand[j]);
+            cost += x * static_cast<double>(table(ids_a[i], ids_b[j]));
+            supply[i] -= x;
+            demand[j] -= x;
+            if (supply[i] <= 0.0) {
+                ++i;
+            }
+            if (demand[j] <= 0.0) {
+                ++j;
+            }
+        }
+        return static_cast<float>(cost);
+    }
+
+    SVS_NOINLINE static float nw_corner_cost(
+        const CentroidTable& table,
+        const uint32_t* ids_a,
+        size_t na,
+        const uint32_t* ids_b,
+        size_t nb
+    ) {
+        thread_local gem_detail::MergeScratch nw_scratch_a;
+        thread_local gem_detail::MergeScratch nw_scratch_b;
+        size_t ua = merge_duplicates(ids_a, na, nw_scratch_a);
+        size_t ub = merge_duplicates(ids_b, nb, nw_scratch_b);
+        return nw_corner_cost_decoded(
+            table,
+            nw_scratch_a.ids.data(),
+            nw_scratch_a.weights.data(),
+            ua,
+            nw_scratch_b.ids.data(),
+            nw_scratch_b.weights.data(),
+            ub
+        );
+    }
+#endif
 
     // Decodes both ids-sets' own uint32_t storage, merges each set's duplicates into
     // weighted unique ids, then solves the transportation problem over the result.
@@ -725,9 +793,8 @@ class QEmd {
         );
     }
 
-    /// Cheap pre-filter for greedy_search (see `distance::HasTwoArgLowerBound`):
-    /// `-infinity` when `qemd_skip_s` is unset, so `search_buffer.can_skip()` on the
-    /// result is always false and no table lookup happens; a real bound otherwise.
+    /// Cheap pre-filter for greedy_search and robust prune: `-infinity` when
+    /// `qemd_skip_s` is unset, so neither caller's skip can ever fire.
     template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
         requires std::unsigned_integral<typename Sa::element_type> &&
                  std::unsigned_integral<typename Sb::element_type>
@@ -769,6 +836,60 @@ class QEmd {
             }
         }
     }
+
+    // Measurement only; mirrors prune.h's real skip condition exactly, so the counted
+    // share is what the skip would actually remove.
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+        requires std::unsigned_integral<typename Sa::element_type> &&
+                 std::unsigned_integral<typename Sb::element_type>
+    void count_prune_candidate(
+        const Sa& a, const Sb& b, float pruned_t, float candidate_distance
+    ) const {
+        auto& counters = gem_detail::qemd_counters;
+        counters.prune_candidates.fetch_add(1, std::memory_order_relaxed);
+
+        auto t0 = std::chrono::steady_clock::now();
+        float bound = raw_lower_bound(a, b, 0.0F);
+        auto bound_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0
+        )
+                            .count();
+        counters.prune_bound_ns_total.fetch_add(
+            static_cast<uint64_t>(bound_ns), std::memory_order_relaxed
+        );
+        counters.prune_bound_calls.fetch_add(1, std::memory_order_relaxed);
+        if (bound > 0.0F) {
+            float ratio_ub = candidate_distance / bound;
+            if (ratio_ub <= pruned_t) {
+                counters.prune_decided.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        float nw_bound = raw_nw_corner_bound(a, b);
+        auto nw_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - t1
+        )
+                         .count();
+        counters.prune_nw_ns_total.fetch_add(
+            static_cast<uint64_t>(nw_ns), std::memory_order_relaxed
+        );
+        counters.prune_nw_calls.fetch_add(1, std::memory_order_relaxed);
+        if (nw_bound > 0.0F) {
+            float ratio_lb = candidate_distance / nw_bound;
+            if (ratio_lb > pruned_t) {
+                counters.prune_nw_decided.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // Lets prune.h time the real solve it still runs after count_prune_candidate (the
+    // counting build never skips), for the bound-cost-vs-solve-cost comparison.
+    static void record_prune_solve_ns(uint64_t ns) {
+        auto& counters = gem_detail::qemd_counters;
+        counters.prune_solve_calls.fetch_add(1, std::memory_order_relaxed);
+        counters.prune_solve_ns_total.fetch_add(ns, std::memory_order_relaxed);
+    }
 #endif
 
   private:
@@ -796,6 +917,33 @@ class QEmd {
             *table_, ids_a, na, ids_b, nb, s
         );
     }
+
+#ifdef SVS_GEM_QEMD_COUNT
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+    float raw_nw_corner_bound(const Sa& a, const Sb& b) const {
+        gem_detail::require_id_dimensions(a.dimensions());
+        gem_detail::require_id_dimensions(b.dimensions());
+        thread_local std::vector<uint32_t> nw_buf_a;
+        thread_local std::vector<uint32_t> nw_buf_b;
+        const uint32_t* ids_a = gem_detail::id_span(a.data(), a.cardinality(), nw_buf_a);
+        const uint32_t* ids_b = gem_detail::id_span(b.data(), b.cardinality(), nw_buf_b);
+        size_t na = a.cardinality();
+        size_t nb = b.cardinality();
+        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
+            return QEmdImpl<AVX_AVAILABILITY::AVX512>::nw_corner_cost(
+                *table_, ids_a, na, ids_b, nb
+            );
+        }
+        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
+            return QEmdImpl<AVX_AVAILABILITY::AVX2>::nw_corner_cost(
+                *table_, ids_a, na, ids_b, nb
+            );
+        }
+        return QEmdImpl<AVX_AVAILABILITY::NONE>::nw_corner_cost(
+            *table_, ids_a, na, ids_b, nb
+        );
+    }
+#endif
 
     std::shared_ptr<const CentroidTable> table_;
     std::shared_ptr<const GemRouter> router_;
