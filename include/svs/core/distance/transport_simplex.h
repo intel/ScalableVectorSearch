@@ -998,8 +998,14 @@ template <AVX_AVAILABILITY Avx> struct TransportSimplex {
                 par_stem = stem;
                 stem = new_stem;
 
-                u = (last_succ[stem] == last_succ[par_stem]) ? rev_thread[par_stem]
-                                                             : last_succ[stem];
+                // GCC 11 emits a mispredicting branch for the equivalent `?:`; the mask
+                // forces a select.
+                bool same_last_succ = (last_succ[stem] == last_succ[par_stem]);
+                NodeT mask = static_cast<NodeT>(0) - static_cast<NodeT>(same_last_succ);
+                u = static_cast<NodeT>(
+                    (rev_thread[par_stem] & mask) |
+                    (last_succ[stem] & static_cast<NodeT>(~mask))
+                );
                 right = thread[u];
             }
             parent[u_out] = static_cast<NodeT>(par_stem);
