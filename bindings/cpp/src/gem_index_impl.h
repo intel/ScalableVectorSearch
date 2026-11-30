@@ -411,11 +411,8 @@ class GemIndexImpl {
         return std::vector<uint64_t>(offsets, offsets + n_docs + 1);
     }
 
-    // SVS_GEM_QEMD_SKIP_S is the only way to reach the greedy-search lower-bound skip
-    // from this runtime: it can't be a GemBuildParameters field without breaking the
-    // struct's layout for Knowhere's already-linked .so (see item 3 steering doc, the
-    // "Where to work" section). Unset (the default) means skip_s stays nullopt, which
-    // QEmd treats as off.
+    // An env var, not a GemBuildParameters field: a new field would break the struct layout
+    // for an already-linked Knowhere. Unset means the lower-bound skip is off.
     static std::optional<float> qemd_skip_s_from_env() {
         const char* raw = std::getenv("SVS_GEM_QEMD_SKIP_S");
         if (raw == nullptr || raw[0] == '\0') {
