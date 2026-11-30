@@ -42,7 +42,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <istream>
 #include <limits>
 #include <memory>
@@ -411,21 +410,13 @@ class GemIndexImpl {
         return std::vector<uint64_t>(offsets, offsets + n_docs + 1);
     }
 
-    // An env var, not a GemBuildParameters field: a new field would break the struct layout
-    // for an already-linked Knowhere. Unset means the lower-bound skip is off.
-    static std::optional<float> qemd_skip_s_from_env() {
-        const char* raw = std::getenv("SVS_GEM_QEMD_SKIP_S");
-        if (raw == nullptr || raw[0] == '\0') {
+    // GemBuildParameters::qemd_skip_s == 0 means the lower-bound skip is off; QEmd's own
+    // ctor takes that as nullopt (see QEmd::lower_bound).
+    static std::optional<float> qemd_skip_s_from(const GemBuildParameters& build_params) {
+        if (build_params.qemd_skip_s == 0.0F) {
             return std::nullopt;
         }
-        try {
-            return std::stof(raw);
-        } catch (const std::exception& e) {
-            throw std::invalid_argument(
-                std::string("SVS_GEM_QEMD_SKIP_S='") + raw +
-                "' is not a valid float: " + e.what()
-            );
-        }
+        return build_params.qemd_skip_s;
     }
 
     static svs::data::ConstVectorSetView<float> make_token_view(
@@ -495,7 +486,7 @@ class GemIndexImpl {
             quantized.centroid_table,
             build_params.route_inserts ? router_ : nullptr,
             start,
-            qemd_skip_s_from_env()};
+            qemd_skip_s_from(build_params)};
 
         size_t prune_to =
             build_params.prune_to != 0
@@ -589,7 +580,8 @@ class GemIndexImpl {
             stderr,
             "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
             "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
-            "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
+            "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f "
+            "qemd_skip_s=%.3f\n",
             n_docs,
             total_tokens,
             num_centroids_,
@@ -603,7 +595,8 @@ class GemIndexImpl {
             graph_s,
             tokens_s,
             assemble_s,
-            total_s
+            total_s,
+            build_params.qemd_skip_s
         );
         std::fflush(stderr);
     }
