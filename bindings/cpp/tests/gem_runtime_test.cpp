@@ -233,6 +233,44 @@ CATCH_TEST_CASE("GemIndex build and search returns sane ids", "[runtime][gem]") 
     GemIndex::destroy(index);
 }
 
+CATCH_TEST_CASE(
+    "GemIndex build honors qemd_skip_s, rejecting a negative value", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1234);
+
+    // qemd_skip_s is build-time only (AR 4): a positive value still builds and searches
+    // normally for both the greedy-search and robust-prune skips it gates.
+    auto params = small_build_params();
+    params.qemd_skip_s = 0.1F;
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    auto queries = make_corpus(5, 0x5678);
+    constexpr size_t k = 10;
+    std::vector<float> distances(5 * k);
+    std::vector<size_t> labels(5 * k);
+    status = index->search(
+        5, queries.tokens.data(), queries.offsets.data(), k, distances.data(), labels.data()
+    );
+    CATCH_REQUIRE(status.ok());
+    GemIndex::destroy(index);
+
+    // QEmd's own ctor rejects a negative skip (see gem.h); GemIndex::build must surface
+    // that as an error status rather than letting it escape the noexcept API boundary.
+    auto bad_params = small_build_params();
+    bad_params.qemd_skip_s = -0.1F;
+    GemIndex* bad_index = nullptr;
+    status = GemIndex::build(
+        &bad_index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), bad_params
+    );
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(bad_index == nullptr);
+}
+
 CATCH_TEST_CASE("GemIndex search respects an IDFilter", "[runtime][gem]") {
     auto corpus = make_corpus(kNumDocs, 0x2222);
 
