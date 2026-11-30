@@ -48,6 +48,10 @@ if (SVS_RUNTIME_ENABLE_IVF)
     list(APPEND TEST_SOURCES ${CMAKE_CURRENT_LIST_DIR}/ivf_runtime_test.cpp)
 endif()
 
+if (SVS_RUNTIME_ENABLE_PQ)
+    list(APPEND TEST_SOURCES ${CMAKE_CURRENT_LIST_DIR}/pq_runtime_test.cpp)
+endif()
+
 add_executable(svs_runtime_test ${TEST_SOURCES})
 
 # Link with the runtime library

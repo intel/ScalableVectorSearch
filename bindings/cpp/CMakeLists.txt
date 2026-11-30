@@ -19,6 +19,9 @@ set(TARGET_NAME svs_runtime)
 # IVF requires MKL, so it's optional
 option(SVS_RUNTIME_ENABLE_IVF "Enable compilation of SVS runtime with IVF support (requires MKL)" OFF)
 
+# PQ trains its per-subspace codebooks with k-means, which requires MKL, so it's optional
+option(SVS_RUNTIME_ENABLE_PQ "Enable compilation of SVS runtime with product quantization (PQ) support (requires MKL)" OFF)
+
 set(SVS_RUNTIME_HEADERS
     include/svs/runtime/version.h
     include/svs/runtime/api_defs.h
@@ -58,12 +61,27 @@ else()
     message(STATUS "SVS runtime will be built without IVF support")
 endif()
 
+if (SVS_RUNTIME_ENABLE_PQ)
+    message(STATUS "SVS runtime will be built with PQ support (requires MKL)")
+    list(APPEND SVS_RUNTIME_SOURCES src/vamana_pq_index_impl.h)
+else()
+    message(STATUS "SVS runtime will be built without PQ support")
+endif()
+
 # The non-LTO fallback below is correct but slower, so nothing fails and CI stays
 # green. Set this where the LTO archive is the point (CI) to make the drop an error.
 option(SVS_REQUIRE_LTO_ARCHIVE
     "Fail instead of warn when the compiler cannot consume the LVQ/LeanVec LTO archive" OFF)
 
 option(SVS_RUNTIME_ENABLE_LVQ_LEANVEC "Enable compilation of SVS runtime with LVQ and LeanVec support" ON)
+if (SVS_RUNTIME_ENABLE_PQ AND SVS_RUNTIME_ENABLE_LVQ_LEANVEC)
+    message(FATAL_ERROR
+        "SVS_RUNTIME_ENABLE_PQ cannot be combined with SVS_RUNTIME_ENABLE_LVQ_LEANVEC: "
+        "PQ needs SVS_EXPERIMENTAL_ENABLE_PQ on the inner SVS source build, which the "
+        "pre-built LVQ/LeanVec library does not have. "
+        "Configure with -DSVS_RUNTIME_ENABLE_LVQ_LEANVEC=OFF."
+    )
+endif()
 if (SVS_RUNTIME_ENABLE_LVQ_LEANVEC)
     message(STATUS "SVS runtime will be built with LVQ support")
 else()
@@ -199,6 +217,9 @@ else()
         if (SVS_RUNTIME_ENABLE_IVF)
             set(SVS_EXPERIMENTAL_ENABLE_IVF ON CACHE BOOL "" FORCE)
         endif()
+        if (SVS_RUNTIME_ENABLE_PQ)
+            set(SVS_EXPERIMENTAL_ENABLE_PQ ON CACHE BOOL "" FORCE)
+        endif()
         add_subdirectory("../.." "${CMAKE_CURRENT_BINARY_DIR}/svs")
     endif()
     target_link_libraries(${TARGET_NAME} PRIVATE
@@ -211,6 +232,15 @@ endif()
 # IVF requires Intel(R) MKL support
 if (SVS_RUNTIME_ENABLE_IVF)
     target_compile_definitions(${TARGET_NAME} PRIVATE SVS_RUNTIME_ENABLE_IVF SVS_HAVE_MKL=1)
+endif()
+
+# PQ requires Intel(R) MKL support. SVS_RUNTIME_HAVE_PQ is PUBLIC, like
+# SVS_RUNTIME_HAVE_LVQ_LEANVEC, so a consumer can compile its PQ paths out.
+if (SVS_RUNTIME_ENABLE_PQ)
+    target_compile_definitions(${TARGET_NAME}
+        PRIVATE SVS_RUNTIME_ENABLE_PQ SVS_HAVE_MKL=1
+        PUBLIC SVS_RUNTIME_HAVE_PQ
+    )
 endif()
 
 # installing
