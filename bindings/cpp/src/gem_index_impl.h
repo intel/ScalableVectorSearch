@@ -121,9 +121,8 @@ class GemIndexImpl {
         );
     }
 
-    // As above, but from a codebook already trained by GemTrainingData: no k-means runs,
-    // so quantize_timings' sample/train/normalize/coarse fields stay at their zero
-    // default and finish_build's train_s is correctly 0 for this path.
+    // As above, but the codebook is already trained, so train_s is 0. A positive
+    // codebook_refine_epochs is timed into quantize_timings.refine.
     GemIndexImpl(
         size_t dim,
         size_t n_docs,
@@ -143,9 +142,10 @@ class GemIndexImpl {
         auto offsets64 = make_offsets64(offsets, n_docs);
         auto token_view = make_token_view(tokens, offsets64, dim);
 
-        // Assign/ground-structure parameters only: num_centroids/seed are training
-        // knobs, meaningless once a codebook is already trained.
+        // Assign/ground-structure parameters, plus refine_epochs: num_centroids/seed are
+        // training knobs, meaningless once a codebook is already trained.
         svs::quantization::gem::CodebookParameters codebook_params{};
+        codebook_params.refine_epochs = build_params.codebook_refine_epochs;
 
         auto [quantized, quantize_timings] = svs::quantization::gem::quantize_timed(
             token_view, codebook, codebook_params, pool
@@ -461,6 +461,7 @@ class GemIndexImpl {
 
         double train_s =
             quantize_timings.sample + quantize_timings.train + quantize_timings.normalize;
+        double refine_s = quantize_timings.refine;
         double assign_s = quantize_timings.assign;
         double ground_s = quantize_timings.ground_table + quantize_timings.coarse;
         num_centroids_ = quantized.K;
@@ -587,13 +588,14 @@ class GemIndexImpl {
         std::fprintf(
             stderr,
             "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
-            "train_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f router_s=%.3f "
-            "graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
+            "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
+            "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
             n_docs,
             total_tokens,
             num_centroids_,
             pool.size(),
             train_s,
+            refine_s,
             assign_s,
             ground_s,
             entry_s,

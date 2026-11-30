@@ -96,6 +96,9 @@ struct GemBuildParameters {
     bool keep_tokens_for_rerank =
         false;              // opt-in: keeps bf16 tokens for the AMX MaxSim re-rank
     size_t num_threads = 0; // 0: omp_get_max_threads(), as the IVF runtime does
+    // Read only by the GemTrainingData build: a from-scratch build has no codebook to
+    // refine. 0 (default) skips refine.
+    size_t codebook_refine_epochs = 0;
 };
 
 /// Parameters for `GemIndex::search`. `native_rerank` is rejected with

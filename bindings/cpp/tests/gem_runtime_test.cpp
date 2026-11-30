@@ -1077,6 +1077,44 @@ CATCH_TEST_CASE(
 }
 
 CATCH_TEST_CASE(
+    "GemIndex build from GemTrainingData with codebook_refine_epochs set still builds",
+    "[runtime][gem]"
+) {
+    // Smoke check only: refine numerics are tested in the core codebook unit tests.
+    auto corpus = make_corpus(kNumDocs, 0xbeef);
+
+    GemTrainingData* training = nullptr;
+    GemTrainingParameters train_params{};
+    train_params.num_centroids = kNumCentroids;
+    train_params.num_threads = 1;
+    Status status = GemTrainingData::build(
+        &training, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), train_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto build_params = small_build_params();
+    CATCH_REQUIRE(build_params.codebook_refine_epochs == 0);
+    build_params.codebook_refine_epochs = 2;
+
+    GemIndex* index = nullptr;
+    status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        training,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index->size() == kNumDocs);
+    CATCH_REQUIRE(index->num_centroids() == kNumCentroids);
+
+    GemIndex::destroy(index);
+    GemTrainingData::destroy(training);
+}
+
+CATCH_TEST_CASE(
     "GemTrainingData save/load round trip gives an identical build", "[runtime][gem]"
 ) {
     auto corpus = make_corpus(kNumDocs, 0x1010);
