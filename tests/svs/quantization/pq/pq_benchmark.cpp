@@ -66,13 +66,16 @@ CATCH_TEST_CASE(
     std::uniform_real_distribution<float> value_dist(-10.0F, 10.0F);
 
     fmt::print(
-        "{:>14} {:>10} {:>12} {:>12} {:>12} {:>12} {:>14}\n",
+        "{:>14} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14}\n",
         "num_subspaces",
         "dims",
         "scalar_ns",
         "f32_avx512_ns",
         "f16_avx512_ns",
         "u8_avx512_ns",
+        "f32_avx2_ns",
+        "f16_avx2_ns",
+        "u8_avx2_ns",
         "fp16_ip_ns"
     );
 
@@ -132,6 +135,32 @@ CATCH_TEST_CASE(
                 );
             });
         }
+        double f32_avx2_ns = 0.0;
+        double f16_avx2_ns = 0.0;
+        double u8_avx2_ns = 0.0;
+        if (svs::detail::avx_runtime_flags.is_avx2_supported()) {
+            using Avx2 =
+                pq::detail::PQTableLookupImpl<svs::distance::AVX_AVAILABILITY::AVX2>;
+            f32_avx2_ns = ns_per_call([&] {
+                return Avx2::compute(
+                    table_f32.data(), codes.data(), num_subspaces, num_centroids
+                );
+            });
+            f16_avx2_ns = ns_per_call([&] {
+                return Avx2::compute_f16(
+                    table_f16.data(), codes.data(), num_subspaces, num_centroids
+                );
+            });
+            u8_avx2_ns = ns_per_call([&] {
+                return Avx2::compute_u8(
+                    table_u8.data(),
+                    scale.data(),
+                    codes.data(),
+                    num_subspaces,
+                    num_centroids
+                );
+            });
+        }
 #endif
 
         // Full-precision comparandum: plain fp16 inner product at the same dimension,
@@ -152,13 +181,17 @@ CATCH_TEST_CASE(
         });
 
         fmt::print(
-            "{:>14} {:>10} {:>12.2f} {:>12.2f} {:>12.2f} {:>12.2f} {:>14.2f}\n",
+            "{:>14} {:>10} {:>12.2f} {:>12.2f} {:>12.2f} {:>12.2f} {:>12.2f} {:>12.2f} "
+            "{:>12.2f} {:>14.2f}\n",
             num_subspaces,
             dims,
             scalar_ns,
             f32_avx512_ns,
             f16_avx512_ns,
             u8_avx512_ns,
+            f32_avx2_ns,
+            f16_avx2_ns,
+            u8_avx2_ns,
             fp16_ip_ns
         );
     }

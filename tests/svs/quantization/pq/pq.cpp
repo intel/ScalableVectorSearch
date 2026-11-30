@@ -164,14 +164,52 @@ CATCH_TEST_CASE(
     check(svs::distance::DistanceIP{});
 }
 
-CATCH_TEST_CASE("PQ AVX-512 Kernel Matches Scalar", "[quantization][pq][distance]") {
+// Takes the ISA level as a type and calls it directly, bypassing dispatch, so an AVX-512
+// host still checks the AVX2 kernel.
+template <typename Impl>
+void check_kernels_match_scalar(
+    const std::vector<float>& table,
+    const std::vector<svs::Float16>& table_f16,
+    const std::vector<pq::code_type>& table_u8,
+    const std::vector<float>& scale,
+    const std::vector<pq::code_type>& codes,
+    size_t num_centroids
+) {
+    size_t num_subspaces = codes.size();
+    float scalar_f32 = pq::detail::table_lookup_sum_scalar(
+        table.data(), codes.data(), num_subspaces, num_centroids
+    );
+    float simd_f32 =
+        Impl::compute(table.data(), codes.data(), num_subspaces, num_centroids);
+    CATCH_REQUIRE(simd_f32 == Catch::Approx(scalar_f32).epsilon(0.0001).margin(0.0001));
+
+    float scalar_f16 = pq::detail::table_lookup_sum_scalar_f16(
+        table_f16.data(), codes.data(), num_subspaces, num_centroids
+    );
+    float simd_f16 =
+        Impl::compute_f16(table_f16.data(), codes.data(), num_subspaces, num_centroids);
+    CATCH_REQUIRE(simd_f16 == Catch::Approx(scalar_f16).epsilon(0.0001).margin(0.0001));
+
+    float scalar_u8 = pq::detail::table_lookup_sum_scalar_u8(
+        table_u8.data(), scale.data(), codes.data(), num_subspaces, num_centroids
+    );
+    float simd_u8 = Impl::compute_u8(
+        table_u8.data(), scale.data(), codes.data(), num_subspaces, num_centroids
+    );
+    CATCH_REQUIRE(simd_u8 == Catch::Approx(scalar_u8).epsilon(0.0001).margin(0.0001));
+}
+
+CATCH_TEST_CASE("PQ SIMD Kernels Match Scalar", "[quantization][pq][distance]") {
+    using svs::distance::AVX_AVAILABILITY;
+    namespace detail = pq::detail;
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> value_dist(-10.0F, 10.0F);
     std::uniform_int_distribution<int> code_dist(0, 255);
 
-    for (size_t num_subspaces : {1UL, 7UL, 15UL, 16UL, 17UL, 33UL, 2560UL}) {
+    for (size_t num_subspaces : {1UL, 7UL, 8UL, 9UL, 15UL, 16UL, 17UL, 33UL, 2560UL}) {
         for (size_t num_centroids : {4UL, 256UL}) {
-            std::vector<float> table(num_subspaces * num_centroids);
+            size_t n = num_subspaces * num_centroids;
+            std::vector<float> table(n);
             for (auto& v : table) {
                 v = value_dist(rng);
             }
@@ -179,60 +217,45 @@ CATCH_TEST_CASE("PQ AVX-512 Kernel Matches Scalar", "[quantization][pq][distance
             for (auto& c : codes) {
                 c = static_cast<pq::code_type>(code_dist(rng) % int(num_centroids));
             }
+            // Padded as `QuantizedTable` pads: the sub-dword gathers read past the end.
+            std::vector<svs::Float16> table_f16(n + 1, svs::Float16(0.0F));
+            for (size_t i = 0; i < n; ++i) {
+                table_f16[i] = svs::Float16(table[i]);
+            }
+            std::vector<pq::code_type> table_u8(n + 4, 0);
+            for (size_t i = 0; i < n; ++i) {
+                table_u8[i] = static_cast<pq::code_type>(code_dist(rng));
+            }
+            std::vector<float> scale(num_subspaces, 0.01F);
 
-            float scalar_result = pq::detail::table_lookup_sum_scalar(
-                table.data(), codes.data(), num_subspaces, num_centroids
-            );
-            float dispatched_result = pq::detail::table_lookup_sum(
-                table.data(), codes.data(), num_subspaces, num_centroids
-            );
+            // The dispatched entry points route through whichever level the CPU has.
             CATCH_REQUIRE(
-                dispatched_result ==
-                Catch::Approx(scalar_result).epsilon(0.0001).margin(0.0001)
-            );
-
-#if defined(__x86_64__)
-            if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
-                float avx512_result = pq::detail::table_lookup_sum_avx512(
+                detail::table_lookup_sum(
                     table.data(), codes.data(), num_subspaces, num_centroids
+                ) ==
+                Catch::Approx(detail::table_lookup_sum_scalar(
+                                  table.data(), codes.data(), num_subspaces, num_centroids
+                              ))
+                    .epsilon(0.0001)
+                    .margin(0.0001)
+            );
+            check_kernels_match_scalar<detail::PQTableLookupImpl<AVX_AVAILABILITY::NONE>>(
+                table, table_f16, table_u8, scale, codes, num_centroids
+            );
+#if defined(__x86_64__)
+            if (svs::detail::avx_runtime_flags.is_avx2_supported()) {
+                check_kernels_match_scalar<
+                    detail::PQTableLookupImpl<AVX_AVAILABILITY::AVX2>>(
+                    table, table_f16, table_u8, scale, codes, num_centroids
                 );
-                CATCH_REQUIRE(
-                    avx512_result ==
-                    Catch::Approx(scalar_result).epsilon(0.0001).margin(0.0001)
+            }
+            if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
+                check_kernels_match_scalar<
+                    detail::PQTableLookupImpl<AVX_AVAILABILITY::AVX512>>(
+                    table, table_f16, table_u8, scale, codes, num_centroids
                 );
             }
 #endif
-
-            // Float16 table: scalar fallback vs dispatched (AVX-512 when available).
-            std::vector<svs::Float16> table_f16(table.size());
-            for (size_t i = 0; i < table.size(); ++i) {
-                table_f16[i] = svs::Float16(table[i]);
-            }
-            float scalar_f16 = pq::detail::table_lookup_sum_scalar_f16(
-                table_f16.data(), codes.data(), num_subspaces, num_centroids
-            );
-            float dispatched_f16 = pq::detail::table_lookup_sum_f16(
-                table_f16.data(), codes.data(), num_subspaces, num_centroids
-            );
-            CATCH_REQUIRE(
-                dispatched_f16 == Catch::Approx(scalar_f16).epsilon(0.0001).margin(0.0001)
-            );
-
-            // UInt8 table: fixed per-subspace scale, scalar fallback vs dispatched.
-            std::vector<pq::code_type> table_u8(table.size());
-            std::vector<float> scale(num_subspaces, 0.01F);
-            for (size_t i = 0; i < table.size(); ++i) {
-                table_u8[i] = static_cast<pq::code_type>(code_dist(rng));
-            }
-            float scalar_u8 = pq::detail::table_lookup_sum_scalar_u8(
-                table_u8.data(), scale.data(), codes.data(), num_subspaces, num_centroids
-            );
-            float dispatched_u8 = pq::detail::table_lookup_sum_u8(
-                table_u8.data(), scale.data(), codes.data(), num_subspaces, num_centroids
-            );
-            CATCH_REQUIRE(
-                dispatched_u8 == Catch::Approx(scalar_u8).epsilon(0.0001).margin(0.0001)
-            );
         }
     }
 }

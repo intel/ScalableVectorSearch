@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__)
@@ -111,10 +112,11 @@ inline float table_lookup_sum_scalar_u8(
 ///
 /// The generic (unspecialized) template is the scalar fallback used for `AVX_AVAILABILITY
 /// ::NONE` and for any ISA this header was not explicitly specialized for; `avx512.cpp`
-/// instantiates the `AVX512` specializations below at `-march=cascadelake`, following the
-/// pattern of the distance kernels in `svs/multi-arch/x86/preprocessor.h`.
+/// and `avx2.cpp` instantiate the `AVX512` and `AVX2` specializations below at
+/// `-march=cascadelake` and `-march=haswell`, following the pattern of the distance
+/// kernels in `svs/multi-arch/x86/preprocessor.h`.
 ///
-/// The unused second parameter keeps the `AVX512` case a partial (not full) specialization:
+/// The unused second parameter keeps each ISA case a partial (not full) specialization:
 /// a full specialization's in-class member bodies get ordinary per-TU `inline` linkage and
 /// are dropped by the optimizer whenever this TU never calls them, so `avx512.cpp`'s
 /// `template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512>;` would silently emit
@@ -287,25 +289,153 @@ template <typename Unused> struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512, Un
 };
 
 #endif // SVS_AVX512_F
+
+SVS_VALIDATE_BOOL_ENV(SVS_AVX2)
+#if !SVS_AVX512_F && SVS_AVX2
+
+// Needs F16C and FMA from avx2.cpp's `-march=haswell`. On SPR, f32/u8 gathers beat scalar
+// loads (u8 1.3x at 112 threads); for f16, scalar loads beat the gather 1.4x on one core.
+template <typename Unused> struct PQTableLookupImpl<AVX_AVAILABILITY::AVX2, Unused> {
+    SVS_NOINLINE static float compute(
+        const float* table,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        const __m256i row_offsets = lane_row_offsets(num_centroids);
+        __m256 acc = _mm256_setzero_ps();
+
+        size_t sp = 0;
+        for (; sp + 8 <= num_subspaces; sp += 8) {
+            __m256i idx = _mm256_add_epi32(row_offsets, load_codes(codes + sp));
+            acc =
+                _mm256_add_ps(acc, _mm256_i32gather_ps(table + sp * num_centroids, idx, 4));
+        }
+
+        float sum = reduce_add(acc);
+        for (; sp < num_subspaces; ++sp) {
+            sum += table[sp * num_centroids + codes[sp]];
+        }
+        return sum;
+    }
+
+    SVS_NOINLINE static float compute_f16(
+        const Float16* table,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        const auto* table_raw = reinterpret_cast<const std::uint16_t*>(table);
+        __m256 acc = _mm256_setzero_ps();
+
+        size_t sp = 0;
+        for (; sp + 8 <= num_subspaces; sp += 8) {
+            __m128i halves = load_halves(
+                table_raw + sp * num_centroids,
+                codes + sp,
+                num_centroids,
+                std::make_index_sequence<8>{}
+            );
+            acc = _mm256_add_ps(acc, _mm256_cvtph_ps(halves));
+        }
+
+        float sum = reduce_add(acc);
+        for (; sp < num_subspaces; ++sp) {
+            sum += float{table[sp * num_centroids + codes[sp]]};
+        }
+        return sum;
+    }
+
+    SVS_NOINLINE static float compute_u8(
+        const std::uint8_t* table,
+        const float* scale,
+        const code_type* codes,
+        size_t num_subspaces,
+        size_t num_centroids
+    ) {
+        const __m256i row_offsets = lane_row_offsets(num_centroids);
+        const __m256i byte_mask = _mm256_set1_epi32(0xFF);
+        __m256 acc = _mm256_setzero_ps();
+
+        size_t sp = 0;
+        for (; sp + 8 <= num_subspaces; sp += 8) {
+            __m256i idx = _mm256_add_epi32(row_offsets, load_codes(codes + sp));
+            const auto* base = reinterpret_cast<const int*>(table + sp * num_centroids);
+            __m256i raw = _mm256_and_si256(_mm256_i32gather_epi32(base, idx, 1), byte_mask);
+            acc =
+                _mm256_fmadd_ps(_mm256_cvtepi32_ps(raw), _mm256_loadu_ps(scale + sp), acc);
+        }
+
+        float sum = reduce_add(acc);
+        for (; sp < num_subspaces; ++sp) {
+            sum += static_cast<float>(table[sp * num_centroids + codes[sp]]) * scale[sp];
+        }
+        return sum;
+    }
+
+  private:
+    // Offsets are relative to the block's first row, so 32-bit lanes never overflow
+    // however large `num_subspaces * num_centroids` gets.
+    static __m256i lane_row_offsets(size_t num_centroids) {
+        return _mm256_mullo_epi32(
+            _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+            _mm256_set1_epi32(static_cast<int>(num_centroids))
+        );
+    }
+
+    static __m256i load_codes(const code_type* codes) {
+        return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(codes))
+        );
+    }
+
+    template <size_t... Lane>
+    static __m128i load_halves(
+        const std::uint16_t* rows,
+        const code_type* codes,
+        size_t num_centroids,
+        std::index_sequence<Lane...> /*lanes*/
+    ) {
+        __m128i v = _mm_setzero_si128();
+        ((v = _mm_insert_epi16(v, rows[Lane * num_centroids + codes[Lane]], Lane)), ...);
+        return v;
+    }
+
+    static float reduce_add(__m256 v) {
+        __m128 x = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+        x = _mm_add_ss(x, _mm_movehdup_ps(x));
+        return _mm_cvtss_f32(x);
+    }
+};
+
+#endif // !SVS_AVX512_F && SVS_AVX2
 #endif // defined(__x86_64__)
 
 #if defined(__x86_64__)
 extern template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512>;
+extern template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX2>;
 #endif
+
+// Single place that maps the running CPU to a kernel level; `f` receives an empty
+// `PQTableLookupImpl<level>` and calls the static member it needs.
+template <typename F> float dispatch_table_lookup(F&& f) {
+#if defined(__x86_64__)
+    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
+        return f(PQTableLookupImpl<AVX_AVAILABILITY::AVX512>{});
+    }
+    if (svs::detail::avx_runtime_flags.is_avx2_supported()) {
+        return f(PQTableLookupImpl<AVX_AVAILABILITY::AVX2>{});
+    }
+#endif
+    return f(PQTableLookupImpl<AVX_AVAILABILITY::NONE>{});
+}
 
 inline float table_lookup_sum(
     const float* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
 ) {
-#if defined(__x86_64__)
-    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
-        return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute(
-            table, codes, num_subspaces, num_centroids
-        );
-    }
-#endif
-    return PQTableLookupImpl<AVX_AVAILABILITY::NONE>::compute(
-        table, codes, num_subspaces, num_centroids
-    );
+    return dispatch_table_lookup([&](auto impl) {
+        return decltype(impl)::compute(table, codes, num_subspaces, num_centroids);
+    });
 }
 
 // Kept only so the "AVX-512 kernel matches scalar" unit test can still call the AVX-512
@@ -323,16 +453,9 @@ inline float table_lookup_sum_avx512(
 inline float table_lookup_sum_f16(
     const Float16* table, const code_type* codes, size_t num_subspaces, size_t num_centroids
 ) {
-#if defined(__x86_64__)
-    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
-        return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute_f16(
-            table, codes, num_subspaces, num_centroids
-        );
-    }
-#endif
-    return PQTableLookupImpl<AVX_AVAILABILITY::NONE>::compute_f16(
-        table, codes, num_subspaces, num_centroids
-    );
+    return dispatch_table_lookup([&](auto impl) {
+        return decltype(impl)::compute_f16(table, codes, num_subspaces, num_centroids);
+    });
 }
 
 inline float table_lookup_sum_u8(
@@ -342,16 +465,10 @@ inline float table_lookup_sum_u8(
     size_t num_subspaces,
     size_t num_centroids
 ) {
-#if defined(__x86_64__)
-    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
-        return PQTableLookupImpl<AVX_AVAILABILITY::AVX512>::compute_u8(
-            table, scale, codes, num_subspaces, num_centroids
-        );
-    }
-#endif
-    return PQTableLookupImpl<AVX_AVAILABILITY::NONE>::compute_u8(
-        table, scale, codes, num_subspaces, num_centroids
-    );
+    return dispatch_table_lookup([&](auto impl) {
+        return decltype(impl
+        )::compute_u8(table, scale, codes, num_subspaces, num_centroids);
+    });
 }
 
 // Per-core L2 size in bytes, or 1 MiB if the host does not report one (`sysconf`
@@ -734,9 +851,9 @@ class QuantizedTable {
     }
 
   private:
-    // The AVX-512 f16/u8 gathers read a 4-byte dword at a sub-4-byte stride, so the last
-    // valid lane's read runs past the logical end of the table; this padding keeps that
-    // inside the allocation. See `PQTableLookupImpl::compute_f16`/`compute_u8`.
+    // The AVX-512 and AVX2 f16/u8 gathers read a 4-byte dword at a sub-4-byte stride, so
+    // the last valid lane's read runs past the logical end of the table; this padding
+    // keeps that inside the allocation. See `PQTableLookupImpl::compute_f16`/`compute_u8`.
     static constexpr size_t f16_padding = 1;
     static constexpr size_t u8_padding = 4;
 
