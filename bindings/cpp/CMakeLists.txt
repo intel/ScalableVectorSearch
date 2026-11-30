@@ -68,11 +68,13 @@ if (SVS_RUNTIME_ENABLE_GEM)
     message(STATUS "SVS runtime will be built with GEM support (requires MKL)")
     list(APPEND SVS_RUNTIME_HEADERS
         include/svs/runtime/gem_index.h
+        include/svs/runtime/maxsim_reranker.h
     )
     list(APPEND SVS_RUNTIME_SOURCES
         src/gem_index_impl.h
         src/gem_flat_index_impl.h
         src/gem_index.cpp
+        src/maxsim_reranker.cpp
     )
 else()
     message(STATUS "SVS runtime will be built without GEM support")

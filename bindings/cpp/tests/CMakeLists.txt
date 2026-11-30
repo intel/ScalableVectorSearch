@@ -49,7 +49,10 @@ if (SVS_RUNTIME_ENABLE_IVF)
 endif()
 
 if (SVS_RUNTIME_ENABLE_GEM)
-    list(APPEND TEST_SOURCES ${CMAKE_CURRENT_LIST_DIR}/gem_runtime_test.cpp)
+    list(APPEND TEST_SOURCES
+        ${CMAKE_CURRENT_LIST_DIR}/gem_runtime_test.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/maxsim_reranker_test.cpp
+    )
 endif()
 
 add_executable(svs_runtime_test ${TEST_SOURCES})
