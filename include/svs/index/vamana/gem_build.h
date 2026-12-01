@@ -93,12 +93,30 @@ struct GemBuildReport {
     size_t edges_added = 0;
     size_t edges_forced_unsafe = 0;
     bool stalled = false;
+    /// qEMD pair-cache lookups and hits over the whole build; both zero with it off.
+    uint64_t pair_cache_lookups = 0;
+    uint64_t pair_cache_hits = 0;
+
+    double pair_cache_hit_rate() const {
+        return pair_cache_lookups == 0 ? 0.0
+                                       : static_cast<double>(pair_cache_hits) /
+                                             static_cast<double>(pair_cache_lookups);
+    }
 };
 
-/// Whether `build_gem_graph` puts a `PairDistanceCache` in front of qEMD. On solves each
-/// pair in address order, so its distances differ from Off's by qEMD's asymmetric rounding
-/// at most; it trades memory (see `PairDistanceCache::for_documents`) for build time.
-enum class GemPairCache { Off, On };
+/// Whether `build_gem_graph` puts a `PairDistanceCache` in front of qEMD, and how much
+/// memory it may use. Enabled solves each pair in address order, so its distances differ
+/// from Off's by qEMD's asymmetric rounding at most; it trades up to `budget_bytes` (see
+/// `PairDistanceCache::for_documents`) for build time.
+struct GemPairCache {
+    bool enabled = false;
+    size_t budget_bytes = svs::distance::PairDistanceCache::kDefaultBudgetBytes;
+
+    static const GemPairCache Off;
+    static const GemPairCache On;
+};
+inline constexpr GemPairCache GemPairCache::Off{false};
+inline constexpr GemPairCache GemPairCache::On{true};
 
 namespace gem_build_detail {
 // VamanaBuilder and the skips select behaviour from these traits, so a decorator that
@@ -203,22 +221,29 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
     const Allocator& graph_allocator = {},
     svs::logging::logger_ptr logger = svs::logging::get()
 ) {
-    if (pair_cache == GemPairCache::On) {
+    if (pair_cache.enabled) {
         gem_build_detail::require_same_distance_traits<
             svs::distance::QEmd,
             svs::distance::PairCachedQEmd,
             typename IdSets::const_value_type>();
-        auto cached = svs::distance::PairCachedQEmd{
-            distance, svs::distance::PairDistanceCache::for_documents(data.size())};
-        return gem_build_detail::build_gem_graph_with(
+        auto cache = svs::distance::PairDistanceCache::for_documents(
+            data.size(), pair_cache.budget_bytes
+        );
+        // The decorator is a temporary so that it and every copy have reported their
+        // counts by the time `usage()` is read; a named one would undercount.
+        auto result = gem_build_detail::build_gem_graph_with(
             data,
-            cached,
+            svs::distance::PairCachedQEmd{distance, cache},
             params,
             threadpool,
             entry_point,
             graph_allocator,
             std::move(logger)
         );
+        auto usage = cache->usage();
+        result.second.pair_cache_lookups = usage.lookups;
+        result.second.pair_cache_hits = usage.hits;
+        return result;
     }
     return gem_build_detail::build_gem_graph_with(
         data, distance, params, threadpool, entry_point, graph_allocator, std::move(logger)
