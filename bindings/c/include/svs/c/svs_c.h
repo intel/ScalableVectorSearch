@@ -592,19 +592,19 @@ struct svs_memory_breakdown {
 /// get_size, get_num_threads) always take a shared lock and may run concurrently.
 ///
 /// With SVS_SYNC_KIND_GLOBAL, mutating operations (add_points, delete_points,
-/// consolidate, compact, save, set_num_threads) take an exclusive lock.
+/// consolidate, compact, save, set_num_threads) take an exclusive lock. Memory queries
+/// and use as a conversion source take a shared lock.
 ///
 /// With SVS_SYNC_KIND_FINE_GRAIN, the handle is backed by a concurrent index that
-/// synchronizes updates itself: add_points, delete_points, consolidate and compact take a
-/// shared lock and run alongside searches and each other (compact still waits for
-/// in-flight operations inside the index). Only save, set_num_threads, memory queries
-/// and use as a conversion source take an exclusive lock.
+/// synchronizes online updates. Add, delete, repair and consolidate take a shared lock
+/// and may run alongside searches and each other. Compaction, save, set_num_threads,
+/// memory queries and use as a conversion source take an exclusive lock.
 ///
 /// @remarks Synchronization covers operations on the index only:
 /// * svs_index_free() must not run concurrently with any other call on the same handle.
 /// * Each thread must use its own svs_search_results_t and svs_error_h.
-/// * The lock gives no writer priority: under sustained read load, readers may starve
-///   operations that need an exclusive lock.
+/// * Once an exclusive caller acquires the gate, new shared calls wait while earlier
+///   calls finish. Admission order at the gate is unspecified.
 /// * With FINE_GRAIN, counts returned by add_points/delete_points and the index size
 ///   reflect a point in time and may be affected by concurrent updates.
 /// * With FINE_GRAIN, search, add_points and delete_points accept at most one query,

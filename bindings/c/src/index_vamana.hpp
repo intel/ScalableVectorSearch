@@ -161,10 +161,7 @@ struct DynamicIndexVamana : public DynamicIndex {
 
 /// Dynamic index backed by svs::ConcurrentDynamicVamana.
 ///
-/// The index synchronizes add/delete/consolidate/compact itself, so they take the shared
-/// lock alongside searches. Operations that are not thread-safe in the index (save,
-/// set_num_threads) and whole-index reads (memory breakdown, use as a conversion source)
-/// take the exclusive lock.
+/// See `svs_sync_kind` for the handle's locking contract.
 struct ConcurrentIndexVamana : public DynamicIndexVamana {
     ConcurrentIndexVamana(
         const IndexBuilder& builder, svs::DynamicVamana&& index, svs_sync_kind_t sync_kind
@@ -193,8 +190,8 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
     size_t repair(const DeleteResponse& response) override;
 
     void compact(size_t batchsize) override {
-        // exclusive lock prevents potential deadlock in case of custom threadpool takes
-        // internal mutex in parallel_for method
+        // Drain filtered searches before taking the storage lock. Their pool workers
+        // can wait for that lock while compaction needs the same pool to finish.
         auto lock = write_lock();
         compact_unlocked(batchsize);
     }
