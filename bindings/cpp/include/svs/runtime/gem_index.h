@@ -102,6 +102,9 @@ struct GemBuildParameters {
     // qEMD lower-bound skip aggressiveness for search and prune: 0 disables it. Not
     // saved with the index, like `start`.
     float qemd_skip_s = 0.0f;
+    // Off by default (candidate 7, notes/research/2026-12-01-vectorizable-transport-
+    // solver.md): a 128 MiB exact-value cache for repeated qEMD pairs during this build.
+    bool qemd_pair_cache = false;
 };
 
 /// Parameters for `GemIndex::search`. `native_rerank` is rejected with
