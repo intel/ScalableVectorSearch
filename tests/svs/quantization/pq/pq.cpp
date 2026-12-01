@@ -17,6 +17,7 @@
 // svs
 #include "svs/quantization/pq/pq.h"
 #include "svs/core/data/simple.h"
+#include "svs/core/medioid.h"
 #include "svs/extensions/flat/pq.h"
 #include "svs/extensions/vamana/pq.h"
 #include "svs/index/flat/flat.h"
@@ -33,12 +34,14 @@
 #include "fmt/core.h"
 
 // catch2
+#include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 
 // stl
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <span>
 #include <sstream>
 #include <vector>
 
@@ -496,4 +499,58 @@ CATCH_TEST_CASE("PQ Encode Error On Real Dataset", "[quantization][pq]") {
         total_error / norm_sq
     );
     CATCH_REQUIRE(total_error / norm_sq < 1.0);
+}
+
+namespace {
+
+svs::data::SimpleData<float> decode_all(const auto& pq_data) {
+    auto decoded = svs::data::SimpleData<float>(pq_data.size(), pq_data.dimensions());
+    pq::Decoder decode{pq_data.get_codebooks()};
+    for (size_t i = 0; i < pq_data.size(); ++i) {
+        decoded.set_datum(i, decode(pq_data.get_datum(i)));
+    }
+    return decoded;
+}
+
+double distance_to_mean(const std::vector<double>& mean, std::span<const float> datum) {
+    double distance = 0.0;
+    for (size_t k = 0; k < mean.size(); ++k) {
+        double diff = mean[k] - static_cast<double>(datum[k]);
+        distance += diff * diff;
+    }
+    return distance;
+}
+
+} // namespace
+
+CATCH_TEST_CASE("PQ Vamana Entry Point Is The Decoded Medioid", "[quantization][pq]") {
+    const size_t n = 1000;
+    const size_t dims = 64;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 64;
+    auto data = random_dataset(n, dims, 0xe471);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    using DataType = pq::PQDataset<svs::Dynamic, svs::lib::Allocator<pq::code_type>>;
+    auto pq_data = DataType::compress(data, subspace_width, num_centroids, threadpool);
+    auto decoded = decode_all(pq_data);
+
+    // Pairwise sums reduce in a thread-dependent order, so near-ties may pick a different
+    // index; compare the distance to the decoded mean instead.
+    auto check = [&](auto&& predicate) {
+        size_t entry_point = svs::index::vamana::extensions::compute_entry_point(
+            pq_data, threadpool, predicate
+        );
+        size_t expected = svs::utils::find_medioid(decoded, threadpool, predicate);
+        CATCH_REQUIRE(predicate(entry_point));
+        auto mean = svs::utils::compute_medioid(decoded, threadpool, predicate);
+        CATCH_REQUIRE(
+            distance_to_mean(mean, decoded.get_datum(entry_point)) ==
+            Catch::Approx(distance_to_mean(mean, decoded.get_datum(expected)))
+        );
+        return expected;
+    };
+
+    size_t unrestricted = check(svs::lib::ReturnsTrueType{});
+    check([unrestricted](size_t i) { return i != unrestricted && i % 2 == 1; });
 }

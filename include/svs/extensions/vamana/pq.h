@@ -42,6 +42,19 @@ auto svs_invoke(
     );
 }
 
+// `get_datum` yields the code bytes, not `dimensions()` floats, so the default medioid
+// would average codes; decode so the entry point is the medioid of the vectors searched.
+template <IsPQData Data, threads::ThreadPool Pool, typename Predicate>
+size_t svs_invoke(
+    svs::tag_t<svs::index::vamana::extensions::compute_entry_point>,
+    const Data& data,
+    Pool& threadpool,
+    Predicate&& predicate
+) {
+    // `find_medioid` copies the map per worker, so each thread decodes into its own buffer.
+    return utils::find_medioid(data, threadpool, predicate, Decoder{data.get_codebooks()});
+}
+
 /////
 ///// Vamana Build
 /////
