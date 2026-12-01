@@ -24,6 +24,7 @@
 // svs
 #include "svs/core/data/simple.h"
 #include "svs/core/distance.h"
+#include "svs/core/kmeans_emeans.h"
 #include "svs/core/kmeans_training.h"
 #include "svs/lib/avx_detection.h"
 #include "svs/lib/exception.h"
@@ -532,11 +533,18 @@ inline TableType resolve_auto_table_type(size_t num_subspaces, size_t num_centro
 
 } // namespace detail
 
+/// @brief K-means algorithm used to train each subspace's codebook.
+enum class PQTrainer { EMeans, Lloyd };
+
 /// @brief Parameters controlling per-subspace k-means training.
 struct PQTrainingParameters {
-    /// Lloyd iterations per subspace.
+    /// K-means algorithm for each subspace's codebook.
+    PQTrainer trainer = PQTrainer::EMeans;
+    /// E-means settings; read only when `trainer` is `PQTrainer::EMeans`.
+    kmeans::EMeansParameters emeans{};
+    /// Lloyd iterations per subspace; read only when `trainer` is `PQTrainer::Lloyd`.
     size_t num_iterations = 25;
-    /// Minibatch size passed to the shared k-means trainer.
+    /// Minibatch size passed to the Lloyd trainer; read only for `PQTrainer::Lloyd`.
     size_t minibatch_size = 1 << 16;
     /// How many whole vectors to sample once, up front, for all subspaces.
     size_t max_training_vectors = 1 << 17;
@@ -668,16 +676,21 @@ data::SimpleData<float> sample_training_set(
     );
 }
 
-// Train one subspace's codebook: slice the shared sample down to its `width` columns,
-// then run the shared Lloyd trainer (always L2, per Jegou et al. 2011: the per-subspace
-// quantizer minimizes residual error, independent of the whole-vector metric).
-inline void train_subspace(
+// Shared by both trainers so each subspace starts from the same centroids and rng state.
+struct SubspaceProblem {
+    data::SimpleData<float> sub_train;
+    data::SimpleData<float> initial;
+    std::mt19937 rng;
+};
+
+template <threads::ThreadPool Pool>
+SubspaceProblem make_subspace_problem(
     const data::SimpleData<float>& sample,
     size_t subspace,
     size_t width,
     size_t num_centroids,
     const PQTrainingParameters& params,
-    data::SimpleData<float>& codebook_out
+    Pool& inner_pool
 ) {
     size_t num_training = sample.size();
     data::SimpleData<float> sub_train{num_training, width};
@@ -687,23 +700,94 @@ inline void train_subspace(
 
     std::mt19937 local_rng(params.seed + 1 + subspace);
     std::vector<size_t> cids(num_centroids);
-    auto inner_pool = threads::as_threadpool(1);
     auto centroids = svs::kmeans::init_centroids<float>(
         sub_train, cids, num_centroids, local_rng, inner_pool
     );
+    return SubspaceProblem{std::move(sub_train), std::move(centroids), local_rng};
+}
 
-    size_t minibatch = std::min(params.minibatch_size, num_training);
+inline void store_subspace_codebook(
+    const data::SimpleData<float>& trained,
+    size_t subspace,
+    size_t num_centroids,
+    data::SimpleData<float>& codebook_out
+) {
+    for (size_t c = 0; c < num_centroids; ++c) {
+        codebook_out.set_datum(subspace * num_centroids + c, trained.get_datum(c));
+    }
+}
+
+// Both trainers are always L2, per Jegou et al. 2011: the per-subspace quantizer
+// minimizes residual error, independent of the whole-vector metric.
+inline void train_subspace_lloyd(
+    const data::SimpleData<float>& sample,
+    size_t subspace,
+    size_t width,
+    size_t num_centroids,
+    const PQTrainingParameters& params,
+    data::SimpleData<float>& codebook_out
+) {
+    auto inner_pool = threads::as_threadpool(1);
+    auto problem =
+        make_subspace_problem(sample, subspace, width, num_centroids, params, inner_pool);
+
+    size_t minibatch = std::min(params.minibatch_size, sample.size());
     auto matmul = data::SimpleData<float>{minibatch, num_centroids};
     auto distance = distance::DistanceL2{};
     auto timer = lib::Timer{};
     auto trained_params =
         svs::kmeans::KMeansTrainingParameters{params.num_iterations, minibatch};
     auto trained = svs::kmeans::kmeans_training(
-        trained_params, sub_train, distance, centroids, matmul, local_rng, inner_pool, timer
+        trained_params,
+        problem.sub_train,
+        distance,
+        problem.initial,
+        matmul,
+        problem.rng,
+        inner_pool,
+        timer
     );
+    store_subspace_codebook(trained, subspace, num_centroids, codebook_out);
+}
 
-    for (size_t c = 0; c < num_centroids; ++c) {
-        codebook_out.set_datum(subspace * num_centroids + c, trained.get_datum(c));
+inline void train_subspace_emeans(
+    const data::SimpleData<float>& sample,
+    size_t subspace,
+    size_t width,
+    size_t num_centroids,
+    const PQTrainingParameters& params,
+    data::SimpleData<float>& codebook_out
+) {
+    auto inner_pool = threads::as_threadpool(1);
+    auto problem =
+        make_subspace_problem(sample, subspace, width, num_centroids, params, inner_pool);
+    auto timer = lib::Timer{};
+    auto emeans_params = params.emeans;
+    emeans_params.compute_objective = false;
+    auto trained = svs::kmeans::emeans_train(
+        emeans_params,
+        problem.sub_train,
+        std::move(problem.initial),
+        problem.rng,
+        inner_pool,
+        timer
+    );
+    store_subspace_codebook(trained.centroids, subspace, num_centroids, codebook_out);
+}
+
+// `train_codebooks` clamps `num_centroids` to the sample size, which emeans_train requires.
+inline void train_subspace(
+    const data::SimpleData<float>& sample,
+    size_t subspace,
+    size_t width,
+    size_t num_centroids,
+    const PQTrainingParameters& params,
+    data::SimpleData<float>& codebook_out
+) {
+    if (params.trainer == PQTrainer::Lloyd) {
+        train_subspace_lloyd(sample, subspace, width, num_centroids, params, codebook_out);
+    } else {
+        train_subspace_emeans(sample, subspace, width, num_centroids, params, codebook_out);
     }
 }
 
@@ -1218,6 +1302,6 @@ adapt_for_self(const Data& data, const Distance& SVS_UNUSED(distance)) {
 #else
 
 #error \
-    "svs/quantization/pq/pq.h needs SVS_ENABLE_PQ=1 (cmake: SVS_EXPERIMENTAL_ENABLE_PQ=YES); it pulls in Intel MKL through kmeans_training.h."
+    "svs/quantization/pq/pq.h needs SVS_ENABLE_PQ=1 (cmake: SVS_EXPERIMENTAL_ENABLE_PQ=YES); it pulls in Intel MKL through kmeans_training.h and kmeans_emeans.h."
 
 #endif // SVS_ENABLE_PQ
