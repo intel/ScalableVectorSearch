@@ -34,6 +34,7 @@
 
 // stl
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -838,7 +839,8 @@ class QuantizedTable {
             case TableType::Float32:
                 return detail::table_lookup_sum(f32_.data(), codes.data(), ns_, nc_);
             case TableType::Float16:
-                return detail::table_lookup_sum_f16(f16_.data(), codes.data(), ns_, nc_);
+                return detail::table_lookup_sum_f16(f16_.data(), codes.data(), ns_, nc_) *
+                       f16_scale_;
             case TableType::UInt8:
                 return detail::table_lookup_sum_u8(
                            u8_.data(), scale_.data(), codes.data(), ns_, nc_
@@ -857,11 +859,23 @@ class QuantizedTable {
     static constexpr size_t f16_padding = 1;
     static constexpr size_t u8_padding = 4;
 
+    // Unscaled entries above fp16's 65504 (unnormalized data) become inf or NaN codes. A
+    // power-of-two scale only shifts the exponent, so it costs no mantissa precision.
     void quantize_f16() {
+        constexpr float f16_max = 65504.0F;
         size_t n = ns_ * nc_;
+        float max_abs = 0.0F;
+        for (size_t i = 0; i < n; ++i) {
+            max_abs = std::max(max_abs, std::abs(f32_[i]));
+        }
+        int exponent = 0;
+        while (std::isfinite(max_abs) && std::ldexp(max_abs, -exponent) > f16_max) {
+            ++exponent;
+        }
+        f16_scale_ = std::ldexp(1.0F, exponent);
         f16_.assign(n + f16_padding, Float16(0.0F));
         for (size_t i = 0; i < n; ++i) {
-            f16_[i] = Float16(f32_[i]);
+            f16_[i] = Float16(std::ldexp(f32_[i], -exponent));
         }
     }
 
@@ -899,6 +913,7 @@ class QuantizedTable {
     size_t nc_ = 0;
     std::vector<float> f32_;
     std::vector<Float16> f16_;
+    float f16_scale_ = 1.0F;
     std::vector<code_type> u8_;
     std::vector<float> scale_;
     float bias_total_ = 0.0F;

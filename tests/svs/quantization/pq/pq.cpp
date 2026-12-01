@@ -299,6 +299,49 @@ CATCH_TEST_CASE("PQ Table Type Accuracy", "[quantization][pq][distance]") {
     check.template operator()<svs::distance::DistanceIP>(pq::TableType::UInt8, 0.1);
 }
 
+CATCH_TEST_CASE("PQ Float16 Table Beyond The fp16 Range", "[quantization][pq][distance]") {
+    const size_t n = 300;
+    const size_t dims = 64;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 64;
+
+    // Unnormalized data: partial L2 and IP entries reach ~1e6, far past fp16's 65504. The
+    // error floor is scaled with the data (1000^2) so near-zero inner products do not fail.
+    auto data = random_dataset(n, dims, 0xf16f16);
+    auto query_data = random_dataset(10, dims, 0xf16f17);
+    for (auto* set : {&data, &query_data}) {
+        for (size_t i = 0; i < set->size(); ++i) {
+            for (auto& v : set->get_datum(i)) {
+                v *= 1000.0F;
+            }
+        }
+    }
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+    auto codes = pq::encode(data, codebooks, threadpool);
+
+    auto check = [&]<typename Distance>() {
+        pq::AsymmetricDistance<Distance> reference{codebooks, pq::TableType::Float32};
+        pq::AsymmetricDistance<Distance> approx{codebooks, pq::TableType::Float16};
+        for (size_t q = 0; q < query_data.size(); ++q) {
+            auto query = query_data.get_datum(q);
+            svs::distance::maybe_fix_argument(reference, query);
+            svs::distance::maybe_fix_argument(approx, query);
+            for (size_t i = 0; i < n; ++i) {
+                float ref = reference.compute(codes.get_datum(i));
+                float act = approx.compute(codes.get_datum(i));
+                CATCH_REQUIRE(std::isfinite(act));
+                CATCH_REQUIRE(
+                    std::abs(double(act) - double(ref)) <=
+                    0.01 * std::max(1e6, std::abs(double(ref)))
+                );
+            }
+        }
+    };
+    check.template operator()<svs::distance::DistanceL2>();
+    check.template operator()<svs::distance::DistanceIP>();
+}
+
 CATCH_TEST_CASE("PQ Default Table Type Is Float32", "[quantization][pq]") {
     const size_t subspace_width = 8;
     const size_t num_centroids = 64;
