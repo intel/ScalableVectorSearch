@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -571,5 +572,50 @@ CATCH_TEST_CASE("Vamana Cancelled Search", "[graph_index][dynamic_index][cancel]
         auto cancelled = index.make_batch_iterator(query);
         cancelled.next(batch, []() { return true; });
         CATCH_REQUIRE(cancelled.size() < batch);
+    }
+
+    // Without any cancel, a row with fewer than k live points holds them first, then
+    // markers.
+    auto check_short = [&](auto& index, auto to_row, size_t live) {
+        const size_t marker = std::numeric_limits<size_t>::max();
+        svs::QueryResult<size_t> results{queries.size(), num_neighbors};
+        index.search(results.view(), queries.cview(), sp);
+        for (size_t q = 0; q < queries.size(); ++q) {
+            std::set<size_t> seen;
+            for (size_t j = 0; j < live; ++j) {
+                CATCH_REQUIRE(results.index(q, j) != marker);
+                CATCH_REQUIRE(to_row(results.index(q, j)) < live);
+                seen.insert(results.index(q, j));
+            }
+            CATCH_REQUIRE(seen.size() == live);
+            for (size_t j = live; j < num_neighbors; ++j) {
+                CATCH_REQUIRE(results.index(q, j) == marker);
+            }
+        }
+    };
+
+    CATCH_SECTION("Static index with fewer than k points") {
+        const size_t live = 5;
+        svs::data::SimpleData<float> small(live, data.dimensions());
+        for (size_t i = 0; i < live; ++i) {
+            small.set_datum(i, data.get_datum(i));
+        }
+        auto index = svs::index::vamana::auto_build(parameters, small, Distance(), 2);
+        check_short(
+            index, [](size_t id) { return id; }, live
+        );
+    }
+
+    CATCH_SECTION("Dynamic index with fewer than k live points") {
+        const size_t live = 5;
+        std::vector<size_t> ids(data.size());
+        std::iota(ids.begin(), ids.end(), size_t{0});
+        auto index = svs::index::vamana::MutableVamanaIndex(
+            parameters, test_dataset::data_blocked_f32(), ids, Distance(), 2
+        );
+        index.delete_entries(std::span<const size_t>(ids).subspan(live));
+        check_short(
+            index, [](size_t id) { return id; }, live
+        );
     }
 }

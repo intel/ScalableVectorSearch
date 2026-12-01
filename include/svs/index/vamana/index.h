@@ -557,12 +557,12 @@ class VamanaIndex {
     ///     ``bool operator()()``. Note: This predicate should be thread-safe as it can be
     ///     called concurrently by different threads during the search. Once it returns
     ///     ``true`` it must keep returning ``true`` for the rest of the call.
-    ///     After a cancel, each row holds the neighbors found so far (nearest first,
-    ///     final distances, external IDs), followed by the invalid-neighbor marker
-    ///     ``type_traits::sentinel_v<Neighbor<I>, Cmp>`` (max ID, worst distance).
-    ///     Queries that had not started may hold only their entry points. Treat every
-    ///     slot whose ID is the marker as empty: in the concurrent index a marker can
-    ///     also appear mid-row.
+    ///     A row with fewer than ``num_neighbors`` valid neighbors (cancelled or not) holds
+    ///     them first (nearest first, final distances, external IDs), padded with the
+    ///     invalid-neighbor marker ``type_traits::sentinel_v<Neighbor<I>, Cmp>`` (max ID,
+    ///     worst distance). After a cancel, queries that had not started may hold only
+    ///     their entry points. Treat every slot whose ID is the marker as empty: in the
+    ///     concurrent index a marker can also appear mid-row.
     ///
     /// Perform a multi-threaded graph search over the index, overwriting the contents
     /// of ``result`` with the results of search.

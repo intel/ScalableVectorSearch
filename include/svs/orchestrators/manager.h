@@ -73,7 +73,7 @@ template <typename IFace> class ManagerInterface : public IFace {
     virtual void set_search_parameters(const search_parameters_type&) = 0;
 
     // Cancel callback must be thread-safe and can be called multiple times
-    // Vamana: after a cancel, `results` holds the neighbors found so far, padded with the
+    // Vamana: a row with fewer than k valid neighbors (cancelled or not) is padded with the
     // invalid-neighbor marker (see VamanaIndex::search). Other index types: contents of
     // `results` are unspecified after a cancel.
     // Cancel is not templated as this is a pure virtual function
