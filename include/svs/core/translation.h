@@ -528,16 +528,6 @@ template <bool Concurrent> class IDTranslatorBase {
     /// @param end End forward iterator to the external IDs to check.
     ///
     template <class Begin, class End>
-    void check_external_not_reserved(const Begin& begin, const End& end) const {
-        check(
-            begin,
-            end,
-            [](auto e) { return std::cmp_equal(e, invalid_external_id); },
-            "Reserved external"
-        );
-    }
-
-    template <class Begin, class End>
     void check_external_free(const Begin& begin, const End& end) const {
         check(
             begin,

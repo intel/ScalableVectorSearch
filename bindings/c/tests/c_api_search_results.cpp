@@ -210,6 +210,144 @@ void require_recall(const RecallCounter& recall) {
     CATCH_REQUIRE(recall.found * 10 >= recall.expected * 9);
 }
 
+// Deletes ids [0, NUM_DELETED) and leaves them unconsolidated so that a search must skip
+// them.
+void delete_leading_ids(const SearchFixture& fx, svs_index_h index, bool fine_grain) {
+    std::vector<size_t> deleted(NUM_DELETED);
+    std::iota(deleted.begin(), deleted.end(), size_t{0});
+    // FINE_GRAIN dynamic index only supports deleting one point at a time.
+    const size_t delete_batch = fine_grain ? 1 : NUM_DELETED;
+    for (size_t i = 0; i < NUM_DELETED; i += delete_batch) {
+        size_t count = 0;
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, deleted.data() + i, delete_batch, &count, fx.error
+        ));
+        CATCH_REQUIRE(count == delete_batch);
+    }
+}
+
+// Validates row `row` of `results` as the topk search result of query `q` among the ids
+// `keep` accepts.
+void check_topk_row(
+    const SearchFixture& fx,
+    const svs_search_results_t& results,
+    size_t row,
+    size_t q,
+    const Keep& keep,
+    RecallCounter& recall
+) {
+    const size_t* ids = nullptr;
+    const float* dists = nullptr;
+    size_t count = 0;
+    svs_search_results_row(&results, row, &ids, &dists, &count);
+    CATCH_REQUIRE((count == 0 || (ids != nullptr && dists != nullptr)));
+
+    std::vector<size_t> want;
+    for (size_t id = 0; id < NUM_VECTORS; ++id) {
+        if (keep(id)) {
+            want.push_back(id);
+        }
+    }
+    std::sort(want.begin(), want.end(), [&](size_t a, size_t b) {
+        return fx.closer(fx.distance(q, a), fx.distance(q, b));
+    });
+    want.resize(std::min(K, want.size()));
+
+    // A row holds only the neighbors found, never padding.
+    CATCH_REQUIRE(count <= want.size());
+    std::vector<size_t> seen;
+    for (size_t j = 0; j < count; ++j) {
+        CATCH_REQUIRE(ids[j] < NUM_VECTORS);
+        CATCH_REQUIRE(keep(ids[j]));
+        const float reference = fx.distance(q, ids[j]);
+        CATCH_REQUIRE(
+            std::abs(dists[j] - reference) <= 1e-3f * std::max(1.0f, std::abs(reference))
+        );
+        if (j > 0) {
+            CATCH_REQUIRE_FALSE(fx.closer(dists[j], dists[j - 1]));
+        }
+        if (std::find(want.begin(), want.end(), ids[j]) != want.end()) {
+            ++recall.found;
+        }
+        seen.push_back(ids[j]);
+    }
+    std::sort(seen.begin(), seen.end());
+    CATCH_REQUIRE(std::adjacent_find(seen.begin(), seen.end()) == seen.end());
+    recall.expected += want.size();
+}
+
+// Runs a topk search for every query, `batch` queries per call, and validates each row
+// against `keep`.
+RecallCounter search_topk_all(
+    const SearchFixture& fx,
+    svs_index_h index,
+    size_t batch,
+    svs_id_filter_i id_filter,
+    const Keep& keep
+) {
+    RecallCounter recall;
+    svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+    for (size_t q = 0; q < NUM_QUERIES; q += batch) {
+        CATCH_REQUIRE(svs_index_search_topk(
+            index,
+            fx.queries.data() + q * DIMENSION,
+            batch,
+            K,
+            &results,
+            nullptr,
+            id_filter,
+            fx.error
+        ));
+        CATCH_REQUIRE(svs_error_ok(fx.error));
+        CATCH_REQUIRE(results.num_queries == batch);
+        for (size_t row = 0; row < batch; ++row) {
+            check_topk_row(fx, results, row, q + row, keep, recall);
+        }
+    }
+    svs_search_results_free(&results);
+    return recall;
+}
+
+// Fewer than K, so that a filter passing only these leaves every row short.
+constexpr size_t SPARSE_MATCHES = 3;
+bool filter_is_sparse(void* /*self*/, size_t id) {
+    return id >= NUM_VECTORS - SPARSE_MATCHES;
+}
+bool filter_rejects_all(void* /*self*/, size_t /*id*/) { return false; }
+
+// A filter that reports no rate is applied by the index's own graph search instead of
+// the batched search that rated filters go through. `live` accepts the ids the index
+// still holds.
+void check_topk_filter_without_rate(
+    const SearchFixture& fx, svs_index_h index, size_t batch, const Keep& live
+) {
+    CATCH_SECTION("Filter passing more than K ids") {
+        svs_id_filter_interface_ops ops = SVS_INIT_ID_FILTER_OPS(filter_is_odd);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(nullptr, ops);
+        require_recall(search_topk_all(fx, index, batch, &id_filter, [&](size_t id) {
+            return live(id) && (id % 2) == 1;
+        }));
+    }
+
+    CATCH_SECTION("Filter passing fewer than K ids") {
+        svs_id_filter_interface_ops ops = SVS_INIT_ID_FILTER_OPS(filter_is_sparse);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(nullptr, ops);
+        const auto recall = search_topk_all(fx, index, batch, &id_filter, [&](size_t id) {
+            return live(id) && id >= NUM_VECTORS - SPARSE_MATCHES;
+        });
+        CATCH_REQUIRE(recall.expected == NUM_QUERIES * SPARSE_MATCHES);
+        require_recall(recall);
+    }
+
+    CATCH_SECTION("Filter passing no ids") {
+        svs_id_filter_interface_ops ops = SVS_INIT_ID_FILTER_OPS(filter_rejects_all);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(nullptr, ops);
+        const auto recall =
+            search_topk_all(fx, index, batch, &id_filter, [](size_t) { return false; });
+        CATCH_REQUIRE(recall.found == 0);
+    }
+}
+
 void require_empty_rows(const svs_search_results_t& results, size_t num_queries) {
     CATCH_REQUIRE(results.num_queries == num_queries);
     CATCH_REQUIRE(results.total_results == 0);
@@ -766,18 +904,7 @@ CATCH_TEST_CASE("C API Dynamic Range Search", "[c_api][index][dynamic][search][r
     CATCH_REQUIRE(index != nullptr);
     CATCH_REQUIRE(svs_error_ok(fx.error));
 
-    // Leave the deletions unconsolidated so the search must skip them.
-    std::vector<size_t> deleted(NUM_DELETED);
-    std::iota(deleted.begin(), deleted.end(), size_t{0});
-    // FINE_GRAIN dynamic index only supports deleting one point at a time.
-    const size_t delete_batch = fine_grain ? 1 : NUM_DELETED;
-    for (size_t i = 0; i < NUM_DELETED; i += delete_batch) {
-        size_t count = 0;
-        CATCH_REQUIRE(svs_index_dynamic_delete_points(
-            index, deleted.data() + i, delete_batch, &count, fx.error
-        ));
-        CATCH_REQUIRE(count == delete_batch);
-    }
+    delete_leading_ids(fx, index, fine_grain);
 
     const float radius = fx.pick_radius();
     CATCH_CAPTURE(radius);
@@ -850,6 +977,50 @@ CATCH_TEST_CASE("C API Dynamic Range Search", "[c_api][index][dynamic][search][r
         }
         svs_search_results_free(&results);
     }
+
+    svs_index_free(index);
+}
+
+CATCH_TEST_CASE(
+    "C API Filtered TopK Search Without Filter Rate", "[c_api][index][search][filter]"
+) {
+    const auto metric = GENERATE(
+        SVS_DISTANCE_METRIC_EUCLIDEAN,
+        SVS_DISTANCE_METRIC_DOT_PRODUCT,
+        SVS_DISTANCE_METRIC_COSINE
+    );
+    CATCH_CAPTURE(metric);
+
+    SearchFixture fx{metric};
+    svs_index_h index = fx.build();
+    CATCH_REQUIRE(index != nullptr);
+    CATCH_REQUIRE(svs_error_ok(fx.error));
+
+    check_topk_filter_without_rate(fx, index, NUM_QUERIES, keep_all);
+
+    svs_index_free(index);
+}
+
+CATCH_TEST_CASE(
+    "C API Dynamic Filtered TopK Search Without Filter Rate",
+    "[c_api][index][dynamic][search][filter]"
+) {
+    const auto sync_kind =
+        GENERATE(SVS_SYNC_KIND_NONE, SVS_SYNC_KIND_GLOBAL, SVS_SYNC_KIND_FINE_GRAIN);
+    CATCH_CAPTURE(sync_kind);
+    const bool fine_grain = sync_kind == SVS_SYNC_KIND_FINE_GRAIN;
+
+    SearchFixture fx;
+    svs_index_h index = fx.build_dynamic(sync_kind);
+    CATCH_REQUIRE(index != nullptr);
+    CATCH_REQUIRE(svs_error_ok(fx.error));
+
+    delete_leading_ids(fx, index, fine_grain);
+
+    // FINE_GRAIN dynamic index only supports one query at a time.
+    check_topk_filter_without_rate(fx, index, fine_grain ? 1 : NUM_QUERIES, [](size_t id) {
+        return id >= NUM_DELETED;
+    });
 
     svs_index_free(index);
 }
