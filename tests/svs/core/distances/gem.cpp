@@ -865,11 +865,26 @@ uint32_t float_bits(float x) {
 } // namespace
 
 CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
-    std::array<int, 4> anchors{};
+    constexpr size_t ways = PairDistanceCache::kWays;
+    std::array<int, 32> anchors{};
     const void* a = &anchors[0];
     const void* b = &anchors[1];
     const void* c = &anchors[2];
-    const void* d = &anchors[3];
+    // Pair i is {a, anchors[i + 3]}: every pair shares one address with the others and
+    // with {a, b} and {a, c}.
+    auto pair = [&](size_t i) {
+        return std::pair{a, static_cast<const void*>(&anchors.at(i + 3))};
+    };
+    auto value_of = [](size_t i) { return static_cast<float>(i) + 0.25F; };
+    auto holds = [&](PairDistanceCache& cache, size_t i) {
+        auto [x, y] = pair(i);
+        auto hit = cache.find(x, y);
+        return hit.has_value() && *hit == value_of(i);
+    };
+    auto put = [&](PairDistanceCache& cache, size_t i) {
+        auto [x, y] = pair(i);
+        cache.insert(x, y, value_of(i));
+    };
 
     CATCH_SECTION("An empty slot never hits, and a null address is never stored") {
         PairDistanceCache cache{16};
@@ -891,28 +906,84 @@ CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
         CATCH_REQUIRE(float_bits(*cache.find(b, a)) == float_bits(value));
     }
 
-    CATCH_SECTION("A one-slot table never returns a colliding key's value") {
+    CATCH_SECTION("A one-bucket table never returns a colliding key's value") {
         PairDistanceCache cache{1};
-        CATCH_REQUIRE(cache.size() == 1);
+        CATCH_REQUIRE(cache.size() == ways);
         cache.insert(a, b, 1.0F);
         // Every key below shares one address with {a, b}, the case a per-word check misses.
         CATCH_REQUIRE(!cache.find(a, c));
         CATCH_REQUIRE(!cache.find(c, b));
         CATCH_REQUIRE(!cache.find(a, a));
-        cache.insert(a, c, 2.0F);
-        CATCH_REQUIRE(!cache.find(a, b));
-        CATCH_REQUIRE(*cache.find(c, a) == 2.0F);
-        cache.insert(c, d, 3.0F);
-        CATCH_REQUIRE(!cache.find(a, c));
-        CATCH_REQUIRE(*cache.find(d, c) == 3.0F);
+        for (size_t i = 0; i < 3 * ways; ++i) {
+            put(cache, i);
+            for (size_t j = 0; j <= i; ++j) {
+                auto [x, y] = pair(j);
+                if (auto hit = cache.find(y, x)) {
+                    CATCH_REQUIRE(*hit == value_of(j));
+                }
+            }
+            CATCH_REQUIRE(holds(cache, i));
+        }
     }
 
-    // Not deterministic: races inserts and finds on one slot, where every key shares an
+    CATCH_SECTION("A bucket fills its empty slots before it replaces any") {
+        PairDistanceCache cache{ways};
+        for (size_t i = 0; i < ways; ++i) {
+            put(cache, i);
+        }
+        for (size_t i = 0; i < ways; ++i) {
+            CATCH_REQUIRE(holds(cache, i));
+        }
+    }
+
+    CATCH_SECTION("Inserting a stored pair again takes no second slot") {
+        PairDistanceCache cache{ways};
+        for (size_t i = 0; i + 1 < ways; ++i) {
+            put(cache, i);
+            put(cache, 0);
+        }
+        put(cache, ways - 1);
+        for (size_t i = 0; i < ways; ++i) {
+            CATCH_REQUIRE(holds(cache, i));
+        }
+    }
+
+    CATCH_SECTION("A full bucket replaces the slot not hit since the last sweep") {
+        // Hit every pair but `cold`, then insert: only `cold` is left to replace.
+        for (size_t cold = 0; cold < ways; ++cold) {
+            PairDistanceCache fresh{ways};
+            for (size_t i = 0; i < ways; ++i) {
+                put(fresh, i);
+            }
+            for (size_t i = 0; i < ways; ++i) {
+                if (i != cold) {
+                    CATCH_REQUIRE(holds(fresh, i));
+                }
+            }
+            put(fresh, ways);
+            CATCH_REQUIRE(!holds(fresh, cold));
+            for (size_t i = 0; i <= ways; ++i) {
+                if (i != cold) {
+                    CATCH_REQUIRE(holds(fresh, i));
+                }
+            }
+            // Every slot is now marked: the next insert sweeps and replaces exactly one.
+            put(fresh, ways + 1);
+            CATCH_REQUIRE(holds(fresh, ways + 1));
+            size_t kept = 0;
+            for (size_t i = 0; i <= ways; ++i) {
+                kept += (i != cold && holds(fresh, i)) ? 1 : 0;
+            }
+            CATCH_REQUIRE(kept == ways - 1);
+        }
+    }
+
+    // Not deterministic: races inserts and finds on one bucket, where every key shares an
     // address with another, and requires each hit to carry its own key's value.
-    CATCH_SECTION("Concurrent inserts on one slot never yield another key's value") {
+    CATCH_SECTION("Concurrent inserts on one bucket never yield another key's value") {
         PairDistanceCache cache{1};
         std::array<int, 8> keys{};
-        auto value_of = [&](size_t i, size_t j) {
+        auto pair_value = [&](size_t i, size_t j) {
             return static_cast<float>(std::min(i, j) * 100 + std::max(i, j)) + 0.5F;
         };
         std::atomic<size_t> wrong{0};
@@ -927,11 +998,11 @@ CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
                     size_t j = pick(rng);
                     if (auto hit = cache.find(&keys[i], &keys[j])) {
                         hits.fetch_add(1, std::memory_order_relaxed);
-                        if (*hit != value_of(i, j)) {
+                        if (*hit != pair_value(i, j)) {
                             wrong.fetch_add(1, std::memory_order_relaxed);
                         }
                     } else {
-                        cache.insert(&keys[i], &keys[j], value_of(i, j));
+                        cache.insert(&keys[i], &keys[j], pair_value(i, j));
                     }
                 }
             });
@@ -943,19 +1014,38 @@ CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
         CATCH_REQUIRE(wrong.load() == 0);
     }
 
-    CATCH_SECTION("Sizing follows the document count, rounded up and capped") {
-        CATCH_STATIC_REQUIRE(PairDistanceCache::slots_for_documents(0) == 1);
+    CATCH_SECTION("Sizing follows the document count, capped by the byte budget") {
+        constexpr size_t per_doc = PairDistanceCache::kPairsPerDoc;
+        constexpr size_t slot = PairDistanceCache::kBytesPerSlot;
+        CATCH_STATIC_REQUIRE(PairDistanceCache::kDefaultBudgetBytes == size_t{8} << 30);
+        CATCH_STATIC_REQUIRE(PairDistanceCache::slots_for_documents(0) == ways);
+        CATCH_STATIC_REQUIRE(PairDistanceCache::slots_for_documents(1) == per_doc);
         CATCH_STATIC_REQUIRE(
-            PairDistanceCache::slots_for_documents(1) ==
-            std::bit_ceil(PairDistanceCache::kPairsPerDoc)
+            PairDistanceCache::slots_for_documents(28900) == 28900 * per_doc
+        );
+        // Below the budget, a count that is not whole buckets rounds down.
+        CATCH_STATIC_REQUIRE(
+            PairDistanceCache::slots_for_documents(1, 1001 * slot) == per_doc
         );
         CATCH_STATIC_REQUIRE(
-            PairDistanceCache::slots_for_documents(28900) ==
-            std::bit_ceil(28900 * PairDistanceCache::kPairsPerDoc)
+            PairDistanceCache::slots_for_documents(2, 1001 * slot) == 1000 / ways * ways
         );
         CATCH_STATIC_REQUIRE(
             PairDistanceCache::slots_for_documents(size_t{1} << 40) ==
-            PairDistanceCache::kMaxSlots
+            PairDistanceCache::kDefaultBudgetBytes / slot / ways * ways
+        );
+        CATCH_STATIC_REQUIRE(
+            PairDistanceCache::slots_for_documents(size_t{1} << 62, 10000) == 416
+        );
+
+        for (size_t budget : {size_t{192}, size_t{10000}, size_t{1} << 20}) {
+            auto cache = PairDistanceCache::for_documents(size_t{1} << 40, budget);
+            CATCH_REQUIRE(cache->memory_bytes() <= budget);
+            CATCH_REQUIRE(cache->memory_bytes() + ways * slot > budget);
+            CATCH_REQUIRE(cache->memory_bytes() == cache->size() * slot);
+        }
+        CATCH_REQUIRE_THROWS_AS(
+            PairDistanceCache::for_documents(1, ways * slot - 1), svs::ANNException
         );
     }
 }
@@ -998,7 +1088,34 @@ CATCH_TEST_CASE("PairCachedQEmd", "[distance][gem][pair_cache]") {
         }
     }
 
-    CATCH_SECTION("A one-slot cache still returns every pair's own solve") {
+    CATCH_SECTION("Each copy reports its own lookups and hits once, when destroyed") {
+        auto cache = std::make_shared<PairDistanceCache>(4096);
+        {
+            PairCachedQEmd cached{qemd, cache};
+            {
+                auto copy = cached;
+                for (const auto& x : sets) {
+                    for (const auto& y : sets) {
+                        copy.compute(x.view(), y.view());
+                    }
+                }
+                CATCH_REQUIRE(cache->usage().lookups == 0);
+                auto moved = std::move(copy);
+            }
+            // Every ordered pair looks up once; an unordered pair of distinct sets hits
+            // on its second order.
+            size_t n = sets.size();
+            CATCH_REQUIRE(cache->usage().lookups == n * n);
+            CATCH_REQUIRE(cache->usage().hits == n * (n - 1) / 2);
+            cached.compute(sets[0].view(), sets[1].view());
+            CATCH_REQUIRE(cache->usage().lookups == n * n);
+        }
+        size_t n = sets.size();
+        CATCH_REQUIRE(cache->usage().lookups == n * n + 1);
+        CATCH_REQUIRE(cache->usage().hits == n * (n - 1) / 2 + 1);
+    }
+
+    CATCH_SECTION("A one-bucket cache still returns every pair's own solve") {
         PairCachedQEmd cached{qemd, std::make_shared<PairDistanceCache>(1)};
         for (const auto& x : sets) {
             for (const auto& y : sets) {

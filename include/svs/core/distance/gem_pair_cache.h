@@ -20,11 +20,12 @@
 #include "svs/concepts/vector_set.h"
 #include "svs/core/distance/gem.h"
 #include "svs/core/distance/gem_router.h"
+#include "svs/lib/exception.h"
 
 // stl
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <bit>
 #include <concepts>
 #include <cstdint>
 #include <cstring>
@@ -35,98 +36,147 @@
 
 namespace svs::distance {
 
-/// Direct-mapped, lock-free cache of distances keyed on an unordered pair of addresses.
-/// A lookup returns a value only when both addresses match those stored; a null address
-/// never hits and is never stored.
+/// Lock-free, `kWays`-way set-associative cache of distances keyed on an unordered pair of
+/// addresses. A lookup returns a value only when both addresses match those stored; a null
+/// address never hits and is never stored. A full bucket replaces a slot that has not hit
+/// since the bucket's last sweep (CLOCK-style), so pairs that keep hitting stay cached.
 class PairDistanceCache {
   public:
     /// Expected number of distinct pairs one graph build solves per document.
     static constexpr size_t kPairsPerDoc = 1000;
-    /// Largest table `for_documents` builds: 2^27 slots of 24 bytes, 3 GiB.
-    static constexpr size_t kMaxSlots = size_t{1} << 27;
+    static constexpr size_t kWays = 8;
+    static constexpr size_t kBytesPerSlot = 24;
+    /// Memory `for_documents` may use unless the caller passes a budget: 8 GiB.
+    static constexpr size_t kDefaultBudgetBytes = size_t{8} << 30;
 
-    /// Table of `slots` rounded up to a power of two, at least one slot, all empty.
+    /// Table of `slots` rounded down to whole buckets, at least one bucket, all empty.
     explicit PairDistanceCache(size_t slots)
-        : mask_{std::bit_ceil(std::max<size_t>(slots, 1)) - 1}
-        , slots_{std::make_unique<Slot[]>(mask_ + 1)} {}
+        : num_buckets_{std::max<size_t>(slots / kWays, 1)}
+        , buckets_{std::make_unique<Bucket[]>(num_buckets_)} {}
 
     /// Table size for a build over `num_documents` documents: `num_documents *
-    /// kPairsPerDoc` rounded up to a power of two, at most `kMaxSlots`.
-    static constexpr size_t slots_for_documents(size_t num_documents) {
-        if (num_documents > kMaxSlots / kPairsPerDoc) {
-            return kMaxSlots;
+    /// kPairsPerDoc` slots, at most what fits in `budget_bytes`, rounded down to whole
+    /// buckets and at least one bucket.
+    static constexpr size_t
+    slots_for_documents(size_t num_documents, size_t budget_bytes = kDefaultBudgetBytes) {
+        size_t budget_slots = budget_bytes / kBytesPerSlot;
+        size_t wanted = num_documents > budget_slots / kPairsPerDoc
+                            ? budget_slots
+                            : num_documents * kPairsPerDoc;
+        return std::max(wanted / kWays * kWays, kWays);
+    }
+
+    /// Throws if `budget_bytes` cannot hold one bucket.
+    static std::shared_ptr<PairDistanceCache>
+    for_documents(size_t num_documents, size_t budget_bytes = kDefaultBudgetBytes) {
+        if (budget_bytes < kWays * kBytesPerSlot) {
+            throw ANNEXCEPTION(
+                "PairDistanceCache: a budget of {} bytes is below one bucket of {} bytes",
+                budget_bytes,
+                kWays * kBytesPerSlot
+            );
         }
-        return std::min(
-            std::bit_ceil(std::max<size_t>(num_documents * kPairsPerDoc, 1)), kMaxSlots
+        return std::make_shared<PairDistanceCache>(
+            slots_for_documents(num_documents, budget_bytes)
         );
     }
 
-    static std::shared_ptr<PairDistanceCache> for_documents(size_t num_documents) {
-        return std::make_shared<PairDistanceCache>(slots_for_documents(num_documents));
+    size_t size() const { return num_buckets_ * kWays; }
+    size_t memory_bytes() const { return num_buckets_ * sizeof(Bucket); }
+
+    /// Lookups and hits that `CountedPairCache` handles have reported so far.
+    struct Usage {
+        uint64_t lookups = 0;
+        uint64_t hits = 0;
+    };
+    Usage usage() const {
+        return {
+            usage_.lookups.load(std::memory_order_relaxed),
+            usage_.hits.load(std::memory_order_relaxed)};
+    }
+    void add_usage(Usage usage) {
+        usage_.lookups.fetch_add(usage.lookups, std::memory_order_relaxed);
+        usage_.hits.fetch_add(usage.hits, std::memory_order_relaxed);
     }
 
-    size_t size() const { return mask_ + 1; }
-
-    /// The value last inserted for {a, b} in either order, if its slot still holds it.
-    std::optional<float> find(const void* a, const void* b) const {
+    /// The value last inserted for {a, b} in either order, if its bucket still holds it.
+    /// A hit marks its slot as used, which protects it from the next replacement.
+    std::optional<float> find(const void* a, const void* b) {
         auto [lo, hi] = ordered(a, b);
         if (lo == 0) {
             return std::nullopt;
         }
-        const Slot& slot = slots_[index_of(lo, hi)];
-        uint64_t before = slot.state.load(std::memory_order_acquire);
-        if (writing(before)) {
-            return std::nullopt;
+        Bucket& bucket = locate(lo, hi).bucket;
+        for (size_t way = 0; way < kWays; ++way) {
+            if (bucket.lo[way].load(std::memory_order_relaxed) == lo &&
+                bucket.hi[way].load(std::memory_order_relaxed) == hi) {
+                return read(bucket, way, lo, hi);
+            }
         }
-        uintptr_t stored_lo = slot.lo.load(std::memory_order_relaxed);
-        uintptr_t stored_hi = slot.hi.load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        // Unchanged state means no insert overlapped the key loads (seqlock), so key and
-        // value come from one insert; a false match needs 2^31 inserts here meanwhile.
-        if (slot.state.load(std::memory_order_relaxed) != before || stored_lo != lo ||
-            stored_hi != hi) {
-            return std::nullopt;
-        }
-        auto bits = static_cast<uint32_t>(before);
-        float value;
-        std::memcpy(&value, &bits, sizeof(value));
-        return value;
+        return std::nullopt;
     }
 
-    /// Never waits: an insert that finds its slot mid-write by another thread is dropped.
+    /// Never waits: an insert whose chosen slot another thread claims first is dropped.
+    /// Takes an empty slot first, then one not used since the last sweep.
     void insert(const void* a, const void* b, float value) {
         auto [lo, hi] = ordered(a, b);
         if (lo == 0) {
             return;
         }
-        Slot& slot = slots_[index_of(lo, hi)];
-        uint64_t state = slot.state.load(std::memory_order_relaxed);
-        if (writing(state) || !slot.state.compare_exchange_strong(
-                                  state, state + kSeqStep, std::memory_order_relaxed
-                              )) {
+        auto [bucket, start] = locate(lo, hi);
+        std::array<uint64_t, kWays> states;
+        for (size_t way = 0; way < kWays; ++way) {
+            states[way] = bucket.state[way].load(std::memory_order_relaxed);
+            // A racing miss on the same pair stored it already; a second copy would
+            // evict another pair for nothing.
+            if (!writing(states[way]) &&
+                bucket.lo[way].load(std::memory_order_relaxed) == lo &&
+                bucket.hi[way].load(std::memory_order_relaxed) == hi) {
+                return;
+            }
+        }
+        size_t way = victim(bucket, states, start);
+        if (way == kWays) {
+            return;
+        }
+        uint64_t state = states[way];
+        if (!bucket.state[way].compare_exchange_strong(
+                state, state + kSeqStep, std::memory_order_relaxed
+            )) {
             return;
         }
         std::atomic_thread_fence(std::memory_order_release);
-        slot.lo.store(lo, std::memory_order_relaxed);
-        slot.hi.store(hi, std::memory_order_relaxed);
+        bucket.lo[way].store(lo, std::memory_order_relaxed);
+        bucket.hi[way].store(hi, std::memory_order_relaxed);
         uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
-        uint64_t seq = (state >> 32) + 2;
-        slot.state.store((seq << 32) | bits, std::memory_order_release);
+        uint64_t seq = (state >> kSeqShift) + 2;
+        bucket.state[way].store((seq << kSeqShift) | bits, std::memory_order_release);
     }
 
   private:
-    // state is (sequence << 32) | value bits, and an odd sequence marks an insert in
-    // progress. All-zero is empty: lo == 0 never matches, so value-init suffices.
-    struct Slot {
-        std::atomic<uint64_t> state;
-        std::atomic<uintptr_t> lo;
-        std::atomic<uintptr_t> hi;
+    // state is (sequence << 33) | (used << 32) | value bits, and an odd sequence marks an
+    // insert in progress. All-zero is empty: lo == 0 never matches, so value-init suffices.
+    struct alignas(64) Bucket {
+        std::array<std::atomic<uint64_t>, kWays> state;
+        std::array<std::atomic<uintptr_t>, kWays> lo;
+        std::array<std::atomic<uintptr_t>, kWays> hi;
     };
-    static_assert(sizeof(Slot) == 24, "kMaxSlots' 3 GiB cap assumes 24-byte slots");
-    static constexpr uint64_t kSeqStep = uint64_t{1} << 32;
+    static_assert(
+        sizeof(Bucket) == kWays * kBytesPerSlot,
+        "slots_for_documents' budget arithmetic assumes kBytesPerSlot per slot"
+    );
+    static constexpr int kSeqShift = 33;
+    static constexpr uint64_t kSeqStep = uint64_t{1} << kSeqShift;
+    static constexpr uint64_t kUsed = uint64_t{1} << 32;
 
-    static bool writing(uint64_t state) { return ((state >> 32) & 1) != 0; }
+    struct Location {
+        Bucket& bucket;
+        size_t start;
+    };
+
+    static bool writing(uint64_t state) { return ((state >> kSeqShift) & 1) != 0; }
+    static bool empty(uint64_t state) { return (state >> kSeqShift) == 0; }
 
     static std::pair<uintptr_t, uintptr_t> ordered(const void* a, const void* b) {
         auto ua = reinterpret_cast<uintptr_t>(a);
@@ -134,21 +184,161 @@ class PairDistanceCache {
         return ua < ub ? std::pair{ua, ub} : std::pair{ub, ua};
     }
 
-    size_t index_of(uintptr_t lo, uintptr_t hi) const {
+    // `start` varies per pair where replacement begins its scan; a fixed start would make
+    // every sweep evict way 0 and keep the other ways' old pairs forever.
+    Location locate(uintptr_t lo, uintptr_t hi) {
         uint64_t h = (static_cast<uint64_t>(lo) ^
                       (static_cast<uint64_t>(hi) * 0x9E3779B97F4A7C15ULL)) *
                      0xBF58476D1CE4E5B9ULL;
-        return static_cast<size_t>(h ^ (h >> 31)) & mask_;
+        h ^= h >> 31;
+        return {buckets_[h % num_buckets_], static_cast<size_t>(h >> 61)};
     }
 
-    size_t mask_;
-    std::unique_ptr<Slot[]> slots_;
+    static std::optional<float>
+    read(Bucket& bucket, size_t way, uintptr_t lo, uintptr_t hi) {
+        std::atomic<uint64_t>& state = bucket.state[way];
+        uint64_t before = state.load(std::memory_order_acquire);
+        if (writing(before)) {
+            return std::nullopt;
+        }
+        uintptr_t stored_lo = bucket.lo[way].load(std::memory_order_relaxed);
+        uintptr_t stored_hi = bucket.hi[way].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        // Unchanged state means no insert overlapped the key loads (seqlock), so key and
+        // value come from one insert; a false match needs 2^30 inserts here meanwhile.
+        if (state.load(std::memory_order_relaxed) != before || stored_lo != lo ||
+            stored_hi != hi) {
+            return std::nullopt;
+        }
+        if ((before & kUsed) == 0) {
+            state.fetch_or(kUsed, std::memory_order_relaxed);
+        }
+        auto bits = static_cast<uint32_t>(before);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    // Way to overwrite, or kWays if every slot is mid-insert. `states` must hold the
+    // slots' current states and is refreshed when a sweep clears the used bits.
+    static size_t
+    victim(Bucket& bucket, std::array<uint64_t, kWays>& states, size_t start) {
+        size_t unused = kWays;
+        for (size_t i = 0; i < kWays; ++i) {
+            size_t way = (start + i) % kWays;
+            if (writing(states[way])) {
+                continue;
+            }
+            if (empty(states[way])) {
+                return way;
+            }
+            if (unused == kWays && (states[way] & kUsed) == 0) {
+                unused = way;
+            }
+        }
+        if (unused != kWays) {
+            return unused;
+        }
+        for (size_t way = 0; way < kWays; ++way) {
+            states[way] =
+                bucket.state[way].fetch_and(~kUsed, std::memory_order_relaxed) & ~kUsed;
+        }
+        for (size_t i = 0; i < kWays; ++i) {
+            size_t way = (start + i) % kWays;
+            if (!writing(states[way])) {
+                return way;
+            }
+        }
+        return kWays;
+    }
+
+    // Own cache line: every lookup reads num_buckets_ and buckets_, and a shared line
+    // would bounce on each handle's add_usage.
+    struct alignas(64) UsageTotals {
+        std::atomic<uint64_t> lookups{0};
+        std::atomic<uint64_t> hits{0};
+    };
+
+    size_t num_buckets_;
+    std::unique_ptr<Bucket[]> buckets_;
+    UsageTotals usage_;
+};
+
+/// Copyable handle to a shared `PairDistanceCache` that counts its own lookups and hits
+/// and adds them to the cache's `usage()` when destroyed or reassigned. A copy starts at
+/// zero, so per-thread copies count without touching a shared line on the lookup path.
+class CountedPairCache {
+  public:
+    explicit CountedPairCache(std::shared_ptr<PairDistanceCache> cache)
+        : cache_{std::move(cache)} {}
+
+    CountedPairCache(const CountedPairCache& other)
+        : cache_{other.cache_} {}
+    CountedPairCache(CountedPairCache&& other) noexcept
+        : cache_{std::move(other.cache_)}
+        , lookups_{other.take(other.lookups_)}
+        , hits_{other.take(other.hits_)} {}
+    CountedPairCache& operator=(const CountedPairCache& other) {
+        if (this != &other) {
+            flush();
+            cache_ = other.cache_;
+        }
+        return *this;
+    }
+    CountedPairCache& operator=(CountedPairCache&& other) noexcept {
+        if (this != &other) {
+            flush();
+            cache_ = std::move(other.cache_);
+            lookups_.store(take(other.lookups_), std::memory_order_relaxed);
+            hits_.store(take(other.hits_), std::memory_order_relaxed);
+        }
+        return *this;
+    }
+    ~CountedPairCache() { flush(); }
+
+    const std::shared_ptr<PairDistanceCache>& cache() const { return cache_; }
+
+    std::optional<float> find(const void* a, const void* b) const {
+        bump(lookups_);
+        auto hit = cache_->find(a, b);
+        if (hit) {
+            bump(hits_);
+        }
+        return hit;
+    }
+
+    void insert(const void* a, const void* b, float value) const {
+        cache_->insert(a, b, value);
+    }
+
+  private:
+    // Load and store rather than fetch_add: a copy serves one thread, so it needs no
+    // locked instruction; a copy shared across threads would only undercount.
+    static void bump(std::atomic<uint64_t>& count) {
+        count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    static uint64_t take(std::atomic<uint64_t>& count) {
+        return count.exchange(0, std::memory_order_relaxed);
+    }
+
+    void flush() {
+        uint64_t lookups = take(lookups_);
+        uint64_t hits = take(hits_);
+        if (cache_ && lookups != 0) {
+            cache_->add_usage({lookups, hits});
+        }
+    }
+
+    std::shared_ptr<PairDistanceCache> cache_;
+    mutable std::atomic<uint64_t> lookups_{0};
+    mutable std::atomic<uint64_t> hits_{0};
 };
 
 /// `QEmd` behind a `PairDistanceCache`, for one static graph build. Keys on each
 /// document's token address, so every argument must be a view into one dataset that is
 /// neither changed nor freed while this object or a copy of it is in use. Returns
-/// `QEmd::compute` of the address-ordered pair, whether or not it hits.
+/// `QEmd::compute` of the address-ordered pair, whether or not it hits. Its lookups and
+/// hits reach the cache's `usage()` only once this object and each copy are destroyed.
 class PairCachedQEmd {
   public:
     using compare = compare_t<QEmd>;
@@ -177,7 +367,7 @@ class PairCachedQEmd {
             1, std::memory_order_relaxed
         );
 #endif
-        if (auto hit = cache_->find(pa, pb)) {
+        if (auto hit = cache_.find(pa, pb)) {
 #ifdef SVS_GEM_QEMD_COUNT
             gem_detail::qemd_counters.pair_cache_hits.fetch_add(
                 1, std::memory_order_relaxed
@@ -189,7 +379,7 @@ class PairCachedQEmd {
         // for the swapped pair then returns exactly what its own miss would have.
         float value =
             std::less<const void*>{}(pb, pa) ? inner_.compute(b, a) : inner_.compute(a, b);
-        cache_->insert(pa, pb, value);
+        cache_.insert(pa, pb, value);
         return value;
     }
 
@@ -223,7 +413,7 @@ class PairCachedQEmd {
 
   private:
     QEmd inner_;
-    std::shared_ptr<PairDistanceCache> cache_;
+    CountedPairCache cache_;
 };
 
 inline constexpr bool operator==(const PairCachedQEmd&, const PairCachedQEmd&) {

@@ -193,40 +193,73 @@ CATCH_TEST_CASE("build_gem_graph with the qEMD pair cache", "[vamana][gem][gem_b
         CATCH_REQUIRE(report.documents == n_docs);
         CATCH_REQUIRE(report.unreachable_after_repair == 0);
         svs_test::require_degree_bound(graph, params.graph_max_degree);
+        CATCH_REQUIRE(report.pair_cache_hits > 0);
+        CATCH_REQUIRE(report.pair_cache_hits < report.pair_cache_lookups);
+        CATCH_REQUIRE(
+            report.pair_cache_hit_rate() ==
+            static_cast<double>(report.pair_cache_hits) /
+                static_cast<double>(report.pair_cache_lookups)
+        );
     }
 
-    CATCH_SECTION("After a build, every pair's cached distance is its uncached solve") {
-        auto cache = PairDistanceCache::for_documents(n_docs);
-        PairCachedQEmd cached{distance, cache};
-        v::gem_build_detail::build_gem_graph_with(
-            docs,
-            cached,
-            params,
-            pool,
-            entry_point,
-            svs::HugepageAllocator<uint32_t>{},
-            svs::logging::get()
+    CATCH_SECTION("GemPairCache::Off reports no pair-cache lookups") {
+        auto [graph, report] = v::build_gem_graph(
+            docs, distance, params, pool, entry_point, v::GemPairCache::Off
         );
+        CATCH_REQUIRE(report.pair_cache_lookups == 0);
+        CATCH_REQUIRE(report.pair_cache_hits == 0);
+        CATCH_REQUIRE(report.pair_cache_hit_rate() == 0.0);
+    }
 
-        auto bits = [](float x) {
-            uint32_t out;
-            std::memcpy(&out, &x, sizeof(out));
-            return out;
-        };
-        size_t cached_pairs = 0;
-        for (size_t i = 0; i < n_docs; ++i) {
-            for (size_t j = 0; j < n_docs; ++j) {
-                auto a = docs.get_datum(i);
-                auto b = docs.get_datum(j);
-                if (i < j && cache->find(a.data(), b.data())) {
-                    ++cached_pairs;
+    CATCH_SECTION("A budget-bounded cache builds a connected, degree-bounded graph") {
+        auto [graph, report] = v::build_gem_graph(
+            docs, distance, params, pool, entry_point, v::GemPairCache{true, 1 << 16}
+        );
+        CATCH_REQUIRE(report.unreachable_after_repair == 0);
+        svs_test::require_degree_bound(graph, params.graph_max_degree);
+    }
+
+    // The small budget holds far fewer slots than the build solves pairs, so the build
+    // replaces entries while other threads read them.
+    for (size_t budget : {PairDistanceCache::kDefaultBudgetBytes, size_t{1} << 16}) {
+        CATCH_DYNAMIC_SECTION(
+            "After a build with a " << budget
+                                    << "-byte budget, every cached distance is its solve"
+        ) {
+            auto cache = PairDistanceCache::for_documents(n_docs, budget);
+            CATCH_REQUIRE(cache->memory_bytes() <= budget);
+            PairCachedQEmd cached{distance, cache};
+            v::gem_build_detail::build_gem_graph_with(
+                docs,
+                cached,
+                params,
+                pool,
+                entry_point,
+                svs::HugepageAllocator<uint32_t>{},
+                svs::logging::get()
+            );
+
+            auto bits = [](float x) {
+                uint32_t out;
+                std::memcpy(&out, &x, sizeof(out));
+                return out;
+            };
+            size_t cached_pairs = 0;
+            for (size_t i = 0; i < n_docs; ++i) {
+                for (size_t j = 0; j < n_docs; ++j) {
+                    auto a = docs.get_datum(i);
+                    auto b = docs.get_datum(j);
+                    if (i < j && cache->find(a.data(), b.data())) {
+                        ++cached_pairs;
+                    }
+                    float expected = std::less<const void*>{}(b.data(), a.data())
+                                         ? distance.compute(b, a)
+                                         : distance.compute(a, b);
+                    CATCH_REQUIRE(bits(cached.compute(a, b)) == bits(expected));
                 }
-                float expected = std::less<const void*>{}(b.data(), a.data())
-                                     ? distance.compute(b, a)
-                                     : distance.compute(a, b);
-                CATCH_REQUIRE(bits(cached.compute(a, b)) == bits(expected));
             }
+            CATCH_REQUIRE(cached_pairs > 0);
+            CATCH_REQUIRE(cached_pairs <= cache->size());
         }
-        CATCH_REQUIRE(cached_pairs > 0);
     }
 }
