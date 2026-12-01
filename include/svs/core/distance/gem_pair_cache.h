@@ -166,6 +166,7 @@ class PairDistanceCache {
         sizeof(Bucket) == kWays * kBytesPerSlot,
         "slots_for_documents' budget arithmetic assumes kBytesPerSlot per slot"
     );
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
     static constexpr int kSeqShift = 33;
     static constexpr uint64_t kSeqStep = uint64_t{1} << kSeqShift;
     static constexpr uint64_t kUsed = uint64_t{1} << 32;
@@ -204,10 +205,10 @@ class PairDistanceCache {
         uintptr_t stored_lo = bucket.lo[way].load(std::memory_order_relaxed);
         uintptr_t stored_hi = bucket.hi[way].load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
-        // Unchanged state means no insert overlapped the key loads (seqlock), so key and
-        // value come from one insert; a false match needs 2^30 inserts here meanwhile.
-        if (state.load(std::memory_order_relaxed) != before || stored_lo != lo ||
-            stored_hi != hi) {
+        // Seqlock: equal sequence and value bits (used bit aside) mean no insert overlapped
+        // the key loads; a false match needs 2^30 inserts here meanwhile.
+        if (((state.load(std::memory_order_relaxed) ^ before) & ~kUsed) != 0 ||
+            stored_lo != lo || stored_hi != hi) {
             return std::nullopt;
         }
         if ((before & kUsed) == 0) {
