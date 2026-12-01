@@ -587,7 +587,9 @@ static svs_id_filter_t my_filter = SVS_MAKE_INTERFACE(user_state, my_filter_ops)
 
 Providing a non-zero `filter_rate` lets the search account for the expected
 selectivity; if the observed hit rate ends up lower than the reported estimate the
-function returns an empty result set for that query.
+function returns an empty result set for that query. Without an estimate, a topk
+search applies the filter inside the index's graph search and returns the neighbors
+it finds, which may be fewer than `k`.
 
 ### 9. Stream Interface
 
