@@ -159,10 +159,6 @@ void IndexVamana::search_range(
         vamana_search_params->apply_to(params);
     }
 
-    std::mt19937 rng(42);
-    std::uniform_int_distribution<size_t> dist(0, index.size() - 1);
-    auto sample_generator = [&]() -> size_t { return dist(rng); };
-
     filtered_range_search(
         index,
         out_results,
@@ -171,8 +167,7 @@ void IndexVamana::search_range(
         max_results,
         to_distance_type(builder->distance_metric),
         params,
-        id_filter,
-        sample_generator
+        id_filter
     );
 }
 
@@ -301,8 +296,7 @@ void DynamicIndexVamana::search_range(
         max_results,
         to_distance_type(builder->distance_metric),
         params,
-        id_filter,
-        make_sample_generator()
+        id_filter
     );
 }
 

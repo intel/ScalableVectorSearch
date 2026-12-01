@@ -274,22 +274,13 @@ void filtered_range_search(
     size_t max_results,
     svs::DistanceType distance_type,
     const ParamsType& params,
-    const IDFilterInterface* id_filter,
-    const std::function<size_t()>& sample_generator
+    const IDFilterInterface* id_filter
 ) {
-    const size_t MIN_SAMPLE_SIZE = 200;
+    // Ensure batch size is at least 10 to avoid excessive overhead of small batches
     const auto batch_size =
-        std::max(size_t{1}, params.buffer_config_.get_search_window_size());
+        std::max(size_t{10}, params.buffer_config_.get_search_window_size());
     std::vector<std::vector<svs::Neighbor<size_t>>> neighbors(queries.size());
 
-    // A zero estimate means the sampled hit rate is below the filter rate.
-    if (id_filter != nullptr &&
-        estimate_initial_batch_size(
-            id_filter, sample_generator, MIN_SAMPLE_SIZE, 1, batch_size, index.size()
-        ) == 0) {
-        results.assign(neighbors);
-        return;
-    }
     const float filter_rate = id_filter == nullptr ? 0.0f : id_filter->filter_rate();
 
     svs::DistanceDispatcher{distance_type}([&](auto distance) {
@@ -306,7 +297,9 @@ void filtered_range_search(
                         // Batches are ordered by distance: the first miss ends the range.
                         if (compare(radius, neighbor.distance())) {
                             done = true;
-                            continue; // try to collect more neighbors within the batch
+                            // Since iterator.results() are ordered by distance, we
+                            // can stop processing
+                            break;
                         }
                         ++in_range;
                         if (id_filter == nullptr || id_filter->is_member(neighbor.id())) {
