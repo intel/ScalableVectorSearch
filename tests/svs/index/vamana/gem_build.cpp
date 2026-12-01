@@ -22,6 +22,7 @@
 #include "svs/core/data/vector_set.h"
 #include "svs/core/data/vector_set_view.h"
 #include "svs/core/distance/gem.h"
+#include "svs/core/distance/gem_pair_cache.h"
 #include "svs/core/distance/gem_router.h"
 #include "svs/core/graph.h"
 #include "svs/extensions/vamana/gem.h"
@@ -38,6 +39,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -166,5 +169,64 @@ CATCH_TEST_CASE("build_gem_graph", "[vamana][gem][gem_build]") {
         CATCH_REQUIRE(report.documents == n_docs);
         CATCH_REQUIRE(report.unreachable_after_repair == 0);
         svs_test::require_degree_bound(graph, params.graph_max_degree);
+    }
+}
+
+CATCH_TEST_CASE("build_gem_graph with the qEMD pair cache", "[vamana][gem][gem_build]") {
+    namespace v = svs::index::vamana;
+    using svs::distance::PairCachedQEmd;
+    using svs::distance::PairDistanceCache;
+
+    auto table = make_centroid_table(make_centroids(0xB005));
+    const size_t n_docs = 300;
+    auto doc_corpus = make_doc_corpus(n_docs, 0xB006);
+    auto docs = doc_corpus.view();
+    auto params = v::VamanaBuildParameters{1.2F, 16, 32, 64, 16, true};
+    const uint32_t entry_point = 0;
+    QEmd distance{table};
+    auto pool = svs::threads::DefaultThreadPool(4);
+
+    CATCH_SECTION("GemPairCache::On builds a connected, degree-bounded graph") {
+        auto [graph, report] = v::build_gem_graph(
+            docs, distance, params, pool, entry_point, v::GemPairCache::On
+        );
+        CATCH_REQUIRE(report.documents == n_docs);
+        CATCH_REQUIRE(report.unreachable_after_repair == 0);
+        svs_test::require_degree_bound(graph, params.graph_max_degree);
+    }
+
+    CATCH_SECTION("After a build, every pair's cached distance is its uncached solve") {
+        auto cache = PairDistanceCache::for_documents(n_docs);
+        PairCachedQEmd cached{distance, cache};
+        v::gem_build_detail::build_gem_graph_with(
+            docs,
+            cached,
+            params,
+            pool,
+            entry_point,
+            svs::HugepageAllocator<uint32_t>{},
+            svs::logging::get()
+        );
+
+        auto bits = [](float x) {
+            uint32_t out;
+            std::memcpy(&out, &x, sizeof(out));
+            return out;
+        };
+        size_t cached_pairs = 0;
+        for (size_t i = 0; i < n_docs; ++i) {
+            for (size_t j = 0; j < n_docs; ++j) {
+                auto a = docs.get_datum(i);
+                auto b = docs.get_datum(j);
+                if (i < j && cache->find(a.data(), b.data())) {
+                    ++cached_pairs;
+                }
+                float expected = std::less<const void*>{}(b.data(), a.data())
+                                     ? distance.compute(b, a)
+                                     : distance.compute(a, b);
+                CATCH_REQUIRE(bits(cached.compute(a, b)) == bits(expected));
+            }
+        }
+        CATCH_REQUIRE(cached_pairs > 0);
     }
 }

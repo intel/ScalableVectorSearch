@@ -17,12 +17,16 @@
 #pragma once
 
 // Mirrors index.h's build constructor, which hard-codes an L2/IP/Cosine check QEmd fails.
+#include "svs/concepts/distance.h"
 #include "svs/core/distance/gem.h"
+#include "svs/core/distance/gem_pair_cache.h"
 #include "svs/core/distance/gem_router.h"
 #include "svs/core/graph.h"
+#include "svs/extensions/vamana/gem.h"
 #include "svs/index/vamana/build_params.h"
 #include "svs/index/vamana/connectivity.h"
 #include "svs/index/vamana/extensions.h"
+#include "svs/index/vamana/prune.h"
 #include "svs/index/vamana/vamana_build.h"
 #include "svs/lib/threads.h"
 
@@ -30,6 +34,7 @@
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -90,21 +95,41 @@ struct GemBuildReport {
     bool stalled = false;
 };
 
-/// Builds a Vamana graph over `data` (centroid-id sets) with `distance` (QEmd). With a
-/// router, `gem_insert_order` picks the insert order; otherwise the ascending full range.
-/// Repair roots are `entry_point` plus every valid representative.
+/// Whether `build_gem_graph` puts a `PairDistanceCache` in front of qEMD. On solves each
+/// pair in address order, so its distances differ from Off's by qEMD's asymmetric rounding
+/// at most; it trades memory (see `PairDistanceCache::for_documents`) for build time.
+enum class GemPairCache { Off, On };
+
+namespace gem_build_detail {
+// VamanaBuilder and the skips select behaviour from these traits, so a decorator that
+// drops one would silently build with a different strategy or without a skip.
+template <typename Wrapped, typename Decorated, typename Value>
+constexpr void require_same_distance_traits() {
+    static_assert(std::same_as<
+                  distance::compare_t<Decorated>,
+                  distance::compare_t<Wrapped>>);
+    static_assert(
+        distance::implicitly_broadcastable<Decorated>() ==
+        distance::implicitly_broadcastable<Wrapped>()
+    );
+    static_assert(distance::ShouldFix<Decorated, Value> == distance::ShouldFix<Wrapped, Value>);
+    static_assert(distance::HasTwoArgLowerBound<Decorated, Value, Value> == distance::HasTwoArgLowerBound<Wrapped, Value, Value>);
+    static_assert(std::same_as<prune_strategy_t<Decorated>, prune_strategy_t<Wrapped>>);
+}
+
 template <
     data::ImmutableMemoryDataset IdSets,
+    typename Dist,
     threads::ThreadPool Pool,
-    typename Allocator = HugepageAllocator<uint32_t>>
-std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_graph(
+    typename Allocator>
+std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_graph_with(
     const IdSets& data,
-    const svs::distance::QEmd& distance,
+    const Dist& distance,
     const VamanaBuildParameters& params,
     Pool& threadpool,
     uint32_t entry_point,
-    const Allocator& graph_allocator = {},
-    svs::logging::logger_ptr logger = svs::logging::get()
+    const Allocator& graph_allocator,
+    svs::logging::logger_ptr logger
 ) {
     using Idx = uint32_t;
     size_t num_documents = data.size();
@@ -157,6 +182,47 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
     report.stalled = connectivity.stalled;
 
     return {std::move(graph), report};
+}
+} // namespace gem_build_detail
+
+/// Builds a Vamana graph over `data` (centroid-id sets) with `distance` (QEmd). With a
+/// router, `gem_insert_order` picks the insert order; otherwise the ascending full range.
+/// Repair roots are `entry_point` plus every valid representative. `pair_cache` caches
+/// qEMD solves for this call only, which is safe because `data` cannot change during it.
+template <
+    data::ImmutableMemoryDataset IdSets,
+    threads::ThreadPool Pool,
+    typename Allocator = HugepageAllocator<uint32_t>>
+std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_graph(
+    const IdSets& data,
+    const svs::distance::QEmd& distance,
+    const VamanaBuildParameters& params,
+    Pool& threadpool,
+    uint32_t entry_point,
+    GemPairCache pair_cache = GemPairCache::Off,
+    const Allocator& graph_allocator = {},
+    svs::logging::logger_ptr logger = svs::logging::get()
+) {
+    if (pair_cache == GemPairCache::On) {
+        gem_build_detail::require_same_distance_traits<
+            svs::distance::QEmd,
+            svs::distance::PairCachedQEmd,
+            typename IdSets::const_value_type>();
+        auto cached = svs::distance::PairCachedQEmd{
+            distance, svs::distance::PairDistanceCache::for_documents(data.size())};
+        return gem_build_detail::build_gem_graph_with(
+            data,
+            cached,
+            params,
+            threadpool,
+            entry_point,
+            graph_allocator,
+            std::move(logger)
+        );
+    }
+    return gem_build_detail::build_gem_graph_with(
+        data, distance, params, threadpool, entry_point, graph_allocator, std::move(logger)
+    );
 }
 
 } // namespace svs::index::vamana

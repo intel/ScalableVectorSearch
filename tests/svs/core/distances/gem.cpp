@@ -16,6 +16,7 @@
 
 // Header under test
 #include "svs/core/distance/gem.h"
+#include "svs/core/distance/gem_pair_cache.h"
 #include "svs/core/distance/transport_simplex.h"
 #include "svs/extensions/vamana/gem.h"
 
@@ -31,15 +32,23 @@
 
 // stdlib
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <random>
+#include <span>
+#include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -49,6 +58,8 @@ namespace {
 using svs::distance::CentroidTable;
 using svs::distance::FineCentroids;
 using svs::distance::Ground;
+using svs::distance::PairCachedQEmd;
+using svs::distance::PairDistanceCache;
 using svs::distance::QChamfer;
 using svs::distance::QChamferExactQuery;
 using svs::distance::QEmd;
@@ -842,5 +853,201 @@ CATCH_TEST_CASE("GEM Vamana extensions", "[distance][gem][vamana]") {
         auto d = make_id_set({2, 3});
         float score2 = adaptor2.general_distance().compute(q.view(), d.view());
         CATCH_REQUIRE(score2 == Catch::Approx(2.0F));
+    }
+}
+
+namespace {
+uint32_t float_bits(float x) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+} // namespace
+
+CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
+    std::array<int, 4> anchors{};
+    const void* a = &anchors[0];
+    const void* b = &anchors[1];
+    const void* c = &anchors[2];
+    const void* d = &anchors[3];
+
+    CATCH_SECTION("An empty slot never hits, and a null address is never stored") {
+        PairDistanceCache cache{16};
+        CATCH_REQUIRE(cache.size() == 16);
+        CATCH_REQUIRE(!cache.find(a, b));
+        CATCH_REQUIRE(!cache.find(a, a));
+        // An all-zero slot holds key {0, 0} and value 0; only the null guard rejects it.
+        CATCH_REQUIRE(!cache.find(nullptr, nullptr));
+        cache.insert(nullptr, a, 1.0F);
+        CATCH_REQUIRE(!cache.find(nullptr, a));
+    }
+
+    CATCH_SECTION("Either argument order hits the same entry, bit for bit") {
+        PairDistanceCache cache{16};
+        float value = 0.1F + 0.2F;
+        cache.insert(a, b, value);
+        CATCH_REQUIRE(cache.find(a, b).has_value());
+        CATCH_REQUIRE(float_bits(*cache.find(a, b)) == float_bits(value));
+        CATCH_REQUIRE(float_bits(*cache.find(b, a)) == float_bits(value));
+    }
+
+    CATCH_SECTION("A one-slot table never returns a colliding key's value") {
+        PairDistanceCache cache{1};
+        CATCH_REQUIRE(cache.size() == 1);
+        cache.insert(a, b, 1.0F);
+        // Every key below shares one address with {a, b}, the case a per-word check misses.
+        CATCH_REQUIRE(!cache.find(a, c));
+        CATCH_REQUIRE(!cache.find(c, b));
+        CATCH_REQUIRE(!cache.find(a, a));
+        cache.insert(a, c, 2.0F);
+        CATCH_REQUIRE(!cache.find(a, b));
+        CATCH_REQUIRE(*cache.find(c, a) == 2.0F);
+        cache.insert(c, d, 3.0F);
+        CATCH_REQUIRE(!cache.find(a, c));
+        CATCH_REQUIRE(*cache.find(d, c) == 3.0F);
+    }
+
+    // Not deterministic: races inserts and finds on one slot, where every key shares an
+    // address with another, and requires each hit to carry its own key's value.
+    CATCH_SECTION("Concurrent inserts on one slot never yield another key's value") {
+        PairDistanceCache cache{1};
+        std::array<int, 8> keys{};
+        auto value_of = [&](size_t i, size_t j) {
+            return static_cast<float>(std::min(i, j) * 100 + std::max(i, j)) + 0.5F;
+        };
+        std::atomic<size_t> wrong{0};
+        std::atomic<size_t> hits{0};
+        std::vector<std::thread> threads;
+        for (size_t t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t] {
+                std::mt19937 rng(static_cast<uint32_t>(t));
+                std::uniform_int_distribution<size_t> pick(0, keys.size() - 1);
+                for (int iter = 0; iter < 200000; ++iter) {
+                    size_t i = pick(rng);
+                    size_t j = pick(rng);
+                    if (auto hit = cache.find(&keys[i], &keys[j])) {
+                        hits.fetch_add(1, std::memory_order_relaxed);
+                        if (*hit != value_of(i, j)) {
+                            wrong.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else {
+                        cache.insert(&keys[i], &keys[j], value_of(i, j));
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        CATCH_REQUIRE(hits.load() > 0);
+        CATCH_REQUIRE(wrong.load() == 0);
+    }
+
+    CATCH_SECTION("Sizing follows the document count, rounded up and capped") {
+        CATCH_STATIC_REQUIRE(PairDistanceCache::slots_for_documents(0) == 1);
+        CATCH_STATIC_REQUIRE(
+            PairDistanceCache::slots_for_documents(1) ==
+            std::bit_ceil(PairDistanceCache::kPairsPerDoc)
+        );
+        CATCH_STATIC_REQUIRE(
+            PairDistanceCache::slots_for_documents(28900) ==
+            std::bit_ceil(28900 * PairDistanceCache::kPairsPerDoc)
+        );
+        CATCH_STATIC_REQUIRE(
+            PairDistanceCache::slots_for_documents(size_t{1} << 40) ==
+            PairDistanceCache::kMaxSlots
+        );
+    }
+}
+
+CATCH_TEST_CASE("PairCachedQEmd", "[distance][gem][pair_cache]") {
+    constexpr size_t k = 16;
+    auto flat = random_unit_centroids(k, 8, 0xCAC4u);
+    auto table = std::make_shared<const CentroidTable>(
+        CentroidTable::from_centroids(flat.data(), k, 8, Ground::Cos, 1)
+    );
+    QEmd qemd{table};
+
+    std::mt19937 rng(0xCAC5u);
+    std::uniform_int_distribution<size_t> n_dist(2, 12);
+    std::uniform_int_distribution<uint32_t> id_dist(0, k - 1);
+    std::vector<IdSet> sets;
+    for (int i = 0; i < 24; ++i) {
+        std::vector<uint32_t> ids(n_dist(rng));
+        for (auto& id : ids) {
+            id = id_dist(rng);
+        }
+        sets.push_back(make_id_set(std::move(ids)));
+    }
+    auto ordered_solve = [&](const IdSet& x, const IdSet& y) {
+        return std::less<const void*>{}(y.view().data(), x.view().data())
+                   ? qemd.compute(y.view(), x.view())
+                   : qemd.compute(x.view(), y.view());
+    };
+
+    CATCH_SECTION("Hits and misses both return the address-ordered solve") {
+        PairCachedQEmd cached{qemd, std::make_shared<PairDistanceCache>(4096)};
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& x : sets) {
+                for (const auto& y : sets) {
+                    float got = cached.compute(x.view(), y.view());
+                    CATCH_REQUIRE(float_bits(got) == float_bits(ordered_solve(x, y)));
+                    CATCH_REQUIRE(got == Catch::Approx(qemd.compute(x.view(), y.view())));
+                }
+            }
+        }
+    }
+
+    CATCH_SECTION("A one-slot cache still returns every pair's own solve") {
+        PairCachedQEmd cached{qemd, std::make_shared<PairDistanceCache>(1)};
+        for (const auto& x : sets) {
+            for (const auto& y : sets) {
+                float got = cached.compute(x.view(), y.view());
+                CATCH_REQUIRE(float_bits(got) == float_bits(ordered_solve(x, y)));
+            }
+        }
+    }
+
+    CATCH_SECTION("An empty document never takes the next document's cached value") {
+        std::vector<uint32_t> ids{0, 1, 2, 3, 4, 5};
+        std::vector<uint64_t> offsets{0, 3, 3, 6};
+        auto docs = svs::data::ConstVectorSetView<uint32_t, 1>(
+            std::span<const uint32_t>(ids), std::span<const uint64_t>(offsets), 1
+        );
+        auto d0 = docs.get_datum(0);
+        auto empty = docs.get_datum(1);
+        auto d2 = docs.get_datum(2);
+        CATCH_REQUIRE(empty.data() == d2.data());
+
+        auto cache = std::make_shared<PairDistanceCache>(16);
+        PairCachedQEmd cached{qemd, cache};
+        float full = cached.compute(d0, d2);
+        CATCH_REQUIRE(cache->find(d0.data(), empty.data()).has_value());
+        // QEmd rejects an empty set; a cache hit would instead return d0-d2's distance.
+        CATCH_REQUIRE_THROWS_AS(qemd.compute(d0, empty), std::runtime_error);
+        CATCH_REQUIRE_THROWS_AS(cached.compute(d0, empty), std::runtime_error);
+        CATCH_REQUIRE_THROWS_AS(cached.compute(empty, d0), std::runtime_error);
+        CATCH_REQUIRE(float_bits(*cache->find(d0.data(), d2.data())) == float_bits(full));
+    }
+
+    CATCH_SECTION("Forwards QEmd's traits, lower bound and router") {
+        using V = svs::data::ConstVectorSet<uint32_t, 1>;
+        CATCH_STATIC_REQUIRE(std::is_same_v<PairCachedQEmd::compare, QEmd::compare>);
+        CATCH_STATIC_REQUIRE(svs::distance::implicitly_broadcastable<PairCachedQEmd>());
+        CATCH_STATIC_REQUIRE(!svs::distance::ShouldFix<PairCachedQEmd, V>);
+        CATCH_STATIC_REQUIRE(svs::distance::HasTwoArgLowerBound<PairCachedQEmd, V, V>);
+        CATCH_STATIC_REQUIRE(std::is_same_v<
+                             svs::index::vamana::prune_strategy_t<PairCachedQEmd>,
+                             svs::index::vamana::prune_strategy_t<QEmd>>);
+
+        QEmd skipping{table, nullptr, svs::distance::TransportStart::NorthWest, 0.1F};
+        PairCachedQEmd cached{skipping, std::make_shared<PairDistanceCache>(16)};
+        const auto& x = sets[0];
+        const auto& y = sets[1];
+        CATCH_REQUIRE(
+            float_bits(cached.lower_bound(x.view(), y.view())) ==
+            float_bits(skipping.lower_bound(x.view(), y.view()))
+        );
+        CATCH_REQUIRE(cached.router() == nullptr);
     }
 }
