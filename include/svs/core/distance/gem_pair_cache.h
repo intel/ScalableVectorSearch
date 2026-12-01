@@ -16,103 +16,218 @@
 
 #pragma once
 
-// Direct-mapped exact-value cache for qEMD pairs repeated across robust-prune calls
-// within one static build (candidate 7, notes/research/2026-12-01-vectorizable-transport-
-// solver.md). Keyed on the two docs' (min, max) id-array pointers, which stay stable only
-// because a static build never reallocates a doc's stored ids.
+#include "svs/concepts/distance.h"
+#include "svs/concepts/vector_set.h"
+#include "svs/core/distance/gem.h"
+#include "svs/core/distance/gem_router.h"
 
+// stl
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace svs::distance {
 
-// One slot packs a 32-bit tag and a 32-bit float into one atomic word so a reader never
-// sees a tag from one write paired with a value from another (no lock, no two-step CAS).
-class GemPairCache {
+/// Direct-mapped, lock-free cache of distances keyed on an unordered pair of addresses.
+/// A lookup returns a value only when both addresses match those stored; a null address
+/// never hits and is never stored.
+class PairDistanceCache {
   public:
-    // 2^24 slots of 8 B each (128 MiB): sized to the measured working set of about 1,000
-    // unique pairs per doc over a slice of tens of thousands of docs, see
-    // pair-cache-slice-v1.
-    static constexpr size_t kLogSlots = 24;
-    static constexpr size_t kSlots = size_t{1} << kLogSlots;
-    static constexpr uint64_t kMask = kSlots - 1;
+    /// Expected number of distinct pairs one graph build solves per document.
+    static constexpr size_t kPairsPerDoc = 1000;
+    /// Largest table `for_documents` builds: 2^27 slots of 24 bytes, 3 GiB.
+    static constexpr size_t kMaxSlots = size_t{1} << 27;
 
-    GemPairCache()
-        : slots_{std::make_unique<std::atomic<uint64_t>[]>(kSlots)} {
-        for (size_t i = 0; i < kSlots; ++i) {
-            slots_[i].store(kEmptyTag, std::memory_order_relaxed);
+    /// Table of `slots` rounded up to a power of two, at least one slot, all empty.
+    explicit PairDistanceCache(size_t slots)
+        : mask_{std::bit_ceil(std::max<size_t>(slots, 1)) - 1}
+        , slots_{std::make_unique<Slot[]>(mask_ + 1)} {}
+
+    /// Table size for a build over `num_documents` documents: `num_documents *
+    /// kPairsPerDoc` rounded up to a power of two, at most `kMaxSlots`.
+    static constexpr size_t slots_for_documents(size_t num_documents) {
+        if (num_documents > kMaxSlots / kPairsPerDoc) {
+            return kMaxSlots;
         }
+        return std::min(
+            std::bit_ceil(std::max<size_t>(num_documents * kPairsPerDoc, 1)), kMaxSlots
+        );
     }
 
-    // Order-free: swapping p and q must hit the same slot, since prune revisits both
-    // (p*, x) and (x, p*) across different reverse-edge passes.
-    static uint64_t key(const void* p, const void* q) {
-        auto up = reinterpret_cast<uint64_t>(p);
-        auto uq = reinterpret_cast<uint64_t>(q);
-        uint64_t lo = std::min(up, uq);
-        uint64_t hi = std::max(up, uq);
-        // FNV-1a over the two 8 B pointers; only the low kLogSlots bits index the table,
-        // so the hash's top bits double as a collision tag that catches aliasing misses.
-        uint64_t h = 1469598103934665603ULL;
-        auto mix = [&h](uint64_t v) {
-            for (int i = 0; i < 8; ++i) {
-                h ^= (v >> (8 * i)) & 0xFFULL;
-                h *= 1099511628211ULL;
-            }
-        };
-        mix(lo);
-        mix(hi);
-        return h;
+    static std::shared_ptr<PairDistanceCache> for_documents(size_t num_documents) {
+        return std::make_shared<PairDistanceCache>(slots_for_documents(num_documents));
     }
 
-    // Returns true and *out on a tag hit; a miss (including a false negative from a
-    // colliding tag) means "solve it", never a wrong cached value.
-    bool get(uint64_t full_key, float* out) {
-        size_t idx = static_cast<size_t>(full_key & kMask);
-        uint32_t tag = tag_of(full_key);
-        uint64_t word = slots_[idx].load(std::memory_order_relaxed);
-        lookups_.fetch_add(1, std::memory_order_relaxed);
-        if (static_cast<uint32_t>(word >> 32) != tag) {
-            return false;
+    size_t size() const { return mask_ + 1; }
+
+    /// The value last inserted for {a, b} in either order, if its slot still holds it.
+    std::optional<float> find(const void* a, const void* b) const {
+        auto [lo, hi] = ordered(a, b);
+        if (lo == 0) {
+            return std::nullopt;
         }
-        uint32_t bits = static_cast<uint32_t>(word & 0xFFFFFFFFULL);
-        std::memcpy(out, &bits, sizeof(bits));
-        hits_.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        const Slot& slot = slots_[index_of(lo, hi)];
+        uint64_t before = slot.state.load(std::memory_order_acquire);
+        if (writing(before)) {
+            return std::nullopt;
+        }
+        uintptr_t stored_lo = slot.lo.load(std::memory_order_relaxed);
+        uintptr_t stored_hi = slot.hi.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        // Unchanged state means no insert overlapped the key loads (seqlock), so key and
+        // value come from one insert; a false match needs 2^31 inserts here meanwhile.
+        if (slot.state.load(std::memory_order_relaxed) != before || stored_lo != lo ||
+            stored_hi != hi) {
+            return std::nullopt;
+        }
+        auto bits = static_cast<uint32_t>(before);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
     }
 
-    // Measurement only (brief 7): lookups and hits since construction.
-    uint64_t lookups() const { return lookups_.load(std::memory_order_relaxed); }
-    uint64_t hits() const { return hits_.load(std::memory_order_relaxed); }
-
-    // A racing writer for the same slot simply overwrites; the next reader sees one
-    // consistent (tag, value) pair or the other, never a mix, because both halves ride
-    // in the one atomic word's single store.
-    void put(uint64_t full_key, float value) {
-        size_t idx = static_cast<size_t>(full_key & kMask);
-        uint32_t tag = tag_of(full_key);
+    /// Never waits: an insert that finds its slot mid-write by another thread is dropped.
+    void insert(const void* a, const void* b, float value) {
+        auto [lo, hi] = ordered(a, b);
+        if (lo == 0) {
+            return;
+        }
+        Slot& slot = slots_[index_of(lo, hi)];
+        uint64_t state = slot.state.load(std::memory_order_relaxed);
+        if (writing(state) || !slot.state.compare_exchange_strong(
+                                  state, state + kSeqStep, std::memory_order_relaxed
+                              )) {
+            return;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.lo.store(lo, std::memory_order_relaxed);
+        slot.hi.store(hi, std::memory_order_relaxed);
         uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
-        uint64_t word = (static_cast<uint64_t>(tag) << 32) | bits;
-        slots_[idx].store(word, std::memory_order_relaxed);
+        uint64_t seq = (state >> 32) + 2;
+        slot.state.store((seq << 32) | bits, std::memory_order_release);
     }
 
   private:
-    static constexpr uint64_t kEmptyTag = 0xFFFFFFFF00000000ULL;
+    // state is (sequence << 32) | value bits, and an odd sequence marks an insert in
+    // progress. All-zero is empty: lo == 0 never matches, so value-init suffices.
+    struct Slot {
+        std::atomic<uint64_t> state;
+        std::atomic<uintptr_t> lo;
+        std::atomic<uintptr_t> hi;
+    };
+    static_assert(sizeof(Slot) == 24, "kMaxSlots' 3 GiB cap assumes 24-byte slots");
+    static constexpr uint64_t kSeqStep = uint64_t{1} << 32;
 
-    static uint32_t tag_of(uint64_t full_key) {
-        uint32_t tag = static_cast<uint32_t>(full_key >> kLogSlots);
-        // Tag 0xFFFFFFFF would collide with the empty sentinel on a legitimate key; fold
-        // it to 0 rather than special-casing the lookup path.
-        return tag == 0xFFFFFFFFU ? 0U : tag;
+    static bool writing(uint64_t state) { return ((state >> 32) & 1) != 0; }
+
+    static std::pair<uintptr_t, uintptr_t> ordered(const void* a, const void* b) {
+        auto ua = reinterpret_cast<uintptr_t>(a);
+        auto ub = reinterpret_cast<uintptr_t>(b);
+        return ua < ub ? std::pair{ua, ub} : std::pair{ub, ua};
     }
 
-    std::unique_ptr<std::atomic<uint64_t>[]> slots_;
-    std::atomic<uint64_t> lookups_{0};
-    std::atomic<uint64_t> hits_{0};
+    size_t index_of(uintptr_t lo, uintptr_t hi) const {
+        uint64_t h = (static_cast<uint64_t>(lo) ^
+                      (static_cast<uint64_t>(hi) * 0x9E3779B97F4A7C15ULL)) *
+                     0xBF58476D1CE4E5B9ULL;
+        return static_cast<size_t>(h ^ (h >> 31)) & mask_;
+    }
+
+    size_t mask_;
+    std::unique_ptr<Slot[]> slots_;
 };
+
+/// `QEmd` behind a `PairDistanceCache`, for one static graph build. Keys on each
+/// document's token address, so every argument must be a view into one dataset that is
+/// neither changed nor freed while this object or a copy of it is in use. Returns
+/// `QEmd::compute` of the address-ordered pair, whether or not it hits.
+class PairCachedQEmd {
+  public:
+    using compare = compare_t<QEmd>;
+    static constexpr bool implicit_broadcast = implicitly_broadcastable<QEmd>();
+
+    PairCachedQEmd(QEmd inner, std::shared_ptr<PairDistanceCache> cache)
+        : inner_{std::move(inner)}
+        , cache_{std::move(cache)} {}
+
+    const QEmd& inner() const { return inner_; }
+    const std::shared_ptr<const GemRouter>& router() const { return inner_.router(); }
+    compare comparator() const { return distance::comparator(inner_); }
+
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+        requires std::unsigned_integral<typename Sa::element_type> &&
+                 std::unsigned_integral<typename Sb::element_type>
+    float compute(const Sa& a, const Sb& b) const {
+        // An empty document's data() is the next document's address, so it never keys.
+        if (a.cardinality() == 0 || b.cardinality() == 0) {
+            return inner_.compute(a, b);
+        }
+        const void* pa = a.data();
+        const void* pb = b.data();
+#ifdef SVS_GEM_QEMD_COUNT
+        gem_detail::qemd_counters.pair_cache_lookups.fetch_add(
+            1, std::memory_order_relaxed
+        );
+#endif
+        if (auto hit = cache_->find(pa, pb)) {
+#ifdef SVS_GEM_QEMD_COUNT
+            gem_detail::qemd_counters.pair_cache_hits.fetch_add(
+                1, std::memory_order_relaxed
+            );
+#endif
+            return *hit;
+        }
+        // The solve is not bit-symmetric, so a miss solves in address order: a later hit
+        // for the swapped pair then returns exactly what its own miss would have.
+        float value =
+            std::less<const void*>{}(pb, pa) ? inner_.compute(b, a) : inner_.compute(a, b);
+        cache_->insert(pa, pb, value);
+        return value;
+    }
+
+    template <typename A, typename B>
+        requires HasTwoArgLowerBound<QEmd, A, B>
+    float lower_bound(const A& a, const B& b) const {
+        return inner_.lower_bound(a, b);
+    }
+
+    template <typename A>
+        requires ShouldFix<QEmd, A>
+    void fix_argument(A a) {
+        distance::maybe_fix_argument(inner_, a);
+    }
+
+#ifdef SVS_GEM_QEMD_COUNT
+    template <typename A, typename B>
+    void count_candidate(const A& a, const B& b, bool window_full, float worst) const {
+        inner_.count_candidate(a, b, window_full, worst);
+    }
+
+    template <typename A, typename B>
+    void count_prune_candidate(
+        const A& a, const B& b, float pruned_t, float candidate_distance
+    ) const {
+        inner_.count_prune_candidate(a, b, pruned_t, candidate_distance);
+    }
+
+    static void record_prune_solve_ns(uint64_t ns) { QEmd::record_prune_solve_ns(ns); }
+#endif
+
+  private:
+    QEmd inner_;
+    std::shared_ptr<PairDistanceCache> cache_;
+};
+
+inline constexpr bool operator==(const PairCachedQEmd&, const PairCachedQEmd&) {
+    return true;
+}
 
 } // namespace svs::distance

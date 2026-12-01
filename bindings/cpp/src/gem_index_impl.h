@@ -486,8 +486,7 @@ class GemIndexImpl {
             quantized.centroid_table,
             build_params.route_inserts ? router_ : nullptr,
             start,
-            qemd_skip_s_from(build_params),
-            build_params.qemd_pair_cache};
+            qemd_skip_s_from(build_params)};
 
         size_t prune_to =
             build_params.prune_to != 0
@@ -514,26 +513,12 @@ class GemIndexImpl {
             vamana_params,
             pool,
             entry_point,
+            build_params.qemd_pair_cache ? svs::index::vamana::GemPairCache::On
+                                         : svs::index::vamana::GemPairCache::Off,
             svs::lib::Allocator<uint32_t>()
         );
         (void)report;
         double graph_s = elapsed_s(graph_start);
-
-        // Brief 7 measurement: build_distance (and its cache) go out of scope below, so
-        // report its hit rate here while it is still alive.
-        if (build_params.qemd_pair_cache) {
-            uint64_t lookups = build_distance.cache_lookups();
-            uint64_t hits = build_distance.cache_hits();
-            std::fprintf(
-                stderr,
-                "SVS_GEM_PAIR_CACHE lookups=%lu hits=%lu hit_rate=%.4f\n",
-                static_cast<unsigned long>(lookups),
-                static_cast<unsigned long>(hits),
-                lookups == 0 ? 0.0
-                             : static_cast<double>(hits) / static_cast<double>(lookups)
-            );
-            std::fflush(stderr);
-        }
 
 #ifdef SVS_GEM_QEMD_COUNT
         // Item 3 step 1 measurement build only; never compiled into a runtime a build
@@ -597,6 +582,17 @@ class GemIndexImpl {
                     ? 0.0
                     : static_cast<double>(qc.prune_nw_ns_total.load()) /
                           static_cast<double>(qc.prune_nw_calls.load())
+            );
+            uint64_t lookups = qc.pair_cache_lookups.load();
+            uint64_t hits = qc.pair_cache_hits.load();
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT pair_cache_lookups=%lu pair_cache_hits=%lu "
+                "pair_cache_hit_rate=%.4f\n",
+                static_cast<unsigned long>(lookups),
+                static_cast<unsigned long>(hits),
+                lookups == 0 ? 0.0
+                             : static_cast<double>(hits) / static_cast<double>(lookups)
             );
             std::fflush(stderr);
         }

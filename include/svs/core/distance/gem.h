@@ -19,7 +19,6 @@
 #include "svs/concepts/vector_set.h"
 #include "svs/core/data/simple.h"
 #include "svs/core/distance/distance_core.h"
-#include "svs/core/distance/gem_pair_cache.h"
 #include "svs/core/distance/gem_router.h"
 #include "svs/core/distance/inner_product_matrix.h"
 #include "svs/core/distance/transport_simplex.h"
@@ -432,6 +431,9 @@ struct QemdCounters {
     std::atomic<uint64_t> prune_nw_calls{0};
     std::atomic<uint64_t> prune_nw_ns_total{0};
     std::atomic<uint64_t> prune_nw_decided{0};
+    // PairCachedQEmd lookups on non-empty pairs, and how many of them hit.
+    std::atomic<uint64_t> pair_cache_lookups{0};
+    std::atomic<uint64_t> pair_cache_hits{0};
 };
 inline QemdCounters qemd_counters;
 #endif
@@ -742,20 +744,16 @@ class QEmd {
     // qemd_skip_s is the greedy-search skip aggressiveness (unset: the skip is never
     // computed, see lower_bound() below). It is not saved with an index: like `start`,
     // it changes build-time search cost, not what the build is allowed to converge to.
-    // pair_cache is off by default (candidate 7): a static build only, keyed on the two
-    // docs' id-array pointers, which move if the caller mutates the dataset mid-build.
     explicit QEmd(
         std::shared_ptr<const CentroidTable> table,
         std::shared_ptr<const GemRouter> router = nullptr,
         TransportStart start = TransportStart::NorthWest,
-        std::optional<float> qemd_skip_s = std::nullopt,
-        bool pair_cache = false
+        std::optional<float> qemd_skip_s = std::nullopt
     )
         : table_{std::move(table)}
         , router_{std::move(router)}
         , start_{start}
-        , skip_s_{qemd_skip_s}
-        , cache_{pair_cache ? std::make_shared<GemPairCache>() : nullptr} {
+        , skip_s_{qemd_skip_s} {
         if (skip_s_ && *skip_s_ < 0.0F) {
             throw std::invalid_argument(
                 "QEmd: qemd_skip_s must be >= 0, got " + std::to_string(*skip_s_)
@@ -769,12 +767,6 @@ class QEmd {
     /// pivot count, not the optimum.
     TransportStart start() const { return start_; }
 
-    // Measurement only (brief 7): forwards to the shared cache, 0 if caching is off.
-    // Counters live on GemPairCache, not here, so QEmd stays copyable (VamanaBuilder
-    // takes the distance by value).
-    uint64_t cache_lookups() const { return cache_ ? cache_->lookups() : 0; }
-    uint64_t cache_hits() const { return cache_ ? cache_->hits() : 0; }
-
     // Vector-set path: ids come straight from a contiguous vector set's own storage; T ==
     // uint32_t skips the cast copy (gem_detail::id_span), any other unsigned type costs it.
     template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
@@ -783,40 +775,25 @@ class QEmd {
     float compute(const Sa& a, const Sb& b) const {
         gem_detail::require_id_dimensions(a.dimensions());
         gem_detail::require_id_dimensions(b.dimensions());
-        uint64_t key = 0;
-        if (cache_) {
-            key = GemPairCache::key(a.data(), b.data());
-            float cached;
-            if (cache_->get(key, &cached)) {
-                return cached;
-            }
-        }
         thread_local std::vector<uint32_t> buf_a;
         thread_local std::vector<uint32_t> buf_b;
         const uint32_t* ids_a = gem_detail::id_span(a.data(), a.cardinality(), buf_a);
         const uint32_t* ids_b = gem_detail::id_span(b.data(), b.cardinality(), buf_b);
         size_t na = a.cardinality();
         size_t nb = b.cardinality();
-        float result;
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            result = QEmdImpl<AVX_AVAILABILITY::AVX512>::compute(
-                *table_, ids_a, na, ids_b, nb, start_
-            );
-        } else if (__builtin_expect(
-                       svs::detail::avx_runtime_flags.is_avx2_supported(), 1
-                   )) {
-            result = QEmdImpl<AVX_AVAILABILITY::AVX2>::compute(
-                *table_, ids_a, na, ids_b, nb, start_
-            );
-        } else {
-            result = QEmdImpl<AVX_AVAILABILITY::NONE>::compute(
+            return QEmdImpl<AVX_AVAILABILITY::AVX512>::compute(
                 *table_, ids_a, na, ids_b, nb, start_
             );
         }
-        if (cache_) {
-            cache_->put(key, result);
+        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
+            return QEmdImpl<AVX_AVAILABILITY::AVX2>::compute(
+                *table_, ids_a, na, ids_b, nb, start_
+            );
         }
-        return result;
+        return QEmdImpl<AVX_AVAILABILITY::NONE>::compute(
+            *table_, ids_a, na, ids_b, nb, start_
+        );
     }
 
     /// Cheap pre-filter for greedy_search and robust prune: `-infinity` when
@@ -975,7 +952,6 @@ class QEmd {
     std::shared_ptr<const GemRouter> router_;
     TransportStart start_;
     std::optional<float> skip_s_;
-    std::shared_ptr<GemPairCache> cache_;
 };
 
 inline constexpr bool operator==(const QEmd&, const QEmd&) { return true; }
