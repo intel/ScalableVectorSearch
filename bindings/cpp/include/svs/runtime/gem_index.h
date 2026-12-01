@@ -102,9 +102,11 @@ struct GemBuildParameters {
     // qEMD lower-bound skip aggressiveness for search and prune: 0 disables it. Not
     // saved with the index, like `start`.
     float qemd_skip_s = 0.0f;
-    // Caches exact qEMD solves during the graph build only; memory grows with n_docs,
-    // up to 3 GiB. Not saved with the index.
+    // Caches exact qEMD solves during the graph build only. Not saved with the index.
     bool qemd_pair_cache = false;
+    // Pair cache memory budget, held for the graph build only; read only when
+    // `qemd_pair_cache` is set.
+    size_t qemd_pair_cache_gib = 8;
 };
 
 /// Parameters for `GemIndex::search`. `native_rerank` is rejected with

@@ -96,7 +96,7 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        validate_build_inputs(dim, n_docs);
+        validate_build_inputs(dim, n_docs, build_params);
         auto build_start = std::chrono::steady_clock::now();
 
         auto offsets64 = make_offsets64(offsets, n_docs);
@@ -135,7 +135,7 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        validate_build_inputs(dim, n_docs);
+        validate_build_inputs(dim, n_docs, build_params);
         auto build_start = std::chrono::steady_clock::now();
 
         auto offsets64 = make_offsets64(offsets, n_docs);
@@ -397,13 +397,31 @@ class GemIndexImpl {
     }
 
   private:
-    static void validate_build_inputs(size_t dim, size_t n_docs) {
+    static void validate_build_inputs(
+        size_t dim, size_t n_docs, const GemBuildParameters& build_params
+    ) {
         if (dim == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "dim must be non-zero"};
         }
         if (n_docs == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
         }
+        if (build_params.qemd_pair_cache &&
+            (build_params.qemd_pair_cache_gib == 0 ||
+             build_params.qemd_pair_cache_gib > kMaxPairCacheGib)) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "qemd_pair_cache_gib must be in [1, " + std::to_string(kMaxPairCacheGib) +
+                    "], got " + std::to_string(build_params.qemd_pair_cache_gib)};
+        }
+    }
+
+    // Far above any host's memory; it only keeps the GiB-to-bytes shift from overflowing.
+    static constexpr size_t kMaxPairCacheGib = size_t{1} << 20;
+
+    static svs::index::vamana::GemPairCache
+    pair_cache_from(const GemBuildParameters& build_params) {
+        return {build_params.qemd_pair_cache, build_params.qemd_pair_cache_gib << 30};
     }
 
     static std::vector<uint64_t> make_offsets64(const size_t* offsets, size_t n_docs) {
@@ -513,11 +531,9 @@ class GemIndexImpl {
             vamana_params,
             pool,
             entry_point,
-            build_params.qemd_pair_cache ? svs::index::vamana::GemPairCache::On
-                                         : svs::index::vamana::GemPairCache::Off,
+            pair_cache_from(build_params),
             svs::lib::Allocator<uint32_t>()
         );
-        (void)report;
         double graph_s = elapsed_s(graph_start);
 
 #ifdef SVS_GEM_QEMD_COUNT
@@ -624,7 +640,8 @@ class GemIndexImpl {
             "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
             "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
             "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f "
-            "qemd_skip_s=%.3f\n",
+            "qemd_skip_s=%.3f refine_epochs=%zu pair_cache=%d pair_cache_gib=%zu "
+            "pair_cache_hit_rate=%.4f\n",
             n_docs,
             total_tokens,
             num_centroids_,
@@ -639,7 +656,11 @@ class GemIndexImpl {
             tokens_s,
             assemble_s,
             total_s,
-            build_params.qemd_skip_s
+            build_params.qemd_skip_s,
+            build_params.codebook_refine_epochs,
+            build_params.qemd_pair_cache ? 1 : 0,
+            build_params.qemd_pair_cache_gib,
+            report.pair_cache_hit_rate()
         );
         std::fflush(stderr);
     }
