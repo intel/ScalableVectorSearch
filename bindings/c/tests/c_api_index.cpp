@@ -29,6 +29,7 @@
 #include <cmath>
 #include <numeric>
 #include <random>
+#include <set>
 #include <vector>
 
 CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]") {
@@ -1553,19 +1554,20 @@ CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") 
 }
 
 namespace {
-// Cancel callback: counts its polls and returns true from poll number `cancel_after` + 1.
+// Cancel interface state: counts its polls and returns true from poll number
+// `cancel_after` + 1.
 struct CancelState {
     std::atomic<size_t> calls{0};
     size_t cancel_after = static_cast<size_t>(-1);
 };
 
-bool cancel_after_polls(void* userdata) {
-    auto* state = static_cast<CancelState*>(userdata);
+bool cancel_after_polls(void* self) {
+    auto* state = static_cast<CancelState*>(self);
     return state->calls.fetch_add(1) >= state->cancel_after;
 }
 } // namespace
 
-CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]") {
+CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]") {
     const size_t NUM_VECTORS = 1000;
     const size_t NUM_QUERIES = 5;
     const size_t DIMENSION = 32;
@@ -1597,6 +1599,7 @@ CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]"
     svs_id_filter_interface_ops odd_ops =
         SVS_INIT_ID_FILTER_OPS(filter_is_odd, filter_rate_odd);
     svs_id_filter_interface odd_filter = SVS_MAKE_INTERFACE(nullptr, odd_ops);
+    svs_cancel_ops_t cancel_ops = SVS_INIT_CANCEL_OPS(cancel_after_polls);
 
     // Runs the cancel checks on `index`; `live(id)` says whether `id` may be returned.
     auto check = [&](svs_index_h index, svs_id_filter_i filter, auto live) {
@@ -1605,20 +1608,21 @@ CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]"
                 index, queries.data(), NUM_QUERIES, K, results, params, filter, error
             );
         };
-        auto set_callback = [&](CancelState* state) {
-            CATCH_REQUIRE(svs_search_params_set_cancel_callback(
-                params, state ? cancel_after_polls : nullptr, state, error
-            ));
+        auto set_cancel = [&](CancelState* state) {
+            svs_cancel_t cancel = SVS_MAKE_INTERFACE(state, cancel_ops);
+            CATCH_REQUIRE(
+                svs_search_params_set_cancel(params, state ? &cancel : nullptr, error)
+            );
         };
 
         svs_search_results_t expected = SVS_INIT_SEARCH_RESULTS();
         CATCH_REQUIRE(search(&expected));
         CATCH_REQUIRE(expected.total_results > 0);
 
-        // A callback that never fires, or no callback, gives the same results.
+        // An interface that never fires, or none, gives the same results.
         CancelState never;
         for (CancelState* state : {&never, static_cast<CancelState*>(nullptr)}) {
-            set_callback(state);
+            set_cancel(state);
             svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
             CATCH_REQUIRE(search(&results));
             CATCH_REQUIRE(results.total_results == expected.total_results);
@@ -1633,7 +1637,7 @@ CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]"
         // Cancelled before the search starts: no results.
         CancelState always;
         always.cancel_after = 0;
-        set_callback(&always);
+        set_cancel(&always);
         svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
         CATCH_REQUIRE_FALSE(search(&results));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
@@ -1643,7 +1647,7 @@ CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]"
         // Cancelled in the middle: only live IDs, never the invalid-neighbor marker.
         CancelState mid;
         mid.cancel_after = never.calls.load() / 2;
-        set_callback(&mid);
+        set_cancel(&mid);
         results = SVS_INIT_SEARCH_RESULTS();
         CATCH_REQUIRE_FALSE(search(&results));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
@@ -1658,7 +1662,7 @@ CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]"
         }
         svs_search_results_free(&results);
         svs_search_results_free(&expected);
-        set_callback(nullptr);
+        set_cancel(nullptr);
     };
 
     CATCH_SECTION("Static index") {
@@ -1714,6 +1718,49 @@ CATCH_TEST_CASE("C API Search Cancel Callback", "[c_api][index][search][cancel]"
         check(index, &odd_filter, [&](size_t id) {
             return id >= 5000 && id < 5000 + NUM_VECTORS && (id - 5000) % 5 != 0 && id % 2;
         });
+        svs_index_free(index);
+    }
+
+    // No cancel: with fewer live points than k, each row holds exactly those points (no
+    // invalid-neighbor marker).
+    auto check_short = [&](svs_index_h index, size_t live, size_t first_id) {
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_topk(
+            index, queries.data(), NUM_QUERIES, K, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(results.total_results == NUM_QUERIES * live);
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] == live);
+            std::set<size_t> seen;
+            for (size_t i = results.offsets[q]; i < results.offsets[q + 1]; ++i) {
+                CATCH_REQUIRE(results.indices[i] != INVALID_ID);
+                CATCH_REQUIRE(results.indices[i] >= first_id);
+                CATCH_REQUIRE(results.indices[i] < first_id + live);
+                seen.insert(results.indices[i]);
+            }
+            CATCH_REQUIRE(seen.size() == live);
+        }
+        svs_search_results_free(&results);
+    };
+
+    CATCH_SECTION("Static index with fewer vectors than k") {
+        svs_index_h index = svs_index_build(builder, data.data(), 5, error);
+        CATCH_REQUIRE(index != nullptr);
+        check_short(index, 5, 0);
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Dynamic index with fewer live points than k") {
+        std::vector<size_t> ids(NUM_VECTORS);
+        std::iota(ids.begin(), ids.end(), size_t{5000});
+        svs_index_h index = svs_index_build_dynamic(
+            builder, data.data(), ids.data(), NUM_VECTORS, 1024 * 1024, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, ids.data() + 5, NUM_VECTORS - 5, nullptr, error
+        ));
+        check_short(index, 5, 5000);
         svs_index_free(index);
     }
 

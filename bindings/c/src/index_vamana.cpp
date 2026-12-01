@@ -55,11 +55,17 @@ IndexVamana::IndexVamana(const IndexBuilder& builder, svs::Vamana&& index)
     this->index.set_search_parameters(params);
 }
 
+// The core search marks empty slots with the largest size_t.
+static_assert(
+    invalid_id == svs::index::vamana::concurrent::no_external_id,
+    "Empty-slot marker differs from the core's"
+);
+
 namespace {
 // Move the entries that hold a real ID to the front of each row (IDs and distances
 // together, as the CSR exporter consumes each row's counted prefix) and set the per-row
-// found counts. Slots left empty by a concurrent consolidation or by a cancelled search
-// hold `no_external_id`.
+// found counts. Slots left empty (fewer than k live points, a concurrent consolidation or
+// a cancelled search) hold `invalid_id`.
 void compact_found(
     svs::QueryResult<size_t>& results, std::vector<size_t>& found_per_query
 ) {
@@ -67,7 +73,7 @@ void compact_found(
         size_t found = 0;
         for (size_t j = 0; j < results.n_neighbors(); ++j) {
             const auto id = results.index(i, j);
-            if (id == svs::index::vamana::concurrent::no_external_id) {
+            if (id == invalid_id) {
                 continue;
             }
             if (found != j) {
@@ -100,10 +106,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
     if (id_filter == nullptr) {
         index.search(results.view(), queries, params, cancel);
         auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
-        if (cancel()) {
-            // Cancelled slots hold no_external_id.
-            compact_found(results, found_neighbors_per_query);
-        }
+        compact_found(results, found_neighbors_per_query);
         return {results, std::move(found_neighbors_per_query)};
     }
 
@@ -166,10 +169,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
     if (id_filter == nullptr) {
         index.search(results.view(), queries, params, cancel);
         auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
-        if (sync_kind == SVS_SYNC_KIND_FINE_GRAIN || cancel()) {
-            // Erased IDs (consolidation) and cancelled slots hold no_external_id.
-            compact_found(results, found_neighbors_per_query);
-        }
+        compact_found(results, found_neighbors_per_query);
         return {std::move(results), std::move(found_neighbors_per_query)};
     }
 
@@ -196,7 +196,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
                 return id;
             }
         }
-        return static_cast<size_t>(-1); // Return an invalid ID if no valid ID is found
+        return invalid_id; // Return an invalid ID if no valid ID is found
     };
 
     auto batch_hint =

@@ -55,8 +55,8 @@ enum svs_error_code {
     SVS_ERROR_UNSUPPORTED_HW = 6,
     SVS_ERROR_RUNTIME = 7,
     SVS_ERROR_INVALID_OPERATION = 8,
-    /// A search was stopped by the callback set with
-    /// svs_search_params_set_cancel_callback().
+    /// A search was stopped by the cancel interface set with
+    /// svs_search_params_set_cancel().
     SVS_ERROR_CANCELLED = 9,
     SVS_ERROR_UNKNOWN = 1000
 };
@@ -355,6 +355,43 @@ struct svs_id_filter_interface_ops {
 ///  function pointers in @p ops when they are called.
 struct svs_id_filter_interface {
     struct svs_id_filter_interface_ops* ops;
+    void* self;
+};
+
+/// @brief Operations table for a custom search cancellation interface
+/// @remarks The user must ensure that the cancellation implementation is thread-safe and
+/// that the provided function pointers remain valid for the lifetime of the cancellation
+/// interface.
+/// @var svs_cancel_interface_ops::version
+///   Version of the cancellation interface.
+/// @var svs_cancel_interface_ops::struct_size
+///   Size of the structure, used for versioning and compatibility checks.
+/// @var svs_cancel_interface_ops::is_cancelled
+///   Function pointer to check if the search should be stopped. It must not throw or
+///   longjmp out of the library, and must not call back into the SVS C API.
+struct svs_cancel_interface_ops {
+    uint32_t version;
+    size_t struct_size;
+    bool (*is_cancelled)(void* self);
+};
+
+/// @brief Macro to create a user-defined cancellation interface operations structure
+/// @param is_cancelled_func Function pointer to check if the search should be stopped
+#define SVS_INIT_CANCEL_OPS(is_cancelled_func)                  \
+    {                                                           \
+        .version = SVS_C_API_VERSION,                           \
+        .struct_size = sizeof(struct svs_cancel_interface_ops), \
+        .is_cancelled = &is_cancelled_func                      \
+    }
+
+/// @brief Structure representing a custom search cancellation interface
+/// @var svs_cancel_interface::ops
+///   Function pointers for the cancellation operations.
+/// @var svs_cancel_interface::self
+///  Pointer to the user-defined cancellation state. This pointer is passed to the
+///  function pointers in @p ops when they are called.
+struct svs_cancel_interface {
+    struct svs_cancel_interface_ops* ops;
     void* self;
 };
 
@@ -691,6 +728,10 @@ typedef struct svs_id_filter_interface_ops svs_id_filter_ops_t;
 typedef struct svs_id_filter_interface svs_id_filter_t;
 typedef struct svs_id_filter_interface* svs_id_filter_i;
 
+typedef struct svs_cancel_interface_ops svs_cancel_ops_t;
+typedef struct svs_cancel_interface svs_cancel_t;
+typedef struct svs_cancel_interface* svs_cancel_i;
+
 typedef struct svs_stream_interface_ops svs_stream_ops_t;
 typedef struct svs_stream_interface svs_stream_t;
 typedef struct svs_stream_interface* svs_stream_i;
@@ -936,35 +977,26 @@ SVS_API svs_search_params_h svs_search_params_create_vamana(
 /// @param params The search parameters handle to free
 SVS_API void svs_search_params_free(svs_search_params_h params);
 
-/// @brief Cancellation predicate for searches.
-/// @param userdata The opaque pointer given to svs_search_params_set_cancel_callback()
-/// @return true to ask the search to stop, false to let it continue
-/// @remarks The callback must not throw or longjmp out of the library, and must not call
-/// back into the SVS C API.
-typedef bool (*svs_is_cancelled_fn)(void* userdata);
-
-/// @brief Set a callback that lets the caller interrupt searches that use @p params
-/// @details Used by svs_index_search_topk() (also filtered). It is polled once at call
-/// start, once per visited node, and per query and per batch for filtered search. It may be
-/// called concurrently from several threads, so it must be thread-safe and cheap. After it
-/// returns true, other threads may still call it a few more times before they stop. The
-/// search then returns false with SVS_ERROR_CANCELLED and @c out_results holds, per query,
-/// the neighbors found so far (possibly fewer than k; queries that had not started when the
-/// cancel fired may hold a few candidates). If the callback already returns true when the
-/// call starts, no search is run and @c out_results holds no results. A call can be
-/// reported cancelled even if it had finished.
+/// @brief Set a cancel interface that lets the caller interrupt searches that use @p params
+/// @details Used by svs_index_search_topk() (also filtered). The interface is polled once
+/// at call start, once per visited node, and per query and per batch for filtered search.
+/// It may be called concurrently from several threads, so it must be thread-safe and
+/// cheap. After it returns true, other threads may still call it a few more times before
+/// they stop. The search then returns false with SVS_ERROR_CANCELLED and @c out_results
+/// holds, per query, the neighbors found so far (possibly fewer than k; queries that had
+/// not started when the cancel fired may hold a few candidates). If the interface already
+/// returns true when the call starts, no search is run and @c out_results holds no
+/// results. A call can be reported cancelled even if it had finished.
 /// @param params The search parameters handle
-/// @param fn The cancellation predicate, or NULL to remove a previously set callback
-/// @param userdata Opaque pointer passed to @p fn on every call; the caller owns it and
-/// it must stay valid for every search that uses @p params while the callback is set
+/// @param cancel The cancel interface, or NULL to remove a previously set one. The
+/// operations table is copied; @c cancel->self is not, and it must stay valid for every
+/// search that uses @p params while the interface is set
 /// @param out_err An optional error handle to capture errors
 /// @return true on success, false on failure
-/// @error SVS_ERROR_INVALID_ARGUMENT if @p params is NULL
-SVS_API bool svs_search_params_set_cancel_callback(
-    svs_search_params_h params,
-    svs_is_cancelled_fn fn,
-    void* userdata,
-    svs_error_h out_err /*=NULL*/
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p params is NULL, or @p cancel is not NULL and
+/// has a NULL or unsupported operations table or a NULL @c is_cancelled
+SVS_API bool svs_search_params_set_cancel(
+    svs_search_params_h params, svs_cancel_i cancel /*=NULL*/, svs_error_h out_err /*=NULL*/
 );
 
 /// @brief Create a simple storage configuration
@@ -1547,8 +1579,8 @@ SVS_API bool svs_index_get_size(
 /// @return true on success, false on failure
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a dynamic index with
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
-/// @error SVS_ERROR_CANCELLED if the cancel callback of @p search_params returned true;
-/// @p out_results then holds partial results (see svs_search_params_set_cancel_callback())
+/// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
+/// @p out_results then holds partial results (see svs_search_params_set_cancel())
 SVS_API bool svs_index_search_topk(
     svs_index_h index,
     const float* queries,

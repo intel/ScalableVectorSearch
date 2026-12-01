@@ -103,7 +103,7 @@ inline size_t estimate_initial_batch_size(
     for (size_t i = 0; i < sample_size; ++i) {
         size_t id = sample_generator();
         // Stop if the sample generator returns an invalid ID
-        if (id == static_cast<size_t>(-1)) {
+        if (id == invalid_id) {
             sample_size = i; // Adjust sample size to the number of valid samples
             break;
         }
@@ -129,7 +129,7 @@ pad_result(svs::QueryResult<size_t>& result, size_t query_index, size_t neighbor
     assert(neighbor_start <= result.n_neighbors());
 
     static constexpr svs::Neighbor<size_t> empty_neighbor{
-        static_cast<size_t>(-1), std::numeric_limits<float>::infinity()};
+        invalid_id, std::numeric_limits<float>::infinity()};
 
     for (size_t i = neighbor_start; i < result.n_neighbors(); ++i) {
         result.set(empty_neighbor, query_index, i);
@@ -145,7 +145,7 @@ inline void set_empty_result(svs::QueryResult<size_t>& result) {
         result.distances().end(),
         std::numeric_limits<float>::infinity()
     );
-    std::fill(result.indices().begin(), result.indices().end(), static_cast<size_t>(-1));
+    std::fill(result.indices().begin(), result.indices().end(), invalid_id);
 }
 
 // Perform a filtered nearest-neighbor search by iterating over batches of candidates and
@@ -221,15 +221,16 @@ std::vector<size_t> filtered_topk_search(
                         }
                     }
                 }
-                if (found < num_neighbors && cancel()) {
-                    break;
-                }
-                // TODO: clarify the contract here - should we return partial or no
-                // result if the hit rate is too low
-                if (found < num_neighbors &&
-                    !hit_rate_sufficient(total_checked, found, filter_rate)) {
-                    found = 0;
-                    break;
+                if (found < num_neighbors) {
+                    if (cancel()) {
+                        break;
+                    }
+                    // TODO: clarify the contract here - should we return partial or no
+                    // result if the hit rate is too low
+                    if (!hit_rate_sufficient(total_checked, found, filter_rate)) {
+                        found = 0;
+                        break;
+                    }
                 }
             } while (found < num_neighbors && !iterator.done());
 

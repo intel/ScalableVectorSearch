@@ -90,22 +90,48 @@ CATCH_TEST_CASE("C API Search Parameters", "[c_api][search_params]") {
     }
 }
 
+namespace {
+bool never_cancelled(void*) { return false; }
+} // namespace
+
 CATCH_TEST_CASE(
-    "C API Search Cancel Callback arguments", "[c_api][search_params][cancel]"
+    "C API Search Cancel Interface arguments", "[c_api][search_params][cancel]"
 ) {
     svs_error_h error = svs_error_create();
-    svs_is_cancelled_fn never = [](void*) { return false; };
+    svs_cancel_ops_t ops = SVS_INIT_CANCEL_OPS(never_cancelled);
+    svs_cancel_t cancel = SVS_MAKE_INTERFACE(nullptr, ops);
 
-    CATCH_REQUIRE_FALSE(
-        svs_search_params_set_cancel_callback(nullptr, never, nullptr, error)
-    );
+    CATCH_REQUIRE_FALSE(svs_search_params_set_cancel(nullptr, &cancel, error));
     CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
 
     svs_search_params_h params = svs_search_params_create_vamana(100, nullptr);
     CATCH_REQUIRE(params != nullptr);
-    // A NULL error handle is allowed, and a NULL callback removes the callback.
-    CATCH_REQUIRE(svs_search_params_set_cancel_callback(params, never, nullptr, nullptr));
-    CATCH_REQUIRE(svs_search_params_set_cancel_callback(params, nullptr, nullptr, nullptr));
+    // A NULL error handle is allowed, and a NULL interface removes the previous one.
+    CATCH_REQUIRE(svs_search_params_set_cancel(params, &cancel, nullptr));
+    CATCH_REQUIRE(svs_search_params_set_cancel(params, nullptr, nullptr));
+
+    // Invalid interfaces are rejected.
+    auto expect_invalid = [&](svs_cancel_i bad) {
+        CATCH_REQUIRE_FALSE(svs_search_params_set_cancel(params, bad, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+    };
+    svs_cancel_t no_ops = {nullptr, nullptr};
+    expect_invalid(&no_ops);
+
+    svs_cancel_ops_t bad_version = ops;
+    bad_version.version = svs_get_version() + 1;
+    svs_cancel_t bad_version_cancel = SVS_MAKE_INTERFACE(nullptr, bad_version);
+    expect_invalid(&bad_version_cancel);
+
+    svs_cancel_ops_t bad_size = ops;
+    bad_size.struct_size = sizeof(svs_cancel_ops_t) - 1;
+    svs_cancel_t bad_size_cancel = SVS_MAKE_INTERFACE(nullptr, bad_size);
+    expect_invalid(&bad_size_cancel);
+
+    svs_cancel_ops_t no_fn = ops;
+    no_fn.is_cancelled = nullptr;
+    svs_cancel_t no_fn_cancel = SVS_MAKE_INTERFACE(nullptr, no_fn);
+    expect_invalid(&no_fn_cancel);
 
     svs_search_params_free(params);
     svs_error_free(error);

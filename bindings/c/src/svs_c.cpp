@@ -372,15 +372,35 @@ svs_search_params_create_vamana(size_t search_window_size, svs_error_h out_err) 
 
 extern "C" void svs_search_params_free(svs_search_params_h params) { delete params; }
 
-extern "C" bool svs_search_params_set_cancel_callback(
-    svs_search_params_h params, svs_is_cancelled_fn fn, void* userdata, svs_error_h out_err
+extern "C" bool svs_search_params_set_cancel(
+    svs_search_params_h params, svs_cancel_i cancel, svs_error_h out_err
 ) {
     using namespace svs::c_runtime;
     return wrap_exceptions(
         [&]() {
             EXPECT_ARG_NOT_NULL(params);
-            params->impl->cancel_fn = fn;
-            params->impl->cancel_userdata = fn == nullptr ? nullptr : userdata;
+            if (cancel == nullptr) {
+                params->impl->cancel_fn = nullptr;
+                params->impl->cancel_self = nullptr;
+                return true;
+            }
+            INVALID_ARGUMENT_IF(
+                cancel->ops == nullptr, "Custom cancel interface is not initialized."
+            );
+            INVALID_ARGUMENT_IF(
+                cancel->ops->version > svs_get_version(),
+                "Custom cancel interface version is not supported."
+            );
+            INVALID_ARGUMENT_IF(
+                cancel->ops->struct_size < sizeof(svs_cancel_ops_t),
+                "Incompatible custom cancel interface struct size."
+            );
+            INVALID_ARGUMENT_IF(
+                cancel->ops->is_cancelled == nullptr,
+                "Custom cancel interface is missing the is_cancelled function."
+            );
+            params->impl->cancel_fn = cancel->ops->is_cancelled;
+            params->impl->cancel_self = cancel->self;
             return true;
         },
         out_err
@@ -1501,11 +1521,11 @@ extern "C" bool svs_index_search_topk(
             if (search_params != nullptr && search_params->impl->cancel_fn != nullptr) {
                 cancel = [&,
                           fn = search_params->impl->cancel_fn,
-                          ud = search_params->impl->cancel_userdata]() {
+                          self = search_params->impl->cancel_self]() {
                     if (fired.load(std::memory_order_relaxed)) {
                         return true;
                     }
-                    if (fn(ud)) {
+                    if (fn(self)) {
                         fired.store(true, std::memory_order_relaxed);
                         return true;
                     }
@@ -1518,7 +1538,8 @@ extern "C" bool svs_index_search_topk(
                 out_results->num_queries = num_queries;
                 out_results->total_results = 0;
                 std::fill_n(out_results->offsets, num_queries + 1, size_t{0});
-                throw coded_error(SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                return false;
             }
 
             auto [search_results, found_neighbors_per_query] = index_ptr->search(
@@ -1548,7 +1569,8 @@ extern "C" bool svs_index_search_topk(
             out_results->offsets[num_queries] = result_index; // sentinel
 
             if (cancel()) {
-                throw coded_error(SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                return false;
             }
             return true;
         },
