@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Portions of this file may be derived from Faiss (MIT License, Copyright (c) Meta
+// Platforms, Inc. and affiliates); see THIRD-PARTY-PROGRAMS.
+
 #pragma once
 
 // svs
