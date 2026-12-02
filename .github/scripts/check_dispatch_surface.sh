@@ -34,8 +34,6 @@ if [[ ! -d ${fixtures} ]]; then
     exit 1
 fi
 
-# The default declaration must itself be valid -- checked as its own case so that
-# a broken default is reported here rather than only at configure time.
 run_validator() {
     cmake "-DSVS_DISPATCH_SURFACE_FILE=$1" "-DSVS_X86_SRC_DIR=${x86_src_dir}" \
         -P "${validator}" 2>&1
@@ -88,6 +86,8 @@ check_rejected() {
     ((checked++))
 }
 
+# The default declaration must itself be valid -- checked as its own case so that
+# a broken default is reported here rather than only at configure time.
 check_accepted "${root}/cmake/dispatch-surface.cmake" "dispatch-surface.cmake (default)"
 
 for fixture in "${fixtures}"/*.cmake; do

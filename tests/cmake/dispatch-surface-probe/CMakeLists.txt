@@ -12,21 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Compiles one translation unit against the include paths of the SVS interface
-# target, with a non-default dispatch surface. The library itself is never built.
-#
-#   cmake -S tests/cmake/dispatch-surface-probe -B build-probe
-#   cmake --build build-probe
-#
-# Pass -DSVS_DISPATCH_SURFACE_FILE=<repo>/cmake/dispatch-surface.cmake to see the
-# probe fail against the default surface.
+# Compiles probe.cpp against svs_devel with a non-default dispatch surface. No
+# distance kernel is compiled, only the probe and the libraries svs_devel links.
 
 cmake_minimum_required(VERSION 3.21)
 project(svs_dispatch_surface_probe LANGUAGES CXX)
 
-# Set before add_subdirectory so that a -D on the command line still wins.
-set(SVS_DISPATCH_SURFACE_FILE
+cmake_path(
+    SET probe_surface_file NORMALIZE
     "${CMAKE_CURRENT_LIST_DIR}/../dispatch-surface/valid-reduced.cmake"
+)
+# Set before add_subdirectory so that this fixture, not the SVS default, seeds the
+# cache; a -D still overrides it.
+set(SVS_DISPATCH_SURFACE_FILE "${probe_surface_file}"
     CACHE FILEPATH "Declaration of the dispatch surface under test"
 )
 

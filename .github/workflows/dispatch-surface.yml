@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The set of distance kernels compiled ahead of time is declared once, in
-# cmake/dispatch-surface.cmake, and generated from there. Two things have to stay
-# true for that to be worth anything: the declaration must be checked rather than
-# trusted, and it must be genuinely configurable -- a knob nobody turns is a knob
-# that quietly stops working.
+# Validates the declarations in cmake/dispatch-surface.cmake and the fixtures, and
+# checks that an overridden surface actually reaches the C++ headers.
 
 name: Dispatch Surface
 
@@ -52,9 +49,8 @@ jobs:
     steps:
     - uses: actions/checkout@v6
 
-    # valid-reduced.cmake shares no extent with the default declaration, and the
-    # probe static_asserts on that, so a build that kept the default surface fails
-    # to compile. Only the probe object is built, not the library.
+    # valid-reduced.cmake shares no extent with the default, so the probe's
+    # static_asserts fail if the override is ignored. No distance kernel is compiled.
     - name: Configure
       run: cmake -B "${{ runner.temp }}/build" -S "${GITHUB_WORKSPACE}/tests/cmake/dispatch-surface-probe"
 

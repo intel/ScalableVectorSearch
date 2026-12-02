@@ -21,7 +21,7 @@
 #include "svs/lib/saveload.h"
 #include "svs/lib/type_traits.h"
 
-// The extent list, generated from cmake/dispatch-surface.cmake.
+// Generated at configure time; the committed copy is the default surface.
 #include "svs/core/distance/dispatch_surface.h"
 
 #include <cmath>

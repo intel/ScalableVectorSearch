@@ -14,13 +14,9 @@
 
 # A surface that shares no extent with the default declaration, so a build using
 # it cannot accidentally pass by reusing a committed header.
-#
-# The extent list is what this fixture varies. The ISA levels are copied from the
-# default declaration verbatim, instruction budgets included: they are not
-# configuration, and a build with a different level set would be testing a library
-# nobody ships.
-#
-# Compiled against by the dispatch-surface probe in tests/cmake/dispatch-surface-probe.
+
+# tests/cmake/dispatch-surface-probe/probe.cpp asserts these extents and ISA levels,
+# so a change here must be mirrored there.
 
 set(SVS_SUPPORTED_DIMS 32 384)
 set(SVS_ISA_LEVELS
