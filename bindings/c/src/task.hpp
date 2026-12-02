@@ -24,7 +24,8 @@ namespace svs::c_runtime {
 
 struct Task {
   protected:
-    using IndexPtrT = std::shared_ptr<DynamicIndex>;
+    using IndexPtrT = std::shared_ptr<Index>;
+    using TaskPtrT = std::shared_ptr<Task>;
     IndexPtrT index_;
 
   public:
@@ -33,17 +34,36 @@ struct Task {
 
     virtual ~Task() = default;
 
-    virtual void execute() const = 0;
+    virtual TaskPtrT execute() const = 0;
+
+    virtual bool is_empty() const { return false; }
 };
 
-class RepairTask : public Task {
+class EmptyTask : public Task {
+  public:
+    EmptyTask()
+        : Task(nullptr) {}
+
+    TaskPtrT execute() const override { return std::make_shared<EmptyTask>(); }
+
+    bool is_empty() const override { return true; }
+};
+
+class ConsolidateTask : public Task {
     DeleteResponse response_;
 
   public:
-    explicit RepairTask(Task::IndexPtrT index)
+    explicit ConsolidateTask(IndexPtrT index)
         : Task(std::move(index)) {}
 
-    void execute() const override { index_->repair(response_); }
+    TaskPtrT execute() const override {
+        auto dynamic_index = std::dynamic_pointer_cast<DynamicIndex>(index_);
+        if (dynamic_index == nullptr) {
+            throw ANNEXCEPTION("Index does not support dynamic updates.");
+        }
+        dynamic_index->consolidate_edges_of(response_);
+        return std::make_shared<EmptyTask>();
+    }
 
     DeleteResponse& get_response() { return response_; }
 };

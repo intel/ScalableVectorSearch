@@ -1715,7 +1715,7 @@ extern "C" svs_task_h svs_task_create_points_deletion(
             INVALID_ARGUMENT_IF(
                 dynamic_index_ptr == nullptr, "Index does not support dynamic updates"
             );
-            auto task = std::make_unique<RepairTask>(dynamic_index_ptr);
+            auto task = std::make_unique<ConsolidateTask>(dynamic_index_ptr);
             auto& response = task->get_response();
             auto output = std::make_unique<svs_task>(svs_task{std::move(task)});
 
@@ -1731,19 +1731,22 @@ extern "C" svs_task_h svs_task_create_points_deletion(
     );
 }
 
-extern "C" bool svs_task_execute(svs_task_h task, svs_error_h out_err) {
+extern "C" bool svs_task_complete(svs_task_h task, svs_error_h out_err) {
     using namespace svs::c_runtime;
     return wrap_exceptions(
         [&]() {
             EXPECT_ARG_NOT_NULL(task);
-            task->impl->execute();
+            while (!task->impl->is_empty()) {
+                task->impl = task->impl->execute();
+            }
+            delete task;
             return true;
         },
         out_err
     );
 }
 
-extern "C" void svs_task_free(svs_task_h task) { delete task; }
+extern "C" void svs_task_drop(svs_task_h task) { delete task; }
 
 extern "C" bool svs_index_dynamic_has_id(
     svs_index_h index, size_t id, bool* out_has_id, svs_error_h out_err

@@ -49,9 +49,8 @@ class DynamicVamanaInterface : public VamanaInterface {
     virtual size_t
     delete_points(std::span<const size_t> ids, index::vamana::DeleteResponse& response) = 0;
     virtual void consolidate() = 0;
-    // Consolidates the slots in `response`.
-    virtual size_t repair_incoming_connections(const index::vamana::DeleteResponse& response
-    ) = 0;
+    // Consolidates incomming connections in `response`.
+    virtual size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) = 0;
     virtual void compact(size_t batchsize = 1'000'000) = 0;
 
     // ID inspection.
@@ -102,10 +101,9 @@ class DynamicVamanaImpl : public VamanaImpl<QueryTypes, Impl, DynamicVamanaInter
             );
         }
     }
-    size_t repair_incoming_connections(const index::vamana::DeleteResponse& response
-    ) override {
-        if constexpr (requires { impl().repair_incoming_connections(response); }) {
-            return impl().repair_incoming_connections(response);
+    size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) override {
+        if constexpr (requires { impl().consolidate_edges_of(response); }) {
+            return impl().consolidate_edges_of(response);
         } else {
             throw ANNEXCEPTION(
                 "Consolidating internal IDs is not supported by this index type."
@@ -209,8 +207,8 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
         return *this;
     }
 
-    size_t repair_incoming_connections(const index::vamana::DeleteResponse& response) {
-        return impl_->repair_incoming_connections(response);
+    size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) {
+        return impl_->consolidate_edges_of(response);
     }
 
     DynamicVamana& compact(size_t batchsize = 1'000'000) {

@@ -132,7 +132,7 @@ struct DynamicIndexVamana : public DynamicIndex {
 
     size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) override;
 
-    size_t repair(const DeleteResponse& response) override;
+    size_t consolidate_edges_of(const DeleteResponse& response) override;
 
     void compact(size_t batchsize) override;
 
@@ -187,7 +187,7 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
 
     size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) override;
 
-    size_t repair(const DeleteResponse& response) override;
+    size_t consolidate_edges_of(const DeleteResponse& response) override;
 
     void compact(size_t batchsize) override {
         // Drain filtered searches before taking the storage lock. Their pool workers

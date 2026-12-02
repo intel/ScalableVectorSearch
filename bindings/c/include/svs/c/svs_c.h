@@ -596,7 +596,7 @@ struct svs_memory_breakdown {
 /// and use as a conversion source take a shared lock.
 ///
 /// With SVS_SYNC_KIND_FINE_GRAIN, the handle is backed by a concurrent index that
-/// synchronizes online updates. Add, delete, repair and consolidate take a shared lock
+/// synchronizes online updates. Add, delete and consolidate take a shared lock
 /// and may run alongside searches and each other. Compaction, save, set_num_threads,
 /// memory queries and use as a conversion source take an exclusive lock.
 ///
@@ -1650,15 +1650,16 @@ SVS_API bool svs_index_dynamic_delete_points(
 );
 
 /// @brief Start deletion of points from a dynamic index,
-//  returns a task that finalize the deletion.
-//  Points aren't returnable by search after this operation.
+/// returns a task that finalizes the deletion.
+/// Points aren't returnable by search after this operation.
 /// @param index The dynamic index handle
 /// @param ids Pointer to the vector IDs to delete (size_t array)
 /// @param num_ids The number of vector IDs to delete
 /// @param out_deleted_count Optional pointer to store the number of successfully deleted
 /// vectors
 /// @param out_err An optional error handle to capture errors
-/// @return A handle to the follow-up deletion task. Free it with svs_task_free()
+/// @return A handle to the follow-up deletion task or NULL if creation failed. Pass it to
+/// svs_task_complete() or svs_task_drop()
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index doesn't use SVS_SYNC_KIND_FINE_GRAIN or
 /// @p num_ids is greater than 1
 SVS_API svs_task_h svs_task_create_points_deletion(
@@ -1669,20 +1670,23 @@ SVS_API svs_task_h svs_task_create_points_deletion(
     svs_error_h out_err /*=NULL*/
 );
 
-/// @brief Execute a multi-stage task being started by one of the following calls:
-//  svs_task_create_points_deletion()
+/// @brief Complete a multi-stage task being started by one of the following calls:
+/// svs_task_create_points_deletion()
 /// @param task The task handle
 /// @param out_err An optional error handle to capture errors
 /// @return true on success, false on failure
-SVS_API bool svs_task_execute(
+/// @remarks Stages run in order. On success the task handle is freed. If a stage fails,
+/// the earlier stages stay done and the handle stays valid at the failed stage: complete
+/// it again to resume from there, or free it with svs_task_drop().
+SVS_API bool svs_task_complete(
     svs_task_h task, svs_error_h out_err /*=NULL*/
 );
 
-/// @brief Free the task handle
+/// @brief Free a task handle
 /// @param task The task handle to free
-/// @remarks A task keeps its index alive: the index is released only when the index
-/// handle and all of its tasks are freed.
-SVS_API void svs_task_free(svs_task_h task);
+/// @remarks Dropping a task that was not completed does not roll back its finished
+/// stages: for svs_task_create_points_deletion(), the points stay deleted.
+SVS_API void svs_task_drop(svs_task_h task);
 
 /// @brief Check if a dynamic index has a specific ID
 /// @param index The dynamic index handle

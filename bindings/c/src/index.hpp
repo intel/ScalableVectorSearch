@@ -119,7 +119,7 @@ struct DynamicIndex : public Index {
     virtual size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) = 0;
     virtual bool has_id(size_t id) const = 0;
     virtual void consolidate() = 0;
-    virtual size_t repair(const DeleteResponse& response) = 0;
+    virtual size_t consolidate_edges_of(const DeleteResponse& response) = 0;
     virtual void compact(size_t batchsize) = 0;
 };
 } // namespace svs::c_runtime

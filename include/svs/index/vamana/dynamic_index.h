@@ -95,7 +95,7 @@ inline constexpr std::string_view name(SlotMetadata metadata) {
 
 ///
 /// @brief What the concurrent index's `delete_entries()` reports for a later
-/// `repair_incoming_connections()`.
+/// `consolidate_edges_of()`.
 ///
 /// Internal IDs change only when the index is compacted, so the IDs are valid only
 /// while `epoch` matches the index.

@@ -1861,10 +1861,10 @@ class MutableVamanaIndex {
     ///
     /// @returns The number of listed slots that were consolidated
     ///
-    size_t repair_incoming_connections(const DeleteResponse& response) {
+    size_t consolidate_edges_of(const DeleteResponse& response) {
         auto compact_lock = lock_storage_shared();
         if (response.epoch != compaction_epoch_) {
-            // compaction was launched between delete and repair calls
+            // compaction was launched between delete and consolidate calls
             return 0;
         }
 
