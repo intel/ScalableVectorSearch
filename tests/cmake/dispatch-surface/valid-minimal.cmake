@@ -19,5 +19,5 @@
 set(SVS_SUPPORTED_DIMS 128)
 set(SVS_ISA_LEVELS
     "AVX2|haswell|avx2"
-    "AVX512|skylake-avx512|avx512"
+    "AVX512|cascadelake|avx512"
 )

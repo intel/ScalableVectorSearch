@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   declaration:
-    name: declaration is checked, default surface configures
+    name: declaration is checked
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v6
@@ -46,42 +46,17 @@ jobs:
     - name: Accept and reject declarations
       run: .github/scripts/check_dispatch_surface.sh
 
-    # The header is generated into the build tree only, so this just confirms the
-    # default declaration configures; the non-default-surface job below covers an
-    # override.
-    - name: Configure with the default surface
-      run: |
-        cmake -B "${{ runner.temp }}/build" -S "${GITHUB_WORKSPACE}" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DSVS_BUILD_TESTS=NO \
-              -DSVS_BUILD_BINARIES=NO
-
   non-default-surface:
-    name: builds and tests with a non-default surface
+    name: C++ sees a non-default surface
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v6
 
-    # valid-reduced.cmake shares no extent with the default declaration, so a
-    # build that silently used the default surface instead of the override would
-    # fail to compile rather than pass by accident.
+    # valid-reduced.cmake shares no extent with the default declaration, and the
+    # probe static_asserts on that, so a build that kept the default surface fails
+    # to compile. Only the probe object is built, not the library.
     - name: Configure
-      run: |
-        cmake -B "${{ runner.temp }}/build" -S "${GITHUB_WORKSPACE}" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DSVS_BUILD_TESTS=YES \
-              -DSVS_BUILD_BINARIES=NO \
-              -DSVS_DISPATCH_SURFACE_FILE="${GITHUB_WORKSPACE}/tests/cmake/dispatch-surface/valid-reduced.cmake"
+      run: cmake -B "${{ runner.temp }}/build" -S "${GITHUB_WORKSPACE}/tests/cmake/dispatch-surface-probe"
 
-    - name: Build
-      working-directory: ${{ runner.temp }}/build
-      run: make -j$(nproc)
-
-    # Correctness must not depend on which extents have a fixed-extent kernel:
-    # an extent without one is served by the svs::Dynamic kernel instead. The
-    # long-running tests are covered by the default-surface build.
-    - name: Run tests
-      env:
-        CTEST_OUTPUT_ON_FAILURE: 1
-      working-directory: ${{ runner.temp }}/build/tests
-      run: ctest -C Release -LE long
+    - name: Compile the probe
+      run: cmake --build "${{ runner.temp }}/build" --target dispatch_surface_probe

@@ -21,6 +21,9 @@
 #include "svs/lib/saveload.h"
 #include "svs/lib/type_traits.h"
 
+// The extent list, generated from cmake/dispatch-surface.cmake.
+#include "svs/core/distance/dispatch_surface.h"
+
 #include <cmath>
 #include <span>
 
@@ -28,8 +31,10 @@ namespace svs::distance {
 
 enum class AVX_AVAILABILITY { NONE, AVX2, AVX512 };
 
-constexpr std::array<size_t, 9> supported_dim_list{
-    64, 96, 100, 128, 160, 200, 512, 768, svs::Dynamic};
+#define SVS_DIM_LIST_ENTRY(N) N,
+constexpr std::array<size_t, SVS_SUPPORTED_DIM_COUNT> supported_dim_list{
+    SVS_FOR_EACH_SUPPORTED_DIM(SVS_DIM_LIST_ENTRY)};
+#undef SVS_DIM_LIST_ENTRY
 
 template <size_t N> constexpr bool is_dim_supported() {
     for (auto i : supported_dim_list) {

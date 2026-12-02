@@ -20,7 +20,7 @@
 # configuration, and a build with a different level set would be testing a library
 # nobody ships.
 #
-# Built and tested by the `non-default surface` CI job.
+# Compiled against by the dispatch-surface probe in tests/cmake/dispatch-surface-probe.
 
 set(SVS_SUPPORTED_DIMS 32 384)
 set(SVS_ISA_LEVELS
