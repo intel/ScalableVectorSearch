@@ -1561,7 +1561,7 @@ SVS_API bool svs_index_search_topk(
 /// @details Returns, for each query, every neighbor meeting the inclusive radius threshold:
 /// distance <= @p radius for SVS_DISTANCE_METRIC_EUCLIDEAN (squared L2), and similarity >=
 /// @p radius for SVS_DISTANCE_METRIC_DOT_PRODUCT and SVS_DISTANCE_METRIC_COSINE. Results
-/// are approximate, like TopK search, and each row is ordered from closest to farthest.
+/// are approximate, like TopK search; rows are not guaranteed to be sorted by distance.
 /// Rows have a variable number of results, possibly zero, capped by @p max_results;
 /// results are written into
 /// @p out_results in CSR layout (see svs_search_results). If ID filter is provided, only
