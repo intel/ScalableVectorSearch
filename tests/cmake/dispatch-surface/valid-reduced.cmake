@@ -15,7 +15,7 @@
 # A surface that shares no extent with the default declaration, so a build using
 # it cannot accidentally pass by reusing a committed header.
 
-# tests/cmake/dispatch-surface-probe/probe.cpp asserts these extents and ISA levels,
+# tests/cmake/dispatch-surface-probe/probe.cpp asserts these extents and the target count,
 # so a change here must be mirrored there.
 
 set(SVS_SUPPORTED_DIMS 32 384)

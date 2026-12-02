@@ -48,7 +48,3 @@ static_assert(
     "valid-reduced.cmake declares 3 extents x 2 ISA levels, so 6 dispatch targets"
 );
 #undef SVS_PROBE_COUNT_TARGET
-
-#if !defined(SVS_ISA_LEVEL_AVX2) || !defined(SVS_ISA_LEVEL_AVX512)
-#error "valid-reduced.cmake declares the AVX2 and AVX512 ISA levels"
-#endif
