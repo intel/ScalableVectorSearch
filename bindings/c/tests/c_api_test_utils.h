@@ -17,6 +17,9 @@
 // C API
 #include "svs/c/svs_c.h"
 
+// Catch2
+#include "catch2/catch_test_macros.hpp"
+
 // Standard library
 #include <atomic>
 #include <cmath>
@@ -89,6 +92,15 @@ generate_test_data(std::vector<float>& data, size_t num_vectors, size_t dimensio
 }
 
 // Sequential threadpool for testing
+// Read an index's prefetch settings as {lookahead, step}.
+inline std::pair<size_t, size_t> get_prefetch(svs_index_h index, svs_error_h error) {
+    std::pair<size_t, size_t> result{};
+    CATCH_REQUIRE(svs_index_get_prefetch_lookahead(index, &result.first, error));
+    CATCH_REQUIRE(svs_index_get_prefetch_step(index, &result.second, error));
+    CATCH_REQUIRE(svs_error_ok(error));
+    return result;
+}
+
 inline size_t sequential_tp_size(void* /*self*/) { return 1; }
 
 inline bool sequential_tp_parallel_for(

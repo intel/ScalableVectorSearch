@@ -26,7 +26,6 @@
 // Standard library
 #include <algorithm>
 #include <cmath>
-#include <utility>
 #include <vector>
 
 CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]") {
@@ -674,14 +673,6 @@ CATCH_TEST_CASE("C API Index Prefetch Getters", "[c_api][index]") {
     );
     CATCH_REQUIRE(builder != nullptr);
 
-    auto get_prefetch = [&](svs_index_h index) {
-        std::pair<size_t, size_t> result{};
-        CATCH_REQUIRE(svs_index_get_prefetch_lookahead(index, &result.first, error));
-        CATCH_REQUIRE(svs_index_get_prefetch_step(index, &result.second, error));
-        CATCH_REQUIRE(svs_error_ok(error));
-        return result;
-    };
-
     auto check = [&](bool dynamic) {
         svs_index_h index =
             dynamic ? svs_index_build_dynamic(
@@ -690,7 +681,7 @@ CATCH_TEST_CASE("C API Index Prefetch Getters", "[c_api][index]") {
                     : svs_index_build(builder, data.data(), NUM_VECTORS, error);
         CATCH_REQUIRE(index != nullptr);
         CATCH_REQUIRE(svs_error_ok(error));
-        const auto built = get_prefetch(index);
+        const auto built = get_prefetch(index, error);
 
         size_t value = 0;
         CATCH_REQUIRE_FALSE(svs_index_get_prefetch_lookahead(nullptr, &value, error));
@@ -711,7 +702,7 @@ CATCH_TEST_CASE("C API Index Prefetch Getters", "[c_api][index]") {
                 : svs_index_load(builder, dir.string().c_str(), error);
         CATCH_REQUIRE(loaded != nullptr);
         CATCH_REQUIRE(svs_error_ok(error));
-        CATCH_REQUIRE(get_prefetch(loaded) == built);
+        CATCH_REQUIRE(get_prefetch(loaded, error) == built);
 
         svs_index_free(loaded);
         svs_index_free(index);

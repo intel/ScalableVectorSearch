@@ -25,20 +25,7 @@
 
 // Standard library
 #include <algorithm>
-#include <utility>
 #include <vector>
-
-namespace {
-
-std::pair<size_t, size_t> get_prefetch(svs_index_h index, svs_error_h error) {
-    std::pair<size_t, size_t> result{};
-    CATCH_REQUIRE(svs_index_get_prefetch_lookahead(index, &result.first, error));
-    CATCH_REQUIRE(svs_index_get_prefetch_step(index, &result.second, error));
-    CATCH_REQUIRE(svs_error_ok(error));
-    return result;
-}
-
-} // namespace
 
 CATCH_TEST_CASE("C API Index Conversion", "[c_api][index][convert]") {
     const size_t NUM_VECTORS = 100;

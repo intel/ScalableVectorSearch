@@ -1754,9 +1754,10 @@ SVS_API bool svs_index_set_num_threads(
 /// prefetching is disabled
 /// @param out_err An optional error handle to capture errors
 /// @return true on success, false on failure
-/// @remarks The index estimates its prefetch settings from the size of its stored
-/// vectors when it is built or converted, and restores the saved settings when it is
-/// loaded.
+/// @remarks The index estimates its prefetch settings from its stored vectors when it
+/// is built, and restores the saved settings when it is loaded. A converted index keeps
+/// the source's settings unless the estimate for the new storage differs from the
+/// source's, in which case it re-estimates them.
 /// @error On failure, if out_err is provided, it will contain:
 /// - SVS_ERROR_INVALID_ARGUMENT if index or out_prefetch_lookahead is NULL
 /// - SVS_ERROR_RUNTIME for other runtime failures
