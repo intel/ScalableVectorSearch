@@ -91,7 +91,6 @@ generate_test_data(std::vector<float>& data, size_t num_vectors, size_t dimensio
     }
 }
 
-// Sequential threadpool for testing
 // Read an index's prefetch settings as {lookahead, step}.
 inline std::pair<size_t, size_t> get_prefetch(svs_index_h index, svs_error_h error) {
     std::pair<size_t, size_t> result{};
@@ -101,6 +100,7 @@ inline std::pair<size_t, size_t> get_prefetch(svs_index_h index, svs_error_h err
     return result;
 }
 
+// Sequential threadpool for testing
 inline size_t sequential_tp_size(void* /*self*/) { return 1; }
 
 inline bool sequential_tp_parallel_for(
