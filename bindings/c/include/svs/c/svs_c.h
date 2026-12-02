@@ -637,7 +637,8 @@ struct svs_memory_breakdown {
 /// With SVS_SYNC_KIND_FINE_GRAIN, the handle is backed by a concurrent index that
 /// synchronizes updates itself: add_points, delete_points, consolidate and compact take a
 /// shared lock and run alongside searches and each other (compact still waits for
-/// in-flight operations inside the index). Only save, set_num_threads, memory queries
+/// in-flight operations inside the index). save also takes a shared lock: it runs
+/// alongside searches and makes writers wait. Only set_num_threads, memory queries
 /// and use as a conversion source take an exclusive lock.
 ///
 /// @remarks Synchronization covers operations on the index only:
@@ -997,6 +998,35 @@ SVS_API void svs_search_params_free(svs_search_params_h params);
 /// has a NULL or unsupported operations table or a NULL @c is_cancelled
 SVS_API bool svs_search_params_set_cancel(
     svs_search_params_h params, svs_cancel_i cancel /*=NULL*/, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the search window size of Vamana search parameters
+/// @param params The Vamana search parameters handle
+/// @param out_window_size Pointer to store the search window size
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+SVS_API bool svs_search_params_vamana_get_window_size(
+    svs_search_params_h params, size_t* out_window_size, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the search buffer capacity of Vamana search parameters
+/// @param params The Vamana search parameters handle
+/// @param out_buffer_capacity Pointer to store the search buffer capacity
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+SVS_API bool svs_search_params_vamana_get_buffer_capacity(
+    svs_search_params_h params, size_t* out_buffer_capacity, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Set the search buffer capacity of Vamana search parameters
+/// @param params The Vamana search parameters handle
+/// @param buffer_capacity The search buffer capacity
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if buffer_capacity is less than the search window
+/// size
+SVS_API bool svs_search_params_vamana_set_buffer_capacity(
+    svs_search_params_h params, size_t buffer_capacity, svs_error_h out_err /*=NULL*/
 );
 
 /// @brief Create a simple storage configuration
