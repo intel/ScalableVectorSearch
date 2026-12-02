@@ -597,8 +597,9 @@ struct svs_memory_breakdown {
 ///
 /// With SVS_SYNC_KIND_FINE_GRAIN, the handle is backed by a concurrent index that
 /// synchronizes online updates. Add, delete and consolidate take a shared lock
-/// and may run alongside searches and each other. Compaction, save, set_num_threads,
-/// memory queries and use as a conversion source take an exclusive lock.
+/// and may run alongside searches and each other. save also takes a shared lock: it runs
+/// alongside searches and makes writers wait. Compaction, set_num_threads, memory
+/// queries and use as a conversion source take an exclusive lock.
 ///
 /// @remarks Synchronization covers operations on the index only:
 /// * svs_index_free() must not run concurrently with any other call on the same handle.

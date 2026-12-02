@@ -180,6 +180,16 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
 
     size_t delete_points(std::span<const size_t> ids) override;
 
+    void save(const std::filesystem::path& directory) override {
+        auto lock = read_lock();
+        index.save(directory / "config", directory / "graph", directory / "data");
+    }
+
+    void save(std::ostream& stream) override {
+        auto lock = read_lock();
+        index.save(stream);
+    }
+
     void consolidate() override {
         auto lock = read_lock();
         index.consolidate();
