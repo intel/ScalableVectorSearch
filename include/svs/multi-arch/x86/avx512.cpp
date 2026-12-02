@@ -20,6 +20,11 @@
 #include "svs/core/distance/gem.h"
 #include "svs/core/distance/inner_product.h"
 #include "svs/core/distance/inner_product_matrix.h"
+// PQ's table-lookup kernel pulls in Intel MKL (through pq.h, via kmeans_training.h),
+// so it is only usable, and only instantiated here, when SVS_ENABLE_PQ=1.
+#if SVS_ENABLE_PQ
+#include "svs/quantization/pq/pq.h"
+#endif
 
 namespace svs::distance {
 
@@ -60,5 +65,11 @@ template struct QChamferExactImpl<AVX_AVAILABILITY::AVX512>;
 template struct InnerProductMatrixImpl<AVX_AVAILABILITY::AVX512>;
 
 } // namespace svs::distance
+
+#if SVS_ENABLE_PQ
+namespace svs::quantization::pq::detail {
+template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX512>;
+}
+#endif
 
 #endif
