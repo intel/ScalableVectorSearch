@@ -221,16 +221,10 @@ std::vector<size_t> filtered_topk_search(
                         }
                     }
                 }
-                if (found < num_neighbors) {
-                    if (cancel()) {
-                        break;
-                    }
-                    // TODO: clarify the contract here - should we return partial or no
-                    // result if the hit rate is too low
-                    if (!hit_rate_sufficient(total_checked, found, filter_rate)) {
-                        found = 0;
-                        break;
-                    }
+                // On cancel or when the hit rate is too low, stop and keep the hits found.
+                if (found < num_neighbors &&
+                    (cancel() || !hit_rate_sufficient(total_checked, found, filter_rate))) {
+                    break;
                 }
             } while (found < num_neighbors && !iterator.done());
 

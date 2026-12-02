@@ -1592,9 +1592,8 @@ SVS_API bool svs_index_get_size(
 /// returned. Results are written into @p out_results in CSR layout (see
 /// svs_search_results); library-owned buffers are reused across calls when their
 /// capacity suffices. If ID filter is provided with `filter_rate > 0.0` then the
-/// function will account for the actual filter hit rate during the search. If the
-/// actual observed filter hit rate is less than the provided `filter_rate` value, the
-/// function returns an empty result set.
+/// search stops early when the observed filter hit rate falls below `filter_rate` and
+/// returns the hits found so far (possibly fewer than @p k).
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
