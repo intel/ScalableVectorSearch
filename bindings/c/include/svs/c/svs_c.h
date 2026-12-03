@@ -651,7 +651,7 @@ struct svs_dynamic_index_params {
 /// @remarks Thread-safety: unless a specific function documents otherwise, handles
 /// (svs_error_h, svs_index_h, svs_index_builder_h, svs_algorithm_h, svs_storage_h,
 /// svs_search_params_h, svs_task_h) are not internally synchronized. Do not operate on
-/// the samehandle from multiple threads concurrently without external synchronization.
+/// the same handle from multiple threads concurrently without external synchronization.
 /// Exception: dynamic indices built or loaded with a svs_sync_kind other than
 /// SVS_SYNC_KIND_NONE are internally synchronized, with the limits listed in
 /// svs_sync_kind.
