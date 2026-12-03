@@ -28,6 +28,8 @@
 #include "threadpool.hpp"
 #include "types_support.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <filesystem>
@@ -435,6 +437,41 @@ extern "C" bool svs_search_params_vamana_set_buffer_capacity(
             );
             vamana_params->buffer_config =
                 svs::index::vamana::SearchBufferConfig{window_size, buffer_capacity};
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_search_params_set_cancel(
+    svs_search_params_h params, svs_cancel_i cancel, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(params);
+            if (cancel == nullptr) {
+                params->impl->cancel_fn = nullptr;
+                params->impl->cancel_self = nullptr;
+                return true;
+            }
+            INVALID_ARGUMENT_IF(
+                cancel->ops == nullptr, "Custom cancel interface is not initialized."
+            );
+            INVALID_ARGUMENT_IF(
+                cancel->ops->version > svs_get_version(),
+                "Custom cancel interface version is not supported."
+            );
+            INVALID_ARGUMENT_IF(
+                cancel->ops->struct_size < sizeof(svs_cancel_ops_t),
+                "Incompatible custom cancel interface struct size."
+            );
+            INVALID_ARGUMENT_IF(
+                cancel->ops->is_cancelled == nullptr,
+                "Custom cancel interface is missing the is_cancelled function."
+            );
+            params->impl->cancel_fn = cancel->ops->is_cancelled;
+            params->impl->cancel_self = cancel->self;
             return true;
         },
         out_err
@@ -1549,11 +1586,39 @@ extern "C" bool svs_index_search_topk(
 
             IDFilterAdapter id_filter_adapter(id_filter);
 
+            // Latch the first `true` so every thread stops and we can report it below.
+            std::atomic<bool> fired{false};
+            svs::lib::DefaultPredicate cancel = svs::lib::Returns(svs::lib::Const<false>());
+            if (search_params != nullptr && search_params->impl->cancel_fn != nullptr) {
+                cancel = [&,
+                          fn = search_params->impl->cancel_fn,
+                          self = search_params->impl->cancel_self]() {
+                    if (fired.load(std::memory_order_relaxed)) {
+                        return true;
+                    }
+                    if (fn(self)) {
+                        fired.store(true, std::memory_order_relaxed);
+                        return true;
+                    }
+                    return false;
+                };
+            }
+
+            // Cancelled before the search starts: report no results, search nothing.
+            if (cancel()) {
+                out_results->num_queries = num_queries;
+                out_results->total_results = 0;
+                std::fill_n(out_results->offsets, num_queries + 1, size_t{0});
+                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                return false;
+            }
+
             auto [search_results, found_neighbors_per_query] = index_ptr->search(
                 queries_view,
                 k,
                 search_params == nullptr ? nullptr : search_params->impl,
-                id_filter == nullptr ? nullptr : &id_filter_adapter
+                id_filter == nullptr ? nullptr : &id_filter_adapter,
+                cancel
             );
 
             out_results->num_queries = num_queries;
@@ -1574,6 +1639,10 @@ extern "C" bool svs_index_search_topk(
             }
             out_results->offsets[num_queries] = result_index; // sentinel
 
+            if (cancel()) {
+                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                return false;
+            }
             return true;
         },
         out_err

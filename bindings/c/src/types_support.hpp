@@ -24,12 +24,17 @@
 #include <svs/lib/preprocessor.h>
 
 #include <cassert>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
 
 namespace svs {
 namespace c_runtime {
+
+/// ID marking an empty result slot (padding, a cancelled search, an erased ID), for all
+/// index types.
+inline constexpr size_t invalid_id = std::numeric_limits<size_t>::max();
 
 // Zero values select the defaults; non-zero values are rounded down to a power of two.
 inline svs::data::BlockingParameters

@@ -103,7 +103,7 @@ inline size_t estimate_initial_batch_size(
     for (size_t i = 0; i < sample_size; ++i) {
         size_t id = sample_generator();
         // Stop if the sample generator returns an invalid ID
-        if (id == static_cast<size_t>(-1)) {
+        if (id == invalid_id) {
             sample_size = i; // Adjust sample size to the number of valid samples
             break;
         }
@@ -129,7 +129,7 @@ pad_result(svs::QueryResult<size_t>& result, size_t query_index, size_t neighbor
     assert(neighbor_start <= result.n_neighbors());
 
     static constexpr svs::Neighbor<size_t> empty_neighbor{
-        static_cast<size_t>(-1), std::numeric_limits<float>::infinity()};
+        invalid_id, std::numeric_limits<float>::infinity()};
 
     for (size_t i = neighbor_start; i < result.n_neighbors(); ++i) {
         result.set(empty_neighbor, query_index, i);
@@ -145,13 +145,15 @@ inline void set_empty_result(svs::QueryResult<size_t>& result) {
         result.distances().end(),
         std::numeric_limits<float>::infinity()
     );
-    std::fill(result.indices().begin(), result.indices().end(), static_cast<size_t>(-1));
+    std::fill(result.indices().begin(), result.indices().end(), invalid_id);
 }
 
 // Perform a filtered nearest-neighbor search by iterating over batches of candidates and
 // keeping only those that pass the filter. The batch size is estimated adaptively based on
 // the observed hit rate. Results are written into `results`.
 // returns a vector containing the number of neighbors found for each query.
+// Once `cancel` returns true the search stops. Each row then holds the neighbors accepted
+// so far (the returned count), followed by padding; queries that never started have 0.
 template <typename IndexType>
 std::vector<size_t> filtered_topk_search(
     IndexType& index,
@@ -159,7 +161,8 @@ std::vector<size_t> filtered_topk_search(
     svs::data::ConstSimpleDataView<float> queries,
     size_t initial_batch_hint,
     const IDFilterInterface* id_filter,
-    const std::function<size_t()>& sample_generator
+    const std::function<size_t()>& sample_generator,
+    const svs::lib::DefaultPredicate& cancel
 ) {
     // Minimum number of samples to estimate the filter hit rate. This is a trade-off
     // between accuracy and performance. A larger sample size gives a more accurate
@@ -193,6 +196,9 @@ std::vector<size_t> filtered_topk_search(
 
     auto search_closure = [&](const auto& range, uint64_t SVS_UNUSED(tid)) {
         for (auto i : range) {
+            if (cancel()) {
+                return;
+            }
             auto query = queries.get_datum(i);
             auto iterator = index.batch_iterator(query);
             size_t found = 0;
@@ -202,7 +208,9 @@ std::vector<size_t> filtered_topk_search(
                 batch_size = estimate_batch_size(
                     total_checked, found, num_neighbors, batch_size, index_size
                 );
-                iterator.next(batch_size);
+                iterator.next(batch_size, cancel);
+                // After a cancel, results() still holds the valid prefix of the batch
+                // with external IDs; keep what passes the filter and stop below.
                 total_checked += iterator.size();
                 for (auto& neighbor : iterator.results()) {
                     if (id_filter->is_member(neighbor.id())) {
@@ -213,11 +221,9 @@ std::vector<size_t> filtered_topk_search(
                         }
                     }
                 }
-                // TODO: clarify the contract here - should we return partial or no
-                // result if the hit rate is too low
+                // On cancel or when the hit rate is too low, stop and keep the hits found.
                 if (found < num_neighbors &&
-                    !hit_rate_sufficient(total_checked, found, filter_rate)) {
-                    found = 0;
+                    (cancel() || !hit_rate_sufficient(total_checked, found, filter_rate))) {
                     break;
                 }
             } while (found < num_neighbors && !iterator.done());
