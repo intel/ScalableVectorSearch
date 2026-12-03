@@ -118,16 +118,27 @@ void save_dynamic_index(
     const std::filesystem::path& graph_directory,
     const std::filesystem::path& data_directory
 ) {
-    // Post-consolidation, all entries should be "valid".
-    // Therefore, we don't need to save the slot metadata.
-    index.consolidate();
-    index.compact();
+    if constexpr (!Index::saves_slot_status) {
+        // Post-consolidation, all entries should be "valid".
+        // Therefore, we don't need to save the slot metadata.
+        index.consolidate();
+        index.compact();
+    }
+    std::vector<uint8_t> status;
+    if constexpr (Index::saves_slot_status) {
+        for (auto slot : index.status_snapshot()) {
+            if (slot == decltype(slot)::Pending) {
+                throw ANNEXCEPTION("Cannot save an index with pending slots");
+            }
+            status.push_back(static_cast<uint8_t>(slot));
+        }
+    }
 
     // Save auxiliary data structures.
     lib::save_to_disk(
         lib::SaveOverride([&](const lib::SaveContext& ctx) {
             // Save the construction parameters.
-            return lib::SaveTable(
+            auto table = lib::SaveTable(
                 "vamana_dynamic_auxiliary_parameters",
                 Index::save_version,
                 {
@@ -136,6 +147,10 @@ void save_dynamic_index(
                     {"translation", lib::save(index.view_translator(), ctx)},
                 }
             );
+            if constexpr (Index::saves_slot_status) {
+                table.insert("status", lib::save(lib::BinaryBlobSaver(status), ctx));
+            }
+            return table;
         }),
         config_directory
     );
@@ -147,10 +162,21 @@ void save_dynamic_index(
 }
 
 template <typename Index> void save_dynamic_index(Index& index, std::ostream& os) {
-    // Post-consolidation, all entries should be "valid".
-    // Therefore, we don't need to save the slot metadata.
-    index.consolidate();
-    index.compact();
+    if constexpr (!Index::saves_slot_status) {
+        // Post-consolidation, all entries should be "valid".
+        // Therefore, we don't need to save the slot metadata.
+        index.consolidate();
+        index.compact();
+    }
+    std::vector<uint8_t> status;
+    if constexpr (Index::saves_slot_status) {
+        for (auto slot : index.status_snapshot()) {
+            if (slot == decltype(slot)::Pending) {
+                throw ANNEXCEPTION("Cannot save an index with pending slots");
+            }
+            status.push_back(static_cast<uint8_t>(slot));
+        }
+    }
 
     lib::begin_serialization(os);
     auto save_table = lib::SaveTable(
@@ -162,8 +188,14 @@ template <typename Index> void save_dynamic_index(Index& index, std::ostream& os
             {"translation", lib::detail::exit_hook(index.view_translator().metadata())},
         }
     );
+    if constexpr (Index::saves_slot_status) {
+        save_table.insert("num_status", lib::save(status.size()));
+    }
     lib::save_to_stream(save_table, os);
     index.view_translator().save(os);
+    if constexpr (Index::saves_slot_status) {
+        lib::write_binary(os, status);
+    }
 
     // Save the dataset.
     lib::save_to_stream(index.view_data(), os);
@@ -223,6 +255,7 @@ class MutableVamanaIndex {
     static constexpr bool supports_deletions = true;
     static constexpr bool supports_saving = true;
     static constexpr bool needs_id_translation = true;
+    static constexpr bool saves_slot_status = false;
 
     // Type Aliases
     using Idx = typename Graph::index_type;
@@ -506,8 +539,8 @@ class MutableVamanaIndex {
     ///
     /// Reports the allocated memory for graph, data, and metadata components. Uses
     /// capacity-based accounting for datasets that expose ``capacity()``, so that block
-    /// over-allocation is reflected. Metadata includes status array, entry points, and an
-    /// estimated size of the ID translation maps (external/internal ID translation maps).
+    /// over-allocation is reflected. Metadata includes status array, entry points, and the
+    /// allocated size of the ID translation tables.
     MemoryBreakdown get_memory_breakdown() const {
         using namespace svs::data;
         MemoryBreakdown usage{};
@@ -517,14 +550,7 @@ class MutableVamanaIndex {
         size_t metadata_bytes = status_.capacity() * sizeof(SlotMetadata);
         metadata_bytes +=
             entry_point_.capacity() * sizeof(typename entry_point_type::value_type);
-        // The IDTranslator holds two tsl::robin_map instances (external->internal and
-        // internal->external), neither of which exposes its allocated byte count. We
-        // approximate the storage as the id pair held in each of the two directions. This
-        // ignores the maps' load-factor slack and control bytes, so it is an estimate of
-        // the hash-map overhead that is accurate to within a few percent.
-        metadata_bytes += 2 * translator_.size() *
-                          (sizeof(IDTranslator::external_id_type) +
-                           sizeof(IDTranslator::internal_id_type));
+        metadata_bytes += translator_.get_memory_usage();
         usage.metadata_bytes = metadata_bytes;
         return usage;
     }
@@ -630,12 +656,18 @@ class MutableVamanaIndex {
         requires(std::tuple_size_v<Dims> == 2)
     void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
         // N.B.: lib::narrow_cast should be valid because the origin of the IDs is internal.
+        constexpr size_t invalid_id =
+            type_traits::sentinel_v<Neighbor<size_t>, std::less<>>.id();
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{getsize<0>(ids)},
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
                     for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
+                        // Skip the invalid-neighbor marker written by a cancelled search.
+                        if (ids.at(i, j) == invalid_id) {
+                            continue;
+                        }
                         auto internal = lib::narrow_cast<Idx>(ids.at(i, j));
                         ids.at(i, j) = translate_internal_id(internal);
                     }
@@ -718,10 +750,13 @@ class MutableVamanaIndex {
             scratch.scratch,
             query,
             greedy_search_closure(scratch.prefetch_parameters, cancel),
-            *this
+            *this,
+            cancel
         );
     }
 
+    // If ``cancel`` returns ``true``, ``results`` holds the (external) neighbors found so
+    // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``.
     template <typename I, data::ImmutableMemoryDataset Queries>
     void search(
         QueryResultView<I> results,
@@ -761,13 +796,10 @@ class MutableVamanaIndex {
             }
         );
 
-        // Check if request to cancel the search
-        if (cancel()) {
-            return;
-        }
-
         // After the search procedure, the indices in `results` are internal.
         // Perform one more pass to convert these to external ids.
+        // This also runs when the search was cancelled so that the partial results are
+        // external; slots holding the invalid-neighbor marker are left untouched.
         translate_to_external(results.indices());
     }
 
@@ -1509,7 +1541,7 @@ template <typename Metadata> struct VamanaStateLoader {
         // We provide the option to load from a static index.
         return VamanaIndexParameters::check_load_compatibility(schema, version) ||
                (schema == "vamana_dynamic_auxiliary_parameters" &&
-                version == lib::Version(0, 0, 0));
+                (version == lib::Version(0, 0, 0) || version == lib::Version(0, 0, 1)));
     }
 
     // Provide a compatibility path for loading static datasets.
@@ -1522,10 +1554,20 @@ template <typename Metadata> struct VamanaStateLoader {
                 std::vector<Metadata>(assume_datasize, Metadata::Valid)};
         }
 
+        auto status = std::vector<Metadata>(assume_datasize, Metadata::Valid);
+        if (table.version() == lib::Version(0, 0, 1)) {
+            std::vector<uint8_t> raw =
+                lib::load_at<lib::BinaryBlobLoader<uint8_t>>(table, "status");
+            status.resize(raw.size());
+            std::transform(raw.begin(), raw.end(), status.begin(), [](uint8_t s) {
+                return static_cast<Metadata>(s);
+            });
+        }
+
         return VamanaStateLoader{
             SVS_LOAD_MEMBER_AT_(table, parameters),
             svs::lib::load_at<IDTranslator>(table, "translation"),
-            std::vector<Metadata>(assume_datasize, Metadata::Valid),
+            std::move(status),
         };
     }
 
@@ -1661,6 +1703,16 @@ auto auto_dynamic_assemble(
         );
     }
 
+    // A file saved by the concurrent index can still contain deleted IDs. The dynamic
+    // index checks IDs only in the translator (has_id), so remove them.
+    auto to_drop = std::vector<size_t>();
+    for (auto pair : translator) {
+        if (pair.second < datasize && status[pair.second] == SlotMetadata::Deleted) {
+            to_drop.push_back(pair.second);
+        }
+    }
+    translator.delete_internal(to_drop, false);
+
     // The translator must cover exactly the valid slots; copied state may contain
     // deleted or empty slots.
     size_t num_valid = 0;
@@ -1710,6 +1762,7 @@ auto auto_dynamic_assemble(
     // Read the combined TOML (parameters + translation)
     // and the translator binary data.
     auto table = lib::detail::read_metadata(is);
+    auto version = table.template cast<toml::table>().version();
 
     auto parameters = lib::load<VamanaIndexParameters>(
         table.template cast<toml::table>().at("parameters").template cast<toml::table>()
@@ -1719,6 +1772,13 @@ auto auto_dynamic_assemble(
         table.template cast<toml::table>().at("translation").template cast<toml::table>();
 
     auto translator = IDTranslator::load(translation, is);
+
+    auto status = std::vector<SlotMetadata>();
+    if (version == lib::Version(0, 0, 1)) {
+        status.resize(lib::load_at<size_t>(table.template cast<toml::table>(), "num_status")
+        );
+        lib::read_binary(is, status);
+    }
 
     auto data = data_loader();
     auto graph = graph_loader();
@@ -1731,14 +1791,29 @@ auto auto_dynamic_assemble(
         );
     }
 
+    if (version != lib::Version(0, 0, 1)) {
+        status.assign(datasize, SlotMetadata::Valid);
+    }
+
+    // A file saved by the concurrent index can still contain deleted IDs. The dynamic
+    // index checks IDs only in the translator (has_id), so remove them.
+    auto to_drop = std::vector<size_t>();
+    for (auto pair : translator) {
+        if (pair.second < status.size() && status[pair.second] == SlotMetadata::Deleted) {
+            to_drop.push_back(pair.second);
+        }
+    }
+    translator.delete_internal(to_drop, false);
+
+    auto num_valid =
+        static_cast<size_t>(std::count(status.begin(), status.end(), SlotMetadata::Valid));
     auto translator_size = translator.size();
-    if (translator_size != datasize) {
+    if (translator_size != num_valid) {
         throw ANNEXCEPTION(
-            "Translator has {} IDs but should have {}", translator_size, datasize
+            "Translator has {} IDs but should have {}", translator_size, num_valid
         );
     }
 
-    auto status = std::vector<SlotMetadata>(datasize, SlotMetadata::Valid);
     auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
     return MutableVamanaIndex{
         parameters,
