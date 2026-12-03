@@ -111,6 +111,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/data/view.cpp
     ${TEST_DIR}/svs/core/data/vector_set_view.cpp
     ${TEST_DIR}/svs/core/data/vector_set.cpp
+    ${TEST_DIR}/svs/core/data/int8_scaled_vector_set.cpp
     ${TEST_DIR}/svs/core/distance.cpp
     ${TEST_DIR}/svs/core/distances/simd_utils.cpp
     ${TEST_DIR}/svs/core/distances/distance_euclidean.cpp
@@ -120,6 +121,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/distances/gem.cpp
     ${TEST_DIR}/svs/core/distances/gem_router.cpp
     ${TEST_DIR}/svs/core/distances/maxsim.cpp
+    ${TEST_DIR}/svs/core/distances/maxsim_int8.cpp
     ${TEST_DIR}/svs/core/graph.cpp
     ${TEST_DIR}/svs/core/io/vecs.cpp
     ${TEST_DIR}/svs/core/io/binary.cpp
