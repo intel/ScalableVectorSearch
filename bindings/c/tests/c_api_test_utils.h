@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -101,6 +102,18 @@ inline std::pair<size_t, size_t> get_prefetch(svs_index_h index, svs_error_h err
     CATCH_REQUIRE(svs_error_ok(error));
     svs_search_params_free(params);
     return result;
+}
+
+// generate_test_data() repeats the same few vectors; these are all distinct.
+inline void generate_random_test_data(
+    std::vector<float>& data, size_t num_vectors, size_t dimension, unsigned seed
+) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    data.resize(num_vectors * dimension);
+    for (auto& x : data) {
+        x = dist(rng);
+    }
 }
 
 // Sequential threadpool for testing
