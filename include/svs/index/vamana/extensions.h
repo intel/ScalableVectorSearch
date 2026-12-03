@@ -425,11 +425,9 @@ struct VamanaSingleSearchType {
     }
 };
 
-/// In rare cases, the search buffer may not be filled with enough results.
-/// This can occur in dynamic indexes when many vectors have been deleted
-/// and the graph becomes sparsely connected. It's a corner case and should
-/// not happen frequently, but when it does, we may need to supplement the buffer
-/// with additional results.
+/// Top up a search buffer holding fewer valid results than its search window by a linear
+/// scan of the index. The batch iterator needs it: its search continues from the candidates
+/// kept by the previous batch and can run out of them before the index is exhausted.
 ///
 /// The top-up is skipped, or stopped early, if ``cancel`` returns ``true``, so that a
 /// cancelled search keeps the candidates it found before being interrupted.
@@ -440,8 +438,13 @@ void check_and_supplement_search_buffer(
     const Query& query,
     const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
 ) {
-    if (search_buffer.valid() < search_buffer.target_window() &&
-        search_buffer.valid() < index.size() && !cancel()) {
+    if constexpr (requires { index.supplement_search_buffer(search_buffer, query); }) {
+        // The index tops the buffer up itself.
+        if (!cancel()) {
+            index.supplement_search_buffer(search_buffer, query);
+        }
+    } else if (search_buffer.valid() < search_buffer.target_window() &&
+               search_buffer.valid() < index.size() && !cancel()) {
         search_buffer.sort();
         for (auto external_id : index.external_ids()) {
             auto internal_id = index.translate_external_id(external_id);
@@ -475,16 +478,12 @@ SVS_FORCE_INLINE void svs_invoke(
     Distance& distance,
     const Query& query,
     const Search& search,
-    const Index& index,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Index& SVS_UNUSED(index),
+    const lib::DefaultPredicate& SVS_UNUSED(cancel) = lib::Returns(lib::Const<false>())
 ) {
     // Perform graph search.
     auto accessor = data::GetDatumAccessor();
     search(query, accessor, distance, search_buffer);
-
-    if constexpr (Index::needs_id_translation) {
-        check_and_supplement_search_buffer(index, search_buffer, query, cancel);
-    }
 }
 
 ///

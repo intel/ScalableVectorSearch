@@ -799,7 +799,7 @@ class MutableVamanaIndex {
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
                     for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker written by a cancelled search.
+                        // Skip the invalid-neighbor marker padding a short row.
                         if (ids.at(i, j) == no_external_id) {
                             continue;
                         }
@@ -953,8 +953,9 @@ class MutableVamanaIndex {
         );
     }
 
-    // On cancel, see ``VamanaIndex::search``. Here a marker can also appear mid-row (an
-    // ID consolidated concurrently translates to the marker ID).
+    // On cancel, see ``VamanaIndex::search``. A search reaching fewer points than requested
+    // pads its row the same way. Here a marker can also appear mid-row (an ID consolidated
+    // concurrently translates to the marker ID).
     template <typename I, data::ImmutableMemoryDataset Queries>
     void search(
         QueryResultView<I> results,
@@ -2025,13 +2026,13 @@ class MutableVamanaIndex {
     ///
     /// @brief Top up an under-filled search buffer with a linear scan.
     ///
-    /// When many vectors have been deleted the graph can become sparsely connected and
-    /// the greedy search may return fewer than ``target_window()`` valid neighbors. This
+    /// The search of the batch iterator continues from the candidates kept by the previous
+    /// batch and may return fewer than ``target_window()`` valid neighbors. This
     /// supplements the buffer by scanning the ID translation.
     ///
-    /// **Precondition:** the caller holds ``compact_mutex_`` shared (``search()`` does).
-    /// This is why the generic ``extensions::check_and_supplement_search_buffer`` is not
-    /// used here: it reaches back through ``index.get_distance()``, which takes
+    /// **Precondition:** the caller holds ``compact_mutex_`` shared (the batch iterator
+    /// does). This is why the generic ``extensions::check_and_supplement_search_buffer`` is
+    /// not used here: it reaches back through ``index.get_distance()``, which takes
     /// ``compact_mutex_`` shared a *second* time on the same thread. Recursive shared
     /// acquisition of a ``std::shared_mutex`` is undefined behavior and deadlocks against
     /// a queued writer. It also iterates a snapshot from ``external_ids()``, which reads
@@ -2039,7 +2040,7 @@ class MutableVamanaIndex {
     /// ``translator_mutex_`` shared (preserving the global compact -> translator order)
     /// and skipping slots that are no longer ``Valid``.
     ///
-    /// Called from the ``extensions::single_search`` override below.
+    /// Called through ``extensions::check_and_supplement_search_buffer``.
     ///
     template <typename SearchBuffer, typename Query>
     void supplement_search_buffer(SearchBuffer& search_buffer, const Query& query) const {
@@ -2078,75 +2079,6 @@ class MutableVamanaIndex {
         return BatchIterator(*this, query, extra_search_buffer_capacity);
     }
 };
-
-///
-/// @brief Hides an index's id translation from the search extensions.
-///
-/// Every ``extensions::single_search`` implementation tops the search buffer up itself, by
-/// calling the generic ``extensions::check_and_supplement_search_buffer`` under
-/// ``if constexpr (Index::needs_id_translation)``. That routine is unsafe for this index --
-/// see ``MutableVamanaIndex::supplement_search_buffer`` -- and it is a plain function, not
-/// a customization point, so it cannot be overridden. Passing this wrapper in place of the
-/// index makes that branch disappear, leaving the top-up to the index itself.
-///
-/// The implementations touch nothing else on the index, so nothing else needs forwarding.
-///
-template <typename Index> struct SupplementSuppressed {
-    static constexpr bool needs_id_translation = false;
-};
-
-///
-/// @brief ``extensions::single_search`` for the concurrent mutable index.
-///
-/// Runs the dataset's own search implementation and then tops the buffer up through the
-/// index (see ``MutableVamanaIndex::supplement_search_buffer``). More specialized than the
-/// generic overload on the index parameter, so it wins partial ordering for this index
-/// type.
-///
-/// The dispatch back through ``extensions::single_search`` is what makes compressed
-/// datasets work: LVQ and LeanVec each provide their own implementation, keyed on the
-/// *dataset*, which unpacks the scratch space (a tuple of distance functors, for LeanVec)
-/// and reranks. Doing the search inline here instead would shadow those with a plain
-/// uncompressed search, and then fail to compile because the tuple is not a distance
-/// functor. Recursion is not a concern: the wrapper is not a ``MutableVamanaIndex``, so
-/// this overload does not match the inner call.
-///
-template <
-    typename Data,
-    typename SearchBuffer,
-    typename Scratch,
-    typename Query,
-    typename Search,
-    typename Graph,
-    typename IndexData,
-    typename Dist>
-SVS_FORCE_INLINE void svs_invoke(
-    svs::tag_t<vamana::extensions::single_search>,
-    const Data& dataset,
-    SearchBuffer& search_buffer,
-    Scratch& scratch,
-    const Query& query,
-    const Search& search,
-    const MutableVamanaIndex<Graph, IndexData, Dist>& index,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
-) {
-    using index_type = MutableVamanaIndex<Graph, IndexData, Dist>;
-    vamana::extensions::single_search(
-        dataset,
-        search_buffer,
-        scratch,
-        query,
-        search,
-        SupplementSuppressed<index_type>{},
-        cancel
-    );
-
-    // Check if request to cancel the search
-    if (cancel()) {
-        return;
-    }
-    index.supplement_search_buffer(search_buffer, query);
-}
 
 ///// Deduction Guides.
 // Guide for building.
