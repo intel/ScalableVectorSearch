@@ -19,6 +19,7 @@
 // svs
 #include "svs/concepts/vector_set.h"
 #include "svs/core/data/int8_scaled_vector_set.h"
+#include "svs/core/distance/inner_product_matrix_int8.h"
 #include "svs/lib/exception.h"
 
 // stl
@@ -26,7 +27,9 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -145,5 +148,93 @@ class MaxSimInt8Reference {
 inline constexpr bool operator==(const MaxSimInt8Reference&, const MaxSimInt8Reference&) {
     return true;
 }
+
+///
+/// @brief A `ScaledInt8VectorSet` whose scales are one contiguous span, as the
+/// vectorized kernels read them.
+///
+template <typename D>
+concept ContiguousScaledInt8VectorSet =
+    ScaledInt8VectorSet<D> && requires(const D& d) {
+                                  {
+                                      d.scales()
+                                      } -> std::convertible_to<std::span<const float>>;
+                              };
+
+///
+/// @brief MaxSim over int8-quantized, per-token-scaled tokens through
+/// `InnerProductMatrixInt8` (AMX, AVX-512 VNNI or scalar, picked at run time).
+///
+/// Bit-identical to `MaxSimInt8Reference` at every ISA level: the query is quantized the
+/// same way, the int32 dot products are exact, and the kernel applies the query scale and
+/// then the document scale before each per-query-token maximum, as the reference does.
+///
+class MaxSimInt8 {
+  public:
+    using compare = std::greater<>;
+
+    static constexpr bool implicit_broadcast = false;
+    static constexpr bool must_fix_argument = true;
+    static constexpr std::string_view name = "maxsim_int8";
+
+    ///
+    /// @brief Quantize `query`'s fp32 tokens and pack them once for every `compute` call
+    /// that follows. Storage is reused across calls.
+    ///
+    template <svs::data::ContiguousVectorSet S>
+        requires std::same_as<typename S::element_type, float>
+    void fix_argument(const S& query) {
+        assert(query.cardinality() > 0);
+        size_t nq = query.cardinality();
+        size_t d = query.dimensions();
+        tokens_.resize(nq * d);
+        scales_.resize(nq);
+        for (size_t i = 0; i < nq; ++i) {
+            scales_[i] = svs::quantization::quantize_token_int8(
+                query.token(i), std::span<int8_t>(tokens_.data() + i * d, d)
+            );
+        }
+        packed_.pack(tokens_.data(), scales_.data(), nq, d);
+        maxima_.resize(nq);
+    }
+
+    ///
+    /// @brief Score `document` against the query packed by `fix_argument`. An empty
+    /// document scores -infinity.
+    ///
+    template <typename Query, ContiguousScaledInt8VectorSet D>
+    float compute(const Query& /*query*/, const D& document) {
+        if (document.dimensions() != packed_.d()) {
+            throw ANNEXCEPTION(
+                "MaxSimInt8::compute: document dimension {} does not match the fixed "
+                "query's dimension {}",
+                document.dimensions(),
+                packed_.d()
+            );
+        }
+        size_t n_doc = document.cardinality();
+        if (n_doc == 0) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        InnerProductMatrixInt8::column_max(
+            document.data(), document.scales().data(), n_doc, packed_, maxima_.data()
+        );
+        // Same summation order and precision as MaxSimInt8Reference, which keeps the two
+        // bit-identical.
+        double total = 0.0;
+        for (float v : maxima_) {
+            total += static_cast<double>(v);
+        }
+        return static_cast<float>(total);
+    }
+
+  private:
+    std::vector<int8_t> tokens_;
+    std::vector<float> scales_;
+    PackedInt8Operand packed_;
+    std::vector<float> maxima_;
+};
+
+inline constexpr bool operator==(const MaxSimInt8&, const MaxSimInt8&) { return true; }
 
 } // namespace svs::distance

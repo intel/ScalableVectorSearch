@@ -21,6 +21,7 @@
 #include "svs/concepts/distance.h"
 #include "svs/core/data/int8_scaled_vector_set.h"
 #include "svs/core/data/vector_set.h"
+#include "svs/lib/float16.h"
 
 // catch2
 #include "catch2/catch_approx.hpp"
@@ -31,9 +32,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -217,5 +222,156 @@ CATCH_TEST_CASE("MaxSimInt8Reference distance", "[distance][maxsim][int8]") {
                                                    .margin(MAXSIM_INT8_EPSILON)
             );
         }
+    }
+}
+
+namespace {
+
+// Query and document both quantized from fp32; the reference is the bit-exact target.
+void require_dispatch_matches_reference(
+    const TestQuerySet& query, const svs::data::ScaledInt8VectorSetData<>& documents
+) {
+    svs::distance::MaxSimInt8Reference reference{};
+    svs::distance::MaxSimInt8 dispatched{};
+    svs::distance::maybe_fix_argument(reference, query);
+    svs::distance::maybe_fix_argument(dispatched, query);
+    for (size_t i = 0; i < documents.size(); ++i) {
+        auto document = documents.get_datum(i);
+        float expected = svs::distance::compute(reference, query, document);
+        float actual = svs::distance::compute(dispatched, query, document);
+        CATCH_REQUIRE(actual == expected);
+    }
+}
+
+// Reads `count` vector sets starting at `first` from a raw float16 token file and its
+// int64 CSR offsets file (the ColBERT export layout), widened to fp32.
+svs::data::VectorSetData<float> read_f16_sets(
+    const std::filesystem::path& tokens,
+    const std::filesystem::path& offsets,
+    size_t first,
+    size_t count,
+    size_t dim
+) {
+    std::vector<int64_t> bounds(count + 1);
+    {
+        std::ifstream in(offsets, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(first * sizeof(int64_t)));
+        in.read(
+            reinterpret_cast<char*>(bounds.data()),
+            static_cast<std::streamsize>(bounds.size() * sizeof(int64_t))
+        );
+        CATCH_REQUIRE(in.good());
+    }
+    size_t total = static_cast<size_t>(bounds.back() - bounds.front());
+    std::vector<uint16_t> raw(total * dim);
+    {
+        std::ifstream in(tokens, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(bounds.front() * dim * sizeof(uint16_t)));
+        in.read(
+            reinterpret_cast<char*>(raw.data()),
+            static_cast<std::streamsize>(raw.size() * sizeof(uint16_t))
+        );
+        CATCH_REQUIRE(in.good());
+    }
+    auto matrix = svs::data::SimpleData<float>(total, dim);
+    std::vector<float> row(dim);
+    for (size_t t = 0; t < total; ++t) {
+        for (size_t k = 0; k < dim; ++k) {
+            row[k] = static_cast<float>(svs::Float16::from_raw(raw[t * dim + k]));
+        }
+        matrix.set_datum(t, row);
+    }
+    std::vector<uint64_t> csr(count + 1);
+    for (size_t i = 0; i <= count; ++i) {
+        csr[i] = static_cast<uint64_t>(bounds[i] - bounds.front());
+    }
+    return svs::data::VectorSetData<float>(std::move(matrix), std::move(csr));
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "MaxSimInt8 equals MaxSimInt8Reference bit for bit", "[distance][maxsim][int8]"
+) {
+    CATCH_SECTION("Traits") {
+        CATCH_REQUIRE(std::is_same_v<svs::distance::MaxSimInt8::compare, std::greater<>>);
+        CATCH_REQUIRE_FALSE(svs::distance::MaxSimInt8::implicit_broadcast);
+        CATCH_REQUIRE(svs::distance::MaxSimInt8::must_fix_argument);
+    }
+
+    CATCH_SECTION("Random query/document pairs") {
+        std::mt19937 rng(0x1A2B3C);
+        for (size_t dim : {128UL, 37UL, 64UL, 1UL}) {
+            for (size_t nq : {1UL, 7UL, 16UL, 17UL, 32UL}) {
+                auto query = make_random_query(nq, dim, rng);
+                for (size_t nd : {1UL, 8UL, 9UL, 16UL, 17UL, 70UL, 180UL}) {
+                    auto document = svs::data::ScaledInt8VectorSetData<>::from_fp32(
+                        make_random_fp32_doc(nd, dim, rng)
+                    );
+                    require_dispatch_matches_reference(query, document);
+                }
+            }
+        }
+    }
+
+    CATCH_SECTION("Empty document gives -inf") {
+        TestQuerySet query;
+        query.dim = 2;
+        query.flat = {1.0F, 0.0F};
+        auto document =
+            svs::data::ScaledInt8VectorSetData<>::from_fp32(svs::data::VectorSetData<float>(
+                svs::data::SimpleData<float>(0, 2), std::vector<uint64_t>{0, 0}
+            ));
+        svs::distance::MaxSimInt8 dist{};
+        svs::distance::maybe_fix_argument(dist, query);
+        CATCH_REQUIRE(
+            svs::distance::compute(dist, query, document.get_datum(0)) ==
+            -std::numeric_limits<float>::infinity()
+        );
+    }
+
+    CATCH_SECTION("Dimension mismatch throws") {
+        TestQuerySet query;
+        query.dim = 3;
+        query.flat = {1.0F, 0.0F, 0.0F};
+        auto document =
+            svs::data::ScaledInt8VectorSetData<>::from_fp32(svs::data::VectorSetData<float>(
+                svs::data::SimpleData<float>(1, 2), std::vector<uint64_t>{0, 1}
+            ));
+        svs::distance::MaxSimInt8 dist{};
+        svs::distance::maybe_fix_argument(dist, query);
+        CATCH_REQUIRE_THROWS_AS(
+            svs::distance::compute(dist, query, document.get_datum(0)),
+            svs::lib::ANNException
+        );
+    }
+}
+
+// Real ColBERTv2 tokens, read in place: SVS_TEST_COLBERT_TOKENS names a directory with
+// docs.f16, docs.offsets.i64, queries.f16 and queries.offsets.i64 (d = 128).
+CATCH_TEST_CASE(
+    "MaxSimInt8 equals MaxSimInt8Reference bit for bit on ColBERT tokens",
+    "[distance][maxsim][int8][colbert]"
+) {
+    const char* dir_env = std::getenv("SVS_TEST_COLBERT_TOKENS");
+    if (dir_env == nullptr) {
+        CATCH_SKIP("SVS_TEST_COLBERT_TOKENS is not set");
+    }
+    auto dir = std::filesystem::path(dir_env);
+    constexpr size_t dim = 128;
+    constexpr size_t num_queries = 16;
+    constexpr size_t num_docs = 300;
+    auto queries = read_f16_sets(
+        dir / "queries.f16", dir / "queries.offsets.i64", 0, num_queries, dim
+    );
+    auto documents = svs::data::ScaledInt8VectorSetData<>::from_fp32(
+        read_f16_sets(dir / "docs.f16", dir / "docs.offsets.i64", 0, num_docs, dim)
+    );
+    for (size_t q = 0; q < num_queries; ++q) {
+        auto tokens = queries.get_datum(q);
+        TestQuerySet query;
+        query.dim = dim;
+        query.flat.assign(tokens.data(), tokens.data() + tokens.cardinality() * dim);
+        require_dispatch_matches_reference(query, documents);
     }
 }

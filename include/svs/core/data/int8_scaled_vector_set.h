@@ -100,6 +100,8 @@ template <size_t Extent = Dynamic> class ConstScaledInt8VectorSet {
         assert(i < scales_.size());
         return scales_[i];
     }
+    /// One scale per token, indexed like `token`.
+    std::span<const float> scales() const { return scales_; }
 
   private:
     ConstVectorSet<int8_t, Extent> tokens_;

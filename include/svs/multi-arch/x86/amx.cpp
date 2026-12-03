@@ -16,12 +16,14 @@
 
 #if defined(__x86_64__)
 #include "svs/core/distance/inner_product_matrix.h"
+#include "svs/core/distance/inner_product_matrix_int8.h"
 
 namespace svs::distance {
 
 SVS_VALIDATE_BOOL_ENV(SVS_AMX_TILE_BF16)
 #if SVS_AMX_TILE_BF16
 template struct InnerProductMatrixImpl<AVX_AVAILABILITY::AMX>;
+template struct InnerProductMatrixInt8Impl<AVX_AVAILABILITY::AMX>;
 #endif
 
 } // namespace svs::distance

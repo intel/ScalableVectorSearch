@@ -21,6 +21,7 @@
 #include "svs/core/distance/gem.h"
 #include "svs/core/distance/inner_product.h"
 #include "svs/core/distance/inner_product_matrix.h"
+#include "svs/core/distance/inner_product_matrix_int8.h"
 #include "svs/multi-arch/x86/preprocessor.h"
 
 namespace svs::distance {
@@ -33,6 +34,13 @@ template struct QEmdImpl<AVX_AVAILABILITY::AVX512>;
 template struct QChamferImpl<AVX_AVAILABILITY::AVX512>;
 template struct QChamferExactImpl<AVX_AVAILABILITY::AVX512>;
 template struct InnerProductMatrixImpl<AVX_AVAILABILITY::AVX512>;
+
+// Without VNNI this would instantiate the scalar primary template under the AVX512 name,
+// which InnerProductMatrixInt8 dispatches to as if it were the VNNI kernel.
+#if !SVS_AVX512_VNNI
+#error "The AVX512 level's -march must enable AVX512-VNNI for the int8 MaxSim kernel"
+#endif
+template struct InnerProductMatrixInt8Impl<AVX_AVAILABILITY::AVX512>;
 
 } // namespace svs::distance
 
