@@ -41,10 +41,8 @@
 namespace svs {
 namespace runtime {
 
-// On-disk layout, shared across every GemFlatIndexImpl<Precision> instantiation so a
-// loader can read `precision` before picking which one to construct. v1 streams (written
-// before GemTokenPrecision existed) have no `precision` field and are always exact fp32;
-// `read_header` tells the two apart by magic, since v1's header has no field to hold a tag.
+// fp32 writes v1 `{magic v1, dim}` so binaries older than the precision byte still read
+// it; only bf16 and int8 write v2, which those binaries would misread.
 namespace gem_flat_index_detail {
 
 struct ConfigHeader {
@@ -159,11 +157,17 @@ template <typename Precision> class GemFlatIndexImpl {
         gem_flat_index_detail::ConfigHeader header{};
         header.dim = dim_;
         header.precision = static_cast<uint8_t>(Precision::tag);
+        constexpr bool write_v1 = Precision::tag == GemFlatPrecisionTag::FP32;
+        if constexpr (write_v1) {
+            header.magic = detail::kGemFlatIndexStreamMagicV1;
+        }
         out.write(reinterpret_cast<const char*>(&header.magic), sizeof(header.magic));
         out.write(reinterpret_cast<const char*>(&header.dim), sizeof(header.dim));
-        out.write(
-            reinterpret_cast<const char*>(&header.precision), sizeof(header.precision)
-        );
+        if constexpr (!write_v1) {
+            out.write(
+                reinterpret_cast<const char*>(&header.precision), sizeof(header.precision)
+            );
+        }
 
         Precision::save(*store_, out);
 
@@ -198,9 +202,10 @@ template <typename Precision> class GemFlatIndexImpl {
     build_store(size_t dim, size_t n_docs, const float* tokens, const size_t* offsets) {
         validate_build_inputs(dim, n_docs);
         std::vector<uint64_t> offsets64(offsets, offsets + n_docs + 1);
-        // No pool to parallelize the quantization over: GemFlatIndex::build has no
-        // injected-pool overload, unlike GemIndex.
-        auto pool = svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(1));
+        // GemFlatIndex::build takes no pool, so this matches GemIndex's num_threads == 0.
+        auto pool = svs::threads::ThreadPoolHandle(
+            svs::threads::DefaultThreadPool(static_cast<size_t>(omp_get_max_threads()))
+        );
         return Precision::quantize(tokens, offsets64, dim, pool);
     }
 

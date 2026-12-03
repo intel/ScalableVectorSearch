@@ -16,10 +16,8 @@
 
 #pragma once
 
-// One place for the token-store precision policies both gem_index_impl.h (the graph
-// tier's native-rerank store) and gem_flat_index_impl.h (the flat tier's primary store)
-// select between, so the two never diverge on what a precision means or how it is
-// saved/loaded.
+// Shared by gem_index_impl.h and gem_flat_index_impl.h: a precision's save layout written
+// by one and read by the other's loader must stay identical.
 
 #include "svs_runtime_utils.h"
 
@@ -34,6 +32,8 @@
 #include <svs/lib/saveload.h>
 #include <svs/lib/threads.h>
 
+#include <fmt/format.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <istream>
@@ -45,15 +45,17 @@
 namespace svs {
 namespace runtime {
 
-// GemFlatIndexImpl's on-disk precision tag (gem_flat_index_impl.h's
-// ConfigHeader::precision); GemIndexImpl uses its own `layout` tag instead, since it also
-// has a "no tokens kept" state and a legacy fp16 layout that GemFlatIndex's header never
-// had.
+// On-disk values of GemFlatIndex's precision byte: renumbering one misreads saved streams.
 enum class GemFlatPrecisionTag : uint8_t { FP32 = 0, BF16 = 1, INT8 = 2 };
 
-// Exact fp32: the flat tier's original, lossless store. Never selected by
-// GemTokenPrecision (which only names the two lossy options); reachable only through
-// GemFlatIndex's precision-less legacy `build()` overload.
+[[noreturn]] inline void throw_unknown_has_tokens(uint8_t has_tokens) {
+    throw StatusException{
+        ErrorCode::INVALID_ARGUMENT,
+        fmt::format("GemIndex::load: unknown has_tokens value {}", has_tokens)};
+}
+
+// Reachable only through GemFlatIndex's precision-less `build()`; GemTokenPrecision has
+// no fp32 value.
 struct Fp32TokenPrecision {
     using TokenStore = svs::data::VectorSetData<float>;
     using Distance = svs::distance::MaxSim<float>;
@@ -133,9 +135,7 @@ struct Bf16TokenPrecision {
         return TokenStore(std::move(matrix), std::move(offsets));
     }
 
-    // Legacy load path only (has_tokens == 1 in GemIndexImpl's stream): converts a fp16
-    // token matrix once, so native_rerank always runs the bf16 kernel regardless of
-    // vintage.
+    // has_tokens == 1 streams: converted once so native_rerank always runs the bf16 kernel.
     static TokenStore load_legacy_fp16(std::istream& in) {
         auto fp16_matrix =
             svs::lib::load_from_stream<svs::data::SimpleData<svs::Float16>>(in);
@@ -151,10 +151,15 @@ struct Bf16TokenPrecision {
         return TokenStore(std::move(matrix), std::move(offsets));
     }
 
-    // Dispatches has_tokens == 1 (legacy fp16) vs 2 (bf16, this precision's own layout);
-    // GemIndexImpl only calls this with one of those two values.
     static TokenStore load_for_header(uint8_t has_tokens, std::istream& in) {
-        return has_tokens == 1 ? load_legacy_fp16(in) : load(in);
+        switch (has_tokens) {
+            case 1:
+                return load_legacy_fp16(in);
+            case layout:
+                return load(in);
+            default:
+                throw_unknown_has_tokens(has_tokens);
+        }
     }
 
     static size_t token_bytes(const TokenStore& store) {
@@ -172,24 +177,26 @@ struct Int8TokenPrecision {
     static constexpr uint8_t layout = 3;
     static constexpr GemFlatPrecisionTag tag = GemFlatPrecisionTag::INT8;
 
+    // Quantizes straight from the caller's buffer: an fp32 copy would double peak memory
+    // (about 305 GB at 8.8M ColBERT documents).
     static TokenStore quantize(
         const float* tokens,
         const std::vector<uint64_t>& offsets64,
         size_t dim,
-        svs::threads::ThreadPoolHandle& /*pool*/
+        svs::threads::ThreadPoolHandle& pool
     ) {
         auto view = svs::data::ConstVectorSetView<float>(
             std::span<const float>(tokens, offsets64.back() * dim),
             std::span<const uint64_t>(offsets64),
             dim
         );
-        auto fp32_store = svs::data::VectorSetData<float>::copy_from(view);
-        return TokenStore::from_fp32(fp32_store);
+        try {
+            return TokenStore::from_fp32(view, pool);
+        } catch (const svs::ANNException& e) {
+            throw StatusException{ErrorCode::INVALID_ARGUMENT, e.what()};
+        }
     }
 
-    // The token matrix is `store.tokens().tokens()` (the raw int8 rows, with CSR offsets
-    // saved alongside): `store.tokens()` on its own is a `VectorSetData<int8_t>`, one
-    // level above the raw matrix `save_to_stream` wants, matching Bf16/Fp32's `.tokens()`.
     static void save(const TokenStore& store, std::ostream& out) {
         svs::lib::save_to_stream(store.tokens().tokens(), out);
         save_offsets(store.tokens().offsets(), out);
@@ -206,6 +213,15 @@ struct Int8TokenPrecision {
         auto offsets = load_offsets(in);
         uint64_t num_scales = 0;
         in.read(reinterpret_cast<char*>(&num_scales), sizeof(num_scales));
+        if (!in || num_scales != matrix.size()) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR,
+                fmt::format(
+                    "GemTokenPrecision::INT8: stream has {} scales for {} tokens",
+                    num_scales,
+                    matrix.size()
+                )};
+        }
         std::vector<float> scales(num_scales);
         in.read(
             reinterpret_cast<char*>(scales.data()),
@@ -221,9 +237,10 @@ struct Int8TokenPrecision {
         );
     }
 
-    // GemIndexImpl only calls this with has_tokens == layout (3); kept for a uniform
-    // interface with Bf16TokenPrecision's two-value dispatch.
-    static TokenStore load_for_header(uint8_t /*has_tokens*/, std::istream& in) {
+    static TokenStore load_for_header(uint8_t has_tokens, std::istream& in) {
+        if (has_tokens != layout) {
+            throw_unknown_has_tokens(has_tokens);
+        }
         return load(in);
     }
 

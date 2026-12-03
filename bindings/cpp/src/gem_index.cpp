@@ -25,23 +25,28 @@
 
 #include <cassert>
 #include <memory>
+#include <type_traits>
 
 namespace svs {
 namespace runtime {
 
 namespace {
-// Runtime switch over GemTokenPrecision's two values, each instantiating `f`'s templated
-// body with the matching precision tag type; mirrors svs_runtime_utils.h's
-// dispatch_storage_kind, kept GEM-local since no other storage kind shares this axis.
-template <typename F, typename... Args>
-auto dispatch_token_precision(GemTokenPrecision precision, F&& f, Args&&... args) {
+// Throws, so every caller must run inside runtime_error_wrapper.
+template <typename F> void dispatch_token_precision(GemTokenPrecision precision, F&& f) {
     switch (precision) {
         case GemTokenPrecision::INT8:
-            return f(Int8TokenPrecision{}, std::forward<Args>(args)...);
+            f(Int8TokenPrecision{});
+            return;
         case GemTokenPrecision::BF16:
-        default:
-            return f(Bf16TokenPrecision{}, std::forward<Args>(args)...);
+            f(Bf16TokenPrecision{});
+            return;
     }
+    throw StatusException{
+        ErrorCode::INVALID_ARGUMENT,
+        fmt::format(
+            "unknown GemTokenPrecision value {}",
+            static_cast<std::underlying_type_t<GemTokenPrecision>>(precision)
+        )};
 }
 
 template <typename Impl> struct GemIndexManagerT : public GemIndex {
@@ -89,9 +94,9 @@ template <typename Impl> struct GemIndexManagerT : public GemIndex {
 GemIndex::~GemIndex() = default;
 
 namespace {
-// `make_pool` runs inside `runtime_error_wrapper`, so a rejected injected pool (size 0)
-// returns INVALID_ARGUMENT instead of escaping a noexcept function.
-template <typename Precision, typename PoolFactory>
+// Runs `make_pool` and the precision dispatch inside `runtime_error_wrapper`, so a
+// rejected pool (size 0) or precision returns an error instead of escaping a noexcept API.
+template <typename PoolFactory>
 Status build_with_pool(
     GemIndex** index,
     size_t dim,
@@ -104,11 +109,14 @@ Status build_with_pool(
 ) noexcept {
     *index = nullptr;
     return runtime_error_wrapper([&] {
-        auto pool = make_pool();
-        auto impl = std::make_unique<GemIndexImpl<Precision>>(
-            dim, n_docs, tokens, offsets, pool, build_params, default_search
-        );
-        *index = new GemIndexManagerT<GemIndexImpl<Precision>>{std::move(impl)};
+        dispatch_token_precision(build_params.token_precision, [&](auto precision_tag) {
+            using Precision = decltype(precision_tag);
+            auto pool = make_pool();
+            auto impl = std::make_unique<GemIndexImpl<Precision>>(
+                dim, n_docs, tokens, offsets, pool, build_params, default_search
+            );
+            *index = new GemIndexManagerT<GemIndexImpl<Precision>>{std::move(impl)};
+        });
     });
 }
 } // namespace
@@ -128,12 +136,9 @@ Status GemIndex::build(
                                  : build_params.num_threads;
         return svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(num_threads));
     };
-    return dispatch_token_precision(build_params.token_precision, [&](auto precision_tag) {
-        using Precision = decltype(precision_tag);
-        return build_with_pool<Precision>(
-            index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
-        );
-    });
+    return build_with_pool(
+        index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
+    );
 }
 
 Status GemIndex::build(
@@ -149,18 +154,15 @@ Status GemIndex::build(
     auto make_pool = [&] {
         return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool));
     };
-    return dispatch_token_precision(build_params.token_precision, [&](auto precision_tag) {
-        using Precision = decltype(precision_tag);
-        return build_with_pool<Precision>(
-            index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
-        );
-    });
+    return build_with_pool(
+        index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
+    );
 }
 
 namespace {
 // Shared by both GemIndex::build(..., training_data, ...) overloads: validates
 // training_data, then builds from its codebook on the pool `make_pool` produces.
-template <typename Precision, typename PoolFactory>
+template <typename PoolFactory>
 Status build_with_training_data(
     GemIndex** index,
     size_t dim,
@@ -200,13 +202,16 @@ Status build_with_training_data(
                 )};
         }
 
-        auto pool = make_pool();
         const auto& codebook =
             static_cast<const GemTrainingDataManager*>(training_data)->impl_.codebook();
-        auto impl = std::make_unique<GemIndexImpl<Precision>>(
-            dim, n_docs, tokens, offsets, pool, codebook, build_params, default_search
-        );
-        *index = new GemIndexManagerT<GemIndexImpl<Precision>>{std::move(impl)};
+        dispatch_token_precision(build_params.token_precision, [&](auto precision_tag) {
+            using Precision = decltype(precision_tag);
+            auto pool = make_pool();
+            auto impl = std::make_unique<GemIndexImpl<Precision>>(
+                dim, n_docs, tokens, offsets, pool, codebook, build_params, default_search
+            );
+            *index = new GemIndexManagerT<GemIndexImpl<Precision>>{std::move(impl)};
+        });
     });
 }
 } // namespace
@@ -227,20 +232,17 @@ Status GemIndex::build(
                                  : build_params.num_threads;
         return svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(num_threads));
     };
-    return dispatch_token_precision(build_params.token_precision, [&](auto precision_tag) {
-        using Precision = decltype(precision_tag);
-        return build_with_training_data<Precision>(
-            index,
-            dim,
-            n_docs,
-            tokens,
-            offsets,
-            training_data,
-            make_pool,
-            build_params,
-            default_search
-        );
-    });
+    return build_with_training_data(
+        index,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        training_data,
+        make_pool,
+        build_params,
+        default_search
+    );
 }
 
 Status GemIndex::build(
@@ -257,20 +259,17 @@ Status GemIndex::build(
     auto make_pool = [&] {
         return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool));
     };
-    return dispatch_token_precision(build_params.token_precision, [&](auto precision_tag) {
-        using Precision = decltype(precision_tag);
-        return build_with_training_data<Precision>(
-            index,
-            dim,
-            n_docs,
-            tokens,
-            offsets,
-            training_data,
-            make_pool,
-            build_params,
-            default_search
-        );
-    });
+    return build_with_training_data(
+        index,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        training_data,
+        make_pool,
+        build_params,
+        default_search
+    );
 }
 
 Status GemIndex::destroy(GemIndex* index) noexcept {
@@ -281,16 +280,24 @@ Status GemIndex::load(GemIndex** index, std::istream& in) noexcept {
     *index = nullptr;
     return runtime_error_wrapper([&] {
         auto header = gem_index_detail::read_header(in);
-        if (header.has_tokens == Int8TokenPrecision::layout) {
-            auto impl = GemIndexImpl<Int8TokenPrecision>::continue_load(header, in);
-            *index =
-                new GemIndexManagerT<GemIndexImpl<Int8TokenPrecision>>{std::move(impl)};
-        } else {
-            // has_tokens 0 (none), 1 (legacy fp16) and 2 (bf16) all load into
-            // Bf16TokenPrecision's store.
-            auto impl = GemIndexImpl<Bf16TokenPrecision>::continue_load(header, in);
-            *index =
-                new GemIndexManagerT<GemIndexImpl<Bf16TokenPrecision>>{std::move(impl)};
+        switch (header.has_tokens) {
+            case Int8TokenPrecision::layout: {
+                auto impl = GemIndexImpl<Int8TokenPrecision>::continue_load(header, in);
+                *index =
+                    new GemIndexManagerT<GemIndexImpl<Int8TokenPrecision>>{std::move(impl)};
+                break;
+            }
+            // 0 (no tokens) and 1 (legacy fp16) also load into the bf16 store.
+            case 0:
+            case 1:
+            case Bf16TokenPrecision::layout: {
+                auto impl = GemIndexImpl<Bf16TokenPrecision>::continue_load(header, in);
+                *index =
+                    new GemIndexManagerT<GemIndexImpl<Bf16TokenPrecision>>{std::move(impl)};
+                break;
+            }
+            default:
+                throw_unknown_has_tokens(header.has_tokens);
         }
     });
 }
@@ -443,9 +450,9 @@ Status GemFlatIndex::build(
     GemTokenPrecision token_precision
 ) noexcept {
     *index = nullptr;
-    return dispatch_token_precision(token_precision, [&](auto precision_tag) {
-        using Precision = decltype(precision_tag);
-        return runtime_error_wrapper([&] {
+    return runtime_error_wrapper([&] {
+        dispatch_token_precision(token_precision, [&](auto precision_tag) {
+            using Precision = decltype(precision_tag);
             auto impl =
                 std::make_unique<GemFlatIndexImpl<Precision>>(dim, n_docs, tokens, offsets);
             *index = new GemFlatIndexManagerT<GemFlatIndexImpl<Precision>>{std::move(impl)};
@@ -474,13 +481,18 @@ Status GemFlatIndex::load(GemFlatIndex** index, std::istream& in) noexcept {
                     std::move(impl)};
                 break;
             }
-            case GemFlatPrecisionTag::FP32:
-            default: {
+            case GemFlatPrecisionTag::FP32: {
                 auto impl = GemFlatIndexImpl<Fp32TokenPrecision>::continue_load(header, in);
                 *index = new GemFlatIndexManagerT<GemFlatIndexImpl<Fp32TokenPrecision>>{
                     std::move(impl)};
                 break;
             }
+            default:
+                throw StatusException{
+                    ErrorCode::INVALID_ARGUMENT,
+                    fmt::format(
+                        "GemFlatIndex::load: unknown precision byte {}", header.precision
+                    )};
         }
     });
 }
