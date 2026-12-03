@@ -506,7 +506,7 @@ CATCH_TEST_CASE("Vamana Cancelled Search", "[graph_index][dynamic_index][cancel]
         // A predicate that never fires gives the same results as no predicate.
         svs::QueryResult<size_t> reference{queries.size(), num_neighbors};
         index.search(reference.view(), queries.cview(), sp);
-        auto never = search(svs::lib::Returns(svs::lib::Const<false>()));
+        auto never = search(svs::lib::ReturnsFalseType{});
         for (size_t q = 0; q < queries.size(); ++q) {
             for (size_t j = 0; j < num_neighbors; ++j) {
                 CATCH_REQUIRE(reference.index(q, j) != marker);
@@ -696,13 +696,22 @@ CATCH_TEMPLATE_TEST_CASE(
                 results.view(),
                 queries.cview(),
                 search_parameters,
-                svs::lib::Returns(svs::lib::Const<false>()),
+                svs::lib::ReturnsFalseType{},
                 filter
             );
             return results;
         };
         index.search(unfiltered.view(), queries.cview(), search_parameters);
         svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const auto& cancel, const auto& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
 
         // The filter sees the current label of a relabeled entry.
         const size_t old_id = ids[43];
@@ -738,11 +747,25 @@ CATCH_TEMPLATE_TEST_CASE(
         auto search = [&](const std::function<bool(size_t)>& filter) {
             auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
             index.filtered_search(
-                results.view(), queries.cview(), search_parameters, filter
+                results.view(),
+                queries.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                filter
             );
             return results;
         };
         index.search(unfiltered.view(), queries.cview(), search_parameters);
         svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const svs::lib::DefaultPredicate& cancel,
+                                    const std::function<bool(size_t)>& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.filtered_search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
     }
 }
