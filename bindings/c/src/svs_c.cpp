@@ -411,6 +411,72 @@ extern "C" bool svs_search_params_vamana_get_buffer_capacity(
     );
 }
 
+namespace {
+svs::index::vamana::GreedySearchPrefetchParameters
+get_search_params_prefetch(svs_search_params_h params) {
+    using namespace svs::c_runtime;
+    EXPECT_VAMANA_SEARCH_PARAMS(params);
+    const auto& prefetch =
+        std::static_pointer_cast<AlgorithmVamana::SearchParams>(params->impl)->prefetch;
+    INVALID_ARGUMENT_IF(
+        !prefetch.has_value(),
+        "Search parameters carry no prefetch settings; get them from an index with "
+        "svs_index_get_search_params or set them with svs_search_params_set_prefetch"
+    );
+    return *prefetch;
+}
+} // namespace
+
+extern "C" bool svs_search_params_get_prefetch_lookahead(
+    svs_search_params_h params, size_t* out_prefetch_lookahead, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(out_prefetch_lookahead);
+            *out_prefetch_lookahead = get_search_params_prefetch(params).lookahead;
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_search_params_get_prefetch_step(
+    svs_search_params_h params, size_t* out_prefetch_step, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(out_prefetch_step);
+            *out_prefetch_step = get_search_params_prefetch(params).step;
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_search_params_set_prefetch(
+    svs_search_params_h params,
+    size_t prefetch_lookahead,
+    size_t prefetch_step,
+    svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            // Only Vamana search uses a lookahead and step; accepting them for another
+            // algorithm would silently ignore them.
+            EXPECT_VAMANA_SEARCH_PARAMS(params);
+            auto vamana_params =
+                std::static_pointer_cast<AlgorithmVamana::SearchParams>(params->impl);
+            vamana_params->prefetch = svs::index::vamana::GreedySearchPrefetchParameters{
+                prefetch_lookahead, prefetch_step};
+            return true;
+        },
+        out_err
+    );
+}
+
 extern "C" bool svs_search_params_vamana_set_buffer_capacity(
     svs_search_params_h params, size_t buffer_capacity, svs_error_h out_err
 ) {
@@ -1855,6 +1921,25 @@ svs_index_set_num_threads(svs_index_h index, size_t num_threads, svs_error_h out
         },
         out_err,
         false
+    );
+}
+
+extern "C" svs_search_params_h
+svs_index_get_search_params(svs_index_h index, svs_error_h out_err) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            auto& index_ptr = index->impl;
+            INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
+            auto params = std::make_shared<AlgorithmVamana::SearchParams>(
+                index_ptr->get_search_parameters()
+            );
+            auto result = new svs_search_params;
+            result->impl = std::move(params);
+            return result;
+        },
+        out_err
     );
 }
 
