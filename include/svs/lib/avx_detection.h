@@ -45,6 +45,7 @@ struct AVXRuntimeFlags {
         avx512vnni = extended_features && ((ecx & (1 << 11)) != 0);
         amx_tile_bf16_cpu =
             extended_features && ((edx & (1 << 24)) != 0) && ((edx & (1 << 22)) != 0);
+        amx_int8_cpu = extended_features && ((edx & (1 << 25)) != 0);
     }
 
     bool is_avx2_supported() const noexcept { return avx2; }
@@ -55,6 +56,7 @@ struct AVXRuntimeFlags {
     bool avx512f;
     bool avx512vnni;
     bool amx_tile_bf16_cpu;
+    bool amx_int8_cpu;
 };
 #else
 struct AVXRuntimeFlags {
@@ -63,6 +65,7 @@ struct AVXRuntimeFlags {
     bool is_avx512vnni_supported() const noexcept { return false; }
 
     bool amx_tile_bf16_cpu = false;
+    bool amx_int8_cpu = false;
 };
 #endif
 
@@ -125,5 +128,11 @@ inline bool amx_tile_bf16_available() {
 #else
 inline bool amx_tile_bf16_available() { return false; }
 #endif
+
+/// True when AMX tiles are usable (see `amx_tile_bf16_available`) and the CPU also has
+/// AMX-INT8 (`tdpbssd`); the AMX level is built for sapphirerapids, which has both.
+inline bool amx_tile_int8_available() {
+    return avx_runtime_flags.amx_int8_cpu && amx_tile_bf16_available();
+}
 
 } // namespace svs::detail

@@ -142,7 +142,7 @@ CATCH_TEST_CASE(
     }
 #endif
 #if defined(SVS_ISA_LEVEL_AMX)
-    if (svs::detail::amx_tile_bf16_available()) {
+    if (svs::detail::amx_tile_int8_available()) {
         check_level_bit_exact<AVX_AVAILABILITY::AMX>();
     }
 #endif
@@ -153,7 +153,7 @@ CATCH_TEST_CASE(
     "[distance][inner_product_matrix][int8][amx]"
 ) {
 #if defined(SVS_ISA_LEVEL_AMX)
-    if (!svs::detail::amx_tile_bf16_available()) {
+    if (!svs::detail::amx_tile_int8_available()) {
         CATCH_SKIP("AMX is not available on this CPU");
     }
     check_level_bit_exact<AVX_AVAILABILITY::AMX>();
@@ -189,11 +189,11 @@ CATCH_TEST_CASE(
         const auto& flags = svs::detail::avx_runtime_flags;
         bool vnni = flags.is_avx512f_supported() && flags.is_avx512vnni_supported();
         auto expected = InnerProductMatrixInt8::select_isa(
-            svs::detail::amx_tile_bf16_available(), vnni
+            svs::detail::amx_tile_int8_available(), vnni
         );
         CATCH_REQUIRE(InnerProductMatrixInt8::runtime_isa() == expected);
 #if defined(SVS_ISA_LEVEL_AMX)
-        if (svs::detail::amx_tile_bf16_available()) {
+        if (svs::detail::amx_tile_int8_available()) {
             CATCH_REQUIRE(InnerProductMatrixInt8::runtime_isa() == AVX_AVAILABILITY::AMX);
         }
 #endif

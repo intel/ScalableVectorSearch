@@ -455,7 +455,7 @@ class InnerProductMatrixInt8 {
     static AVX_AVAILABILITY runtime_isa() {
         const auto& flags = svs::detail::avx_runtime_flags;
         return select_isa(
-            svs::detail::amx_tile_bf16_available(),
+            svs::detail::amx_tile_int8_available(),
             flags.is_avx512f_supported() && flags.is_avx512vnni_supported()
         );
     }
