@@ -94,8 +94,10 @@ struct GemBuildParameters {
                                 // reference graph
     uint32_t seed = 42;
     bool keep_tokens_for_rerank =
-        false;              // opt-in: keeps bf16 tokens for the AMX MaxSim re-rank
-    size_t num_threads = 0; // 0: omp_get_max_threads(), as the IVF runtime does
+        false; // opt-in: keeps tokens, at token_precision, for the AMX MaxSim re-rank
+    GemTokenPrecision token_precision =
+        GemTokenPrecision::BF16; // read only when keep_tokens_for_rerank is set
+    size_t num_threads = 0;      // 0: omp_get_max_threads(), as the IVF runtime does
     // Read only by the GemTrainingData build: a from-scratch build has no codebook to
     // refine. 0 (default) skips refine.
     size_t codebook_refine_epochs = 0;
@@ -214,6 +216,17 @@ struct SVS_RUNTIME_API GemFlatIndex {
         size_t n_docs,
         const float* tokens,
         const size_t* offsets
+    ) noexcept;
+
+    /// As above, but the store is quantized to `token_precision` instead of kept exact
+    /// fp32, matching `GemBuildParameters::token_precision`'s memory/precision trade.
+    static Status build(
+        GemFlatIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        GemTokenPrecision token_precision
     ) noexcept;
 
     static Status destroy(GemFlatIndex* index) noexcept;

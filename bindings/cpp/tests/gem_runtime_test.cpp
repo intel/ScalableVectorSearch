@@ -147,12 +147,16 @@ RefResult reference_topk(
     return result;
 }
 
-GemBuildParameters small_build_params(bool keep_tokens = false) {
+GemBuildParameters small_build_params(
+    bool keep_tokens = false,
+    svs::runtime::GemTokenPrecision token_precision = svs::runtime::GemTokenPrecision::BF16
+) {
     GemBuildParameters params{};
     params.num_centroids = kNumCentroids;
     params.graph_max_degree = 16;
     params.construction_window_size = 32;
     params.keep_tokens_for_rerank = keep_tokens;
+    params.token_precision = token_precision;
     params.num_threads = 1;
     return params;
 }
@@ -597,6 +601,215 @@ CATCH_TEST_CASE(
     for (size_t i = 0; i < labels_a.size(); ++i) {
         CATCH_REQUIRE(distances_a[i] == distances_b[i]);
     }
+
+    GemIndex::destroy(index);
+    GemIndex::destroy(reloaded);
+}
+
+CATCH_TEST_CASE("GemIndex native_rerank works with int8 tokens", "[runtime][gem]") {
+    auto corpus = make_corpus(kNumDocs, 0x1a1a);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8)
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index->get_memory_usage() > 0);
+
+    auto queries = make_corpus(1, 0x1b1b);
+    constexpr size_t k = 5;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    status = index->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &search_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(labels[0] < kNumDocs);
+
+    GemIndex::destroy(index);
+}
+
+namespace {
+
+// int8 quantizes with one scale per token (max|x|/127), so a value's relative rounding
+// error is at most 1/127; both query and document tokens are quantized, so a per-token
+// dot product carries roughly twice that, times the summation length. Looser than
+// require_close_bf16's floor would need, but kept separate so each precision's tolerance
+// is derived from its own quantization, not borrowed from the other's.
+void require_close_int8(float actual, float expected) {
+    float tol = std::max(0.5F, std::abs(expected) * 0.05F);
+    CATCH_REQUIRE(std::abs(actual - expected) < tol);
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "GemIndex native_rerank with int8 tokens matches the fp32 MaxSim reference",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1c1c);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8)
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto queries = make_corpus(1, 0x1d1d);
+    constexpr size_t k = kNumDocs;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    status = index->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &search_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    // Narrower than the bf16 test's 10: int8's per-token scale (one scale shared by every
+    // dimension of a token, vs. bf16's per-element rounding) ties near-equal documents
+    // more often on this random corpus, so the top of the order is checked instead.
+    constexpr size_t kOrderCheck = 3;
+    std::vector<float> reference_for_returned(k);
+    for (size_t i = 0; i < k; ++i) {
+        size_t label = labels[i];
+        CATCH_REQUIRE(label < kNumDocs);
+        size_t begin = corpus.offsets[label];
+        size_t d_card = corpus.offsets[label + 1] - begin;
+        reference_for_returned[i] = reference_maxsim_distance(
+            queries.tokens.data(),
+            queries.offsets[1] - queries.offsets[0],
+            corpus.tokens.data() + begin * kDim,
+            d_card,
+            kDim
+        );
+        require_close_int8(distances[i], reference_for_returned[i]);
+    }
+    CATCH_REQUIRE(std::is_sorted(
+        reference_for_returned.begin(), reference_for_returned.begin() + kOrderCheck
+    ));
+
+    GemIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex native_rerank save/load round trip with int8 tokens gives identical results",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1e1e);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8)
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+
+    GemIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&reloaded, buffer).ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+
+    auto queries = make_corpus(3, 0x1f1f);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data(),
+                          &search_params
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data(),
+                          &search_params
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemIndex::destroy(index);
+    GemIndex::destroy(reloaded);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex loads a bf16 stream saved before GemTokenPrecision existed", "[runtime][gem]"
+) {
+    // GemBuildParameters::token_precision defaults to BF16, so a build that never sets it
+    // (as every caller before this field existed did) still writes has_tokens=2, the same
+    // layout an int8-aware binary reads today: this is the regression this field's default
+    // exists to prevent.
+    auto corpus = make_corpus(kNumDocs, 0x2a2a);
+
+    GemBuildParameters params = small_build_params(/*keep_tokens=*/true);
+    GemIndex* index = nullptr;
+    CATCH_REQUIRE(
+        GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        )
+            .ok()
+    );
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+
+    GemIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&reloaded, buffer).ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+    CATCH_REQUIRE(reloaded->size() == index->size());
 
     GemIndex::destroy(index);
     GemIndex::destroy(reloaded);
@@ -1460,6 +1673,69 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(reloaded->dimensions() == index->dimensions());
 
     auto queries = make_corpus(3, 0x8888);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data()
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemFlatIndex::destroy(index);
+    GemFlatIndex::destroy(reloaded);
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex with int8 tokens save/load round trip gives identical results",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x7778);
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index,
+        kDim,
+        kFlatNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        svs::runtime::GemTokenPrecision::INT8
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index->get_memory_usage() > 0);
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+
+    GemFlatIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemFlatIndex::load(&reloaded, buffer).ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+    CATCH_REQUIRE(reloaded->size() == index->size());
+    CATCH_REQUIRE(reloaded->dimensions() == index->dimensions());
+
+    auto queries = make_corpus(3, 0x8889);
     constexpr size_t k = 5;
     std::vector<float> distances_a(3 * k);
     std::vector<size_t> labels_a(3 * k);

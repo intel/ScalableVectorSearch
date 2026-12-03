@@ -19,12 +19,12 @@
 #include "svs/runtime/gem_index.h"
 
 #include "gem_stream_magic.h"
+#include "gem_token_precision.h"
 #include "svs_runtime_utils.h"
 
 #include <svs/core/data/simple.h>
 #include <svs/core/data/vector_set.h>
 #include <svs/core/data/vector_set_view.h>
-#include <svs/core/distance/maxsim.h>
 #include <svs/lib/saveload.h>
 
 #include <fmt/format.h>
@@ -41,14 +41,73 @@
 namespace svs {
 namespace runtime {
 
-// GemFlatIndex's implementation: an owned copy of every document's tokens, scored by
-// brute-force svs::distance::MaxSim<float>. Kept separate from GemIndexImpl (rather than
-// folded into that file) because the two share no state: GemFlatIndex has no graph, no
-// codebook and no router, so merging them would mix two unrelated lifecycles behind one
-// file's private section.
-class GemFlatIndexImpl {
+// On-disk layout, shared across every GemFlatIndexImpl<Precision> instantiation so a
+// loader can read `precision` before picking which one to construct. v1 streams (written
+// before GemTokenPrecision existed) have no `precision` field and are always exact fp32;
+// `read_header` tells the two apart by magic, since v1's header has no field to hold a tag.
+namespace gem_flat_index_detail {
+
+struct ConfigHeader {
+    uint64_t magic = detail::kGemFlatIndexStreamMagicV2;
+    uint64_t dim = 0;
+    uint8_t precision = static_cast<uint8_t>(GemFlatPrecisionTag::FP32);
+};
+
+inline ConfigHeader read_header(std::istream& in) {
+    // Consumes the stream-wide magic shared by every stream-serialized runtime type; the
+    // per-type magic below is what actually tells GemFlatIndex's layout apart from
+    // GemIndex's, and v1 from v2.
+    svs::lib::detail::Deserializer::build(in);
+
+    uint64_t magic = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    if (!in) {
+        throw StatusException{
+            ErrorCode::RUNTIME_ERROR, "GemFlatIndex::load: stream too short for a header"};
+    }
+
+    ConfigHeader header{};
+    if (magic == detail::kGemFlatIndexStreamMagicV1) {
+        header.magic = magic;
+        in.read(reinterpret_cast<char*>(&header.dim), sizeof(header.dim));
+        header.precision = static_cast<uint8_t>(GemFlatPrecisionTag::FP32);
+    } else if (magic == detail::kGemFlatIndexStreamMagicV2) {
+        header.magic = magic;
+        in.read(reinterpret_cast<char*>(&header.dim), sizeof(header.dim));
+        in.read(reinterpret_cast<char*>(&header.precision), sizeof(header.precision));
+    } else if (magic == detail::kGemIndexStreamMagic) {
+        // Named specifically because it is the one real stream type this can collide
+        // with; anything else is reported by its raw magic value below.
+        throw StatusException{
+            ErrorCode::INVALID_ARGUMENT,
+            "GemFlatIndex::load: stream is a GemIndex stream, not a GemFlatIndex stream"};
+    } else {
+        throw StatusException{
+            ErrorCode::INVALID_ARGUMENT,
+            fmt::format(
+                "GemFlatIndex::load: stream is not a GemFlatIndex stream (header magic "
+                "0x{:016x})",
+                magic
+            )};
+    }
+    if (!in) {
+        throw StatusException{
+            ErrorCode::RUNTIME_ERROR, "GemFlatIndex::load: stream too short for a header"};
+    }
+    return header;
+}
+
+} // namespace gem_flat_index_detail
+
+// GemFlatIndex's implementation: an owned copy of every document's tokens at `Precision`
+// (Fp32TokenPrecision, Bf16TokenPrecision or Int8TokenPrecision; see
+// gem_token_precision.h), scored by brute-force `Precision::Distance`. Kept separate from
+// GemIndexImpl (rather than folded into that file) because the two share no state:
+// GemFlatIndex has no graph, no codebook and no router, so merging them would mix two
+// unrelated lifecycles behind one file's private section.
+template <typename Precision> class GemFlatIndexImpl {
   public:
-    using Store = svs::data::VectorSetData<float>;
+    using Store = typename Precision::TokenStore;
 
     GemFlatIndexImpl(size_t dim, size_t n_docs, const float* tokens, const size_t* offsets)
         : dim_{dim}
@@ -58,8 +117,10 @@ class GemFlatIndexImpl {
     size_t dimensions() const { return dim_; }
 
     size_t get_memory_usage() const {
-        return store_->tokens().size() * store_->dimensions() * sizeof(float) +
-               store_->offsets().size() * sizeof(uint64_t);
+        // offsets has one entry per document plus a trailing end: store_->offsets() isn't
+        // available uniformly (ScaledInt8VectorSetData nests it under tokens()), but every
+        // precision's CSR layout has the same count.
+        return Precision::token_bytes(*store_) + (store_->size() + 1) * sizeof(uint64_t);
     }
 
     void search(
@@ -95,12 +156,16 @@ class GemFlatIndexImpl {
     void save(std::ostream& out) const {
         svs::lib::begin_serialization(out);
 
-        ConfigHeader header{};
+        gem_flat_index_detail::ConfigHeader header{};
         header.dim = dim_;
-        out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        header.precision = static_cast<uint8_t>(Precision::tag);
+        out.write(reinterpret_cast<const char*>(&header.magic), sizeof(header.magic));
+        out.write(reinterpret_cast<const char*>(&header.dim), sizeof(header.dim));
+        out.write(
+            reinterpret_cast<const char*>(&header.precision), sizeof(header.precision)
+        );
 
-        svs::lib::save_to_stream(store_->tokens(), out);
-        save_offsets(store_->offsets(), out);
+        Precision::save(*store_, out);
 
         if (!out) {
             throw StatusException{
@@ -108,43 +173,14 @@ class GemFlatIndexImpl {
         }
     }
 
-    static std::unique_ptr<GemFlatIndexImpl> load(std::istream& in) {
-        // Consumes the stream-wide magic shared by every stream-serialized runtime type;
-        // the per-type `ConfigHeader::magic` below is what actually tells GemFlatIndex's
-        // layout apart from GemIndex's.
-        svs::lib::detail::Deserializer::build(in);
-
-        ConfigHeader header{};
-        in.read(reinterpret_cast<char*>(&header), sizeof(header));
-        if (!in) {
-            throw StatusException{
-                ErrorCode::RUNTIME_ERROR,
-                "GemFlatIndex::load: stream too short for a header"};
-        }
-        if (header.magic != kMagic) {
-            // Names the GemIndex case specifically because it is the one real stream type
-            // this can collide with; anything else is reported by its raw magic value.
-            if (header.magic == detail::kGemIndexStreamMagic) {
-                throw StatusException{
-                    ErrorCode::INVALID_ARGUMENT,
-                    "GemFlatIndex::load: stream is a GemIndex stream, not a GemFlatIndex "
-                    "stream"};
-            }
-            throw StatusException{
-                ErrorCode::INVALID_ARGUMENT,
-                fmt::format(
-                    "GemFlatIndex::load: stream is not a GemFlatIndex stream (header "
-                    "magic 0x{:016x})",
-                    header.magic
-                )};
-        }
-
-        auto token_matrix = svs::lib::load_from_stream<svs::data::SimpleData<float>>(in);
-        auto offsets = load_offsets(in);
-
+    // Loads everything after the header that `gem_flat_index_detail::read_header` already
+    // consumed. A caller picks `Precision` from `header.precision` before calling this
+    // (see `GemFlatIndex::load` in gem_index.cpp).
+    static std::unique_ptr<GemFlatIndexImpl>
+    continue_load(const gem_flat_index_detail::ConfigHeader& header, std::istream& in) {
         auto result = std::make_unique<GemFlatIndexImpl>(PrivateLoadTag{});
         result->dim_ = header.dim;
-        result->store_.emplace(std::move(token_matrix), std::move(offsets));
+        result->store_.emplace(Precision::load(in));
         return result;
     }
 
@@ -162,13 +198,10 @@ class GemFlatIndexImpl {
     build_store(size_t dim, size_t n_docs, const float* tokens, const size_t* offsets) {
         validate_build_inputs(dim, n_docs);
         std::vector<uint64_t> offsets64(offsets, offsets + n_docs + 1);
-        size_t total_tokens = static_cast<size_t>(offsets64.back());
-        auto token_view = svs::data::ConstVectorSetView<float>(
-            std::span<const float>(tokens, total_tokens * dim),
-            std::span<const uint64_t>(offsets64),
-            dim
-        );
-        return Store::copy_from(token_view);
+        // No pool to parallelize the quantization over: GemFlatIndex::build has no
+        // injected-pool overload, unlike GemIndex.
+        auto pool = svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(1));
+        return Precision::quantize(tokens, offsets64, dim, pool);
     }
 
     // Exact brute-force MaxSim over every (non-filtered) document, matching
@@ -180,7 +213,7 @@ class GemFlatIndexImpl {
         float* out_distances,
         size_t* out_labels
     ) const {
-        svs::distance::MaxSim<float> maxsim{};
+        typename Precision::Distance maxsim{};
         maxsim.fix_argument(query);
 
         struct Candidate {
@@ -214,8 +247,8 @@ class GemFlatIndexImpl {
         }
     }
 
-    // Tag-dispatched constructor `load()` uses to build an otherwise-empty instance
-    // before filling in every member from the stream.
+    // Tag-dispatched constructor `continue_load()` uses to build an otherwise-empty
+    // instance before filling in every member from the stream.
     struct PrivateLoadTag {};
 
   public:
@@ -225,18 +258,6 @@ class GemFlatIndexImpl {
         : dim_{0} {}
 
   private:
-    // On-disk layout: a fixed POD header (not the TOML SaveTable the rest of the library
-    // uses), matching GemIndex's own header convention. `magic` is this type's own tag,
-    // not the library-wide stream magic `begin_serialization` already wrote: without it,
-    // loading a GemIndex stream here would silently misread its ConfigHeader as this
-    // one's instead of failing.
-    struct ConfigHeader {
-        uint64_t magic = kMagic;
-        uint64_t dim = 0;
-    };
-
-    static constexpr uint64_t kMagic = detail::kGemFlatIndexStreamMagic;
-
     size_t dim_ = 0;
     std::optional<Store> store_;
 };
