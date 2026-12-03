@@ -45,13 +45,16 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
     using value_type = PredicatedSearchNeighbor<Idx>;
     using reference = value_type&;
     using const_reference = const value_type&;
+    using compare_type = Cmp;
+
     using vector_type = std::vector<value_type, threads::CacheAlignedAllocator<value_type>>;
     using iterator = typename vector_type::iterator;
     using const_iterator = typename vector_type::const_iterator;
-    using compare_type = Cmp;
-    using filter_type = VisitedFilter<Idx, 16>;
 
-  private:
+    /// A visited filter with 65,536 entries with a memory footprint of 128 kiB.
+    using set_type = VisitedFilter<Idx, 16>;
+
+  protected:
     ///// Invariants:
     //
     // 1. 1 <= target_valid_ <= valid_capacity_
@@ -91,7 +94,7 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
     // reserve one-past-the-end for copying neighbors.
     vector_type candidates_{};
     // An optional visited filter.
-    std::optional<filter_type> visited_{std::nullopt};
+    std::optional<set_type> visited_{std::nullopt};
 
   public:
     MutableBuffer() = default;
@@ -113,6 +116,38 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
     /// Construct a new buffer with the given size and capacity.
     explicit MutableBuffer(size_t size, Cmp compare = Cmp{}, bool enable_visited = false)
         : MutableBuffer{SearchBufferConfig{size}, std::move(compare), enable_visited} {}
+
+    /// Estimate heap memory footprint of a search buffer with the given configuration.
+    static constexpr size_t estimate_memory_footprint(
+        const SearchBufferConfig& config, bool enable_visited = false
+    ) {
+        // The SearchBuffer contains a vector of candidates and an optional visited set. The
+        // size of the vector is determined by the total capacity of the buffer.
+        const auto candidates_num = config.get_total_capacity();
+
+        // Calculate the size of the candidates vector, taking into account the alignment of
+        // the CacheAlignedAllocator.
+        constexpr size_t alignment = threads::CacheAlignedAllocator<value_type>::alignment;
+        const auto candidates_size =
+            alignment * lib::div_round_up(sizeof(value_type) * candidates_num, alignment);
+
+        auto result = candidates_size;
+
+        // VisitedFilter has a static filter capacity, which is a compile-time constant. The
+        // size of the visited set is determined by the filter capacity of the
+        // VisitedFilter, which is a compile-time constant.
+        if (enable_visited) {
+            result += set_type::filter_capacity * sizeof(typename set_type::value_type);
+        }
+
+        return result;
+    }
+
+    /// Estimate the memory footprint of a search buffer with the given size.
+    static constexpr size_t
+    estimate_memory_footprint(size_t size, bool enable_visited = false) {
+        return estimate_memory_footprint(SearchBufferConfig(size), enable_visited);
+    }
 
     /// Copy the portions of the MutableBuffer that matter for the purposes of scratch
     /// space.
@@ -184,6 +219,18 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
         }
 
         best_unvisited_ = 0;
+    }
+
+    /// Keep only the ids now in the buffer in the visited set, so dropped ids can be
+    /// re-inserted.
+    void reset_visited_to_contents() {
+        if (!visited_set_enabled()) {
+            return;
+        }
+        visited_->reset();
+        for (const auto& neighbor : candidates_) {
+            visited_->emplace(neighbor.id());
+        }
     }
 
     size_t capacity() const { return candidates_.capacity(); }
@@ -426,17 +473,7 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
 
     size_t insert_inner(value_type neighbor) {
         const auto start = begin();
-
-        // Binary search to the first location where `distance` is less than the stored
-        // neighbor.
-        auto pos = std::lower_bound(
-            start,
-            end(),
-            neighbor.distance(),
-            [&](const value_type& other, const float& d) {
-                return !compare_(d, other.distance());
-            }
-        );
+        auto pos = start + distance_upper_bound(view(), neighbor.distance(), compare_);
 
         // Because repeat ids can exist, we have to search until we're sure no repeat will
         // be found.
@@ -536,6 +573,9 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
     /// should operate.
     size_t size() const { return candidates_.size(); }
 
+    /// @brief Return a view of all stored candidates, both valid and invalid.
+    std::span<const value_type> view() const { return candidates_; }
+
     ///// Visited API
     bool visited_set_enabled() const { return visited_.has_value(); }
     void enable_visited_set() {
@@ -583,7 +623,7 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
         return visited_->emplace(i);
     }
 
-  private:
+  protected:
     /// Return how many more valid candidates exist than required.
     /// If the number of valid candidates is *less* than the target, a negative number
     /// is returned.
@@ -592,6 +632,7 @@ template <typename Idx, typename Cmp = std::less<>> class MutableBuffer {
                lib::narrow_cast<int64_t>(target_capacity());
     }
 
+  private:
     /// Return the index of the first preceding valid candidate beginning at the provided
     /// index.
     ///

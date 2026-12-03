@@ -17,7 +17,9 @@
 #pragma once
 
 // stdlib
+#include <algorithm>
 #include <memory>
+#include <stdexcept>
 
 // Include the flat index to spin-up exhaustive searches on demand.
 #include "svs/index/flat/flat.h"
@@ -107,6 +109,142 @@ class ValidBuilder {
     const std::vector<SlotMetadata>& status_;
 };
 
+namespace detail {
+
+template <typename Index>
+void save_dynamic_index(
+    Index& index,
+    const std::filesystem::path& config_directory,
+    const std::filesystem::path& graph_directory,
+    const std::filesystem::path& data_directory
+) {
+    if constexpr (!Index::saves_slot_status) {
+        // Post-consolidation, all entries should be "valid".
+        // Therefore, we don't need to save the slot metadata.
+        index.consolidate();
+        index.compact();
+    }
+    std::vector<uint8_t> status;
+    if constexpr (Index::saves_slot_status) {
+        for (auto slot : index.status_snapshot()) {
+            if (slot == decltype(slot)::Pending) {
+                throw ANNEXCEPTION("Cannot save an index with pending slots");
+            }
+            status.push_back(static_cast<uint8_t>(slot));
+        }
+    }
+
+    // Save auxiliary data structures.
+    lib::save_to_disk(
+        lib::SaveOverride([&](const lib::SaveContext& ctx) {
+            // Save the construction parameters.
+            auto table = lib::SaveTable(
+                "vamana_dynamic_auxiliary_parameters",
+                Index::save_version,
+                {
+                    {"name", lib::save(index.name())},
+                    {"parameters", lib::save(index.parameters(), ctx)},
+                    {"translation", lib::save(index.view_translator(), ctx)},
+                }
+            );
+            if constexpr (Index::saves_slot_status) {
+                table.insert("status", lib::save(lib::BinaryBlobSaver(status), ctx));
+            }
+            return table;
+        }),
+        config_directory
+    );
+
+    // Save the dataset.
+    lib::save_to_disk(index.view_data(), data_directory);
+    // Save the graph.
+    lib::save_to_disk(index.view_graph(), graph_directory);
+}
+
+template <typename Index> void save_dynamic_index(Index& index, std::ostream& os) {
+    if constexpr (!Index::saves_slot_status) {
+        // Post-consolidation, all entries should be "valid".
+        // Therefore, we don't need to save the slot metadata.
+        index.consolidate();
+        index.compact();
+    }
+    std::vector<uint8_t> status;
+    if constexpr (Index::saves_slot_status) {
+        for (auto slot : index.status_snapshot()) {
+            if (slot == decltype(slot)::Pending) {
+                throw ANNEXCEPTION("Cannot save an index with pending slots");
+            }
+            status.push_back(static_cast<uint8_t>(slot));
+        }
+    }
+
+    lib::begin_serialization(os);
+    auto save_table = lib::SaveTable(
+        "vamana_dynamic_auxiliary_parameters",
+        Index::save_version,
+        {
+            {"name", lib::save(index.name())},
+            {"parameters", lib::save(index.parameters())},
+            {"translation", lib::detail::exit_hook(index.view_translator().metadata())},
+        }
+    );
+    if constexpr (Index::saves_slot_status) {
+        save_table.insert("num_status", lib::save(status.size()));
+    }
+    lib::save_to_stream(save_table, os);
+    index.view_translator().save(os);
+    if constexpr (Index::saves_slot_status) {
+        lib::write_binary(os, status);
+    }
+
+    // Save the dataset.
+    lib::save_to_stream(index.view_data(), os);
+    // Save the graph.
+    lib::save_to_stream(index.view_graph(), os);
+}
+
+template <
+    typename Index,
+    data::ImmutableMemoryDataset Queries,
+    data::ImmutableMemoryDataset GroundTruth>
+VamanaSearchParameters calibrate_dynamic_index(
+    Index& index,
+    const Queries& queries,
+    const GroundTruth& groundtruth,
+    size_t num_neighbors,
+    double target_recall,
+    const CalibrationParameters& calibration_parameters
+) {
+    // Preallocate the destination for search.
+    // Further, reference the search lambda in the recall lambda.
+    auto results = svs::QueryResult<size_t>{queries.size(), num_neighbors};
+
+    auto do_search = [&](const typename Index::search_parameters_type& p) {
+        index.search(results.view(), queries, p);
+    };
+
+    auto compute_recall = [&](const typename Index::search_parameters_type& p) {
+        // Calling `do_search` will mutate `results`.
+        do_search(p);
+        return svs::k_recall_at_n(results, groundtruth, num_neighbors, num_neighbors);
+    };
+
+    auto p = vamana::calibrate(
+        calibration_parameters,
+        index,
+        num_neighbors,
+        target_recall,
+        compute_recall,
+        do_search,
+        index.get_logger()
+    );
+
+    index.set_search_parameters(p);
+    return p;
+}
+
+} // namespace detail
+
 template <graphs::MemoryGraph Graph, typename Data, typename Dist>
 class MutableVamanaIndex {
     friend class MultiMutableVamanaIndex<Graph, Data, Dist>;
@@ -117,6 +255,7 @@ class MutableVamanaIndex {
     static constexpr bool supports_deletions = true;
     static constexpr bool supports_saving = true;
     static constexpr bool needs_id_translation = true;
+    static constexpr bool saves_slot_status = false;
 
     // Type Aliases
     using Idx = typename Graph::index_type;
@@ -195,10 +334,70 @@ class MutableVamanaIndex {
         , distance_{std::move(distance_function)}
         , threadpool_{threads::as_threadpool(std::move(threadpool_proto))}
         , search_parameters_{vamana::construct_default_search_parameters(data_)}
-        , construction_window_size_{2 * graph.max_degree()}
+        , construction_window_size_{2 * graph_.max_degree()}
         // Ctor accept logger in parameter
         , logger_{std::move(logger)} {
+        if (graph_.n_nodes() != data_.size()) {
+            throw ANNEXCEPTION("Graph node count does not match data size");
+        }
+        if (graph_.n_nodes() != external_ids.size()) {
+            throw ANNEXCEPTION("Graph node count does not match external IDs size");
+        }
         translator_.insert(external_ids, threads::UnitRange<Idx>(0, external_ids.size()));
+    }
+
+    template <typename ExternalIds, typename ThreadPoolProto>
+    MutableVamanaIndex(
+        const VamanaBuildParameters& parameters,
+        Graph graph,
+        Data data,
+        Idx entry_point,
+        Dist distance_function,
+        const ExternalIds& external_ids,
+        ThreadPoolProto threadpool_proto,
+        // Optional logger parameter
+        svs::logging::logger_ptr logger = svs::logging::get()
+    )
+        : MutableVamanaIndex{
+              std::move(graph),
+              std::move(data),
+              entry_point,
+              std::move(distance_function),
+              external_ids,
+              std::move(threadpool_proto),
+              std::move(logger)} {
+        if (graph_.n_nodes() != data_.size()) {
+            throw ANNEXCEPTION("Wrong sizes!");
+        }
+        build_parameters_ = parameters;
+        // Verify and set defaults before using the parameters to set other member
+        // variables.
+        verify_and_set_default_index_parameters(build_parameters_, distance_);
+
+        if (build_parameters_.graph_max_degree != graph_.max_degree()) {
+            throw ANNEXCEPTION(
+                "Graph max degree does not match the build parameters' max degree!"
+            );
+        }
+        alpha_ = build_parameters_.alpha;
+        construction_window_size_ = build_parameters_.window_size;
+        max_candidates_ = build_parameters_.max_candidate_pool_size;
+        prune_to_ = build_parameters_.prune_to;
+        use_full_search_history_ = build_parameters_.use_full_search_history;
+        // Perform graph construction.
+        auto builder = VamanaBuilder(
+            graph_,
+            data_,
+            distance_,
+            build_parameters_,
+            threadpool_,
+            extensions::estimate_prefetch_parameters(data_),
+            logger_
+        );
+        builder.construct(1.0f, entry_point_[0], logging::Level::Trace, logger_);
+        builder.construct(
+            build_parameters_.alpha, entry_point_[0], logging::Level::Trace, logger_
+        );
     }
 
     ///
@@ -224,8 +423,12 @@ class MutableVamanaIndex {
         , search_parameters_(vamana::construct_default_search_parameters(data_))
         , build_parameters_(parameters)
         , logger_{std::move(logger)} {
+        if (data_.size() != external_ids.size()) {
+            throw ANNEXCEPTION("Data size does not match external IDs size");
+        }
+
         // Verify and set defaults directly on the input parameters
-        verify_and_set_default_index_parameters(build_parameters_, distance_function);
+        verify_and_set_default_index_parameters(build_parameters_, distance_);
 
         // Set graph again as verify function might change graph_max_degree parameter
         graph_ = Graph{data_.size(), build_parameters_.graph_max_degree};
@@ -260,21 +463,21 @@ class MutableVamanaIndex {
         );
     }
 
-    /// @brief Post re-load constructor.
+    /// @brief Post re-load / copy constructor.
     ///
     /// Preconditions
     ///
-    /// * data.size() == graph.n_nodes(): The graph and the data have the same number of
-    ///   entries.
-    /// * The data and graph were saved with no "holes". In otherwords, the index was
-    ///   consolidated and compacted prior to saving.
-    /// * The span of internal ID's in translator covers exactly ``[0, data.size())``.
+    /// * data.size() == graph.n_nodes() == status.size(): The graph, the data, and the
+    /// status have the same number of entries.
+    /// * The span of internal ID's in translator covers exactly `Valid` entries in the
+    /// status vector.
     template <threads::ThreadPool Pool>
     MutableVamanaIndex(
         const VamanaIndexParameters& config,
         data_type data,
         graph_type graph,
         const Dist& distance_function,
+        std::vector<SlotMetadata> status,
         IDTranslator translator,
         Pool threadpool,
         svs::logging::logger_ptr logger = svs::logging::get()
@@ -282,8 +485,8 @@ class MutableVamanaIndex {
         : graph_{std::move(graph)}
         , data_{std::move(data)}
         , entry_point_{lib::narrow<Idx>(config.entry_point)}
-        , status_{data_.size(), SlotMetadata::Valid}
-        , first_empty_{data_.size()}
+        , status_{std::move(status)}
+        , first_empty_{status_.size()}
         , translator_{std::move(translator)}
         , distance_{distance_function}
         , threadpool_{std::move(threadpool)}
@@ -293,7 +496,18 @@ class MutableVamanaIndex {
         , prune_to_{config.build_parameters.prune_to}
         , alpha_{config.build_parameters.alpha}
         , use_full_search_history_{config.build_parameters.use_full_search_history}
-        , logger_{std::move(logger)} {}
+        , logger_{std::move(logger)} {
+        if (graph_.n_nodes() != data_.size()) {
+            throw ANNEXCEPTION("Graph node count does not match data size");
+        }
+        if (status_.size() != data_.size()) {
+            throw ANNEXCEPTION("Status size does not match data size");
+        }
+        // TODO: There is the logical error in the add_points() method that needs to be
+        // addressed to make the following code correct:
+        // first_empty_ = std::find(status_.begin(), status_.end(), SlotMetadata::Empty)
+        //                - status_.begin();
+    }
 
     ///// Scratchspace
     scratchspace_type scratchspace(const search_parameters_type& sp) const {
@@ -320,6 +534,26 @@ class MutableVamanaIndex {
 
     /// @brief Get the ``graph_max_degree`` used while mutating the graph.
     size_t get_graph_max_degree() const { return graph_.max_degree(); }
+
+    /// @brief Return memory breakdown for the index.
+    ///
+    /// Reports the allocated memory for graph, data, and metadata components. Uses
+    /// capacity-based accounting for datasets that expose ``capacity()``, so that block
+    /// over-allocation is reflected. Metadata includes status array, entry points, and the
+    /// allocated size of the ID translation tables.
+    MemoryBreakdown get_memory_breakdown() const {
+        using namespace svs::data;
+        MemoryBreakdown usage{};
+        usage.graph_bytes = dataset_allocated_bytes(graph_.get_data());
+        usage.data_bytes = dataset_allocated_bytes(data_);
+
+        size_t metadata_bytes = status_.capacity() * sizeof(SlotMetadata);
+        metadata_bytes +=
+            entry_point_.capacity() * sizeof(typename entry_point_type::value_type);
+        metadata_bytes += translator_.get_memory_usage();
+        usage.metadata_bytes = metadata_bytes;
+        return usage;
+    }
 
     /// @brief Get the max candidate pool size used while mutating the graph.
     size_t get_max_candidates() const { return max_candidates_; }
@@ -422,18 +656,42 @@ class MutableVamanaIndex {
         requires(std::tuple_size_v<Dims> == 2)
     void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
         // N.B.: lib::narrow_cast should be valid because the origin of the IDs is internal.
+        constexpr size_t invalid_id =
+            type_traits::sentinel_v<Neighbor<size_t>, std::less<>>.id();
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{getsize<0>(ids)},
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
                     for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
+                        // Skip the invalid-neighbor marker padding a short row.
+                        if (ids.at(i, j) == invalid_id) {
+                            continue;
+                        }
                         auto internal = lib::narrow_cast<Idx>(ids.at(i, j));
                         ids.at(i, j) = translate_internal_id(internal);
                     }
                 }
             }
         );
+    }
+
+    ///
+    /// @brief Rename external ID `old_id` to `new_id`, keeping the same stored vector
+    /// data and adjacency list.
+    ///
+    /// @param old_id The existing external ID to rename.
+    /// @param new_id The external ID to assign. Must not already exist.
+    ///
+    /// Requires that `old_id` exists in the index and `new_id` does not; throws
+    /// otherwise, leaving the index unmodified. Unlike `delete_entries` followed by
+    /// `add_points`, this is a pure bookkeeping operation on the ID translation table --
+    /// it does not touch the underlying dataset or graph.
+    ///
+    /// @see has_id, delete_entries
+    ///
+    void replace_external_id(size_t old_id, size_t new_id) {
+        translator_.remap_external_id(old_id, new_id);
     }
 
     ///
@@ -492,10 +750,14 @@ class MutableVamanaIndex {
             scratch.scratch,
             query,
             greedy_search_closure(scratch.prefetch_parameters, cancel),
-            *this
+            *this,
+            cancel
         );
     }
 
+    // If ``cancel`` returns ``true``, ``results`` holds the (external) neighbors found so
+    // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``. A search
+    // reaching fewer points than requested pads its row the same way.
     template <typename I, data::ImmutableMemoryDataset Queries>
     void search(
         QueryResultView<I> results,
@@ -508,16 +770,17 @@ class MutableVamanaIndex {
             threads::StaticPartition{queries.size()},
             [&](const auto is, uint64_t SVS_UNUSED(tid)) {
                 size_t num_neighbors = results.n_neighbors();
-                auto buffer =
-                    search_buffer_type{sp.buffer_config_, distance::comparator(distance_)};
+                auto buffer = search_buffer_type{
+                    // Legalize search buffer for this search.
+                    sp.buffer_config_.get_total_capacity() < num_neighbors
+                        ? SearchBufferConfig{num_neighbors}
+                        : sp.buffer_config_,
+                    distance::comparator(distance_),
+                    sp.search_buffer_visited_set_};
 
                 auto prefetch_parameters = GreedySearchPrefetchParameters{
                     sp.prefetch_lookahead_, sp.prefetch_step_};
 
-                // Legalize search buffer for this search.
-                if (buffer.target_capacity() < num_neighbors) {
-                    buffer.change_maxsize(num_neighbors);
-                }
                 auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
 
                 extensions::per_thread_batch_search(
@@ -534,13 +797,10 @@ class MutableVamanaIndex {
             }
         );
 
-        // Check if request to cancel the search
-        if (cancel()) {
-            return;
-        }
-
         // After the search procedure, the indices in `results` are internal.
         // Perform one more pass to convert these to external ids.
+        // This also runs when the search was cancelled so that the partial results are
+        // external; slots holding the invalid-neighbor marker are left untouched.
         translate_to_external(results.indices());
     }
 
@@ -766,20 +1026,10 @@ class MutableVamanaIndex {
         return entry_point_[0];
     }
 
-    ///
-    /// @brief Return all the non-missing internal IDs.
-    ///
-    /// This includes both valid and soft-deleted entries.
-    ///
-    std::vector<Idx> nonmissing_indices() const {
-        auto indices = std::vector<Idx>();
-        indices.reserve(size());
-        for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
-            if (!is_deleted(i)) {
-                indices.push_back(i);
-            }
-        }
-        return indices;
+    /// @brief Check if the index has been consolidated - no `Deleted` entries remain.
+    bool is_consolidated() const {
+        return std::find(status_.begin(), status_.end(), SlotMetadata::Deleted) ==
+               status_.end();
     }
 
     ///
@@ -794,7 +1044,18 @@ class MutableVamanaIndex {
         //
         // In the returned data structure, an entry `j` at index `i` means that the
         // data at index `j` is to be moved to index `i`.
-        auto new_to_old_id_map = nonmissing_indices();
+        // Collect all the non-missing internal IDs.
+        std::vector<Idx> new_to_old_id_map{};
+        new_to_old_id_map.reserve(size());
+        for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
+            if (status_[i] == SlotMetadata::Deleted) {
+                // specificly throw logic_error to indicate wrong API usage
+                throw std::logic_error("Index have to be consolidated before compaction.");
+            }
+            if (status_[i] == SlotMetadata::Valid) {
+                new_to_old_id_map.push_back(i);
+            }
+        }
 
         // Construct an associative data structure to facilitate graph adjacency list
         // remapping.
@@ -1006,58 +1267,12 @@ class MutableVamanaIndex {
         const std::filesystem::path& graph_directory,
         const std::filesystem::path& data_directory
     ) {
-        // Post-consolidation, all entries should be "valid".
-        // Therefore, we don't need to save the slot metadata.
-        consolidate();
-        compact();
-
-        // Save auxiliary data structures.
-        lib::save_to_disk(
-            lib::SaveOverride([&](const lib::SaveContext& ctx) {
-                // Save the construction parameters.
-                return lib::SaveTable(
-                    "vamana_dynamic_auxiliary_parameters",
-                    save_version,
-                    {
-                        {"name", lib::save(name())},
-                        {"parameters", lib::save(parameters(), ctx)},
-                        {"translation", lib::save(translator_, ctx)},
-                    }
-                );
-            }),
-            config_directory
+        vamana::detail::save_dynamic_index(
+            *this, config_directory, graph_directory, data_directory
         );
-
-        // Save the dataset.
-        lib::save_to_disk(data_, data_directory);
-        // Save the graph.
-        lib::save_to_disk(graph_, graph_directory);
     }
 
-    void save(std::ostream& os) {
-        // Post-consolidation, all entries should be "valid".
-        // Therefore, we don't need to save the slot metadata.
-        consolidate();
-        compact();
-
-        lib::begin_serialization(os);
-        auto save_table = lib::SaveTable(
-            "vamana_dynamic_auxiliary_parameters",
-            save_version,
-            {
-                {"name", lib::save(name())},
-                {"parameters", lib::save(parameters())},
-                {"translation", lib::detail::exit_hook(translator_.metadata())},
-            }
-        );
-        lib::save_to_stream(save_table, os);
-        translator_.save(os);
-
-        // Save the dataset.
-        lib::save_to_stream(data_, os);
-        // Save the graph.
-        lib::save_to_stream(graph_, os);
-    }
+    void save(std::ostream& os) { vamana::detail::save_dynamic_index(*this, os); }
 
     /////
     ///// Calibrate
@@ -1080,32 +1295,14 @@ class MutableVamanaIndex {
         double target_recall,
         const CalibrationParameters& calibration_parameters = {}
     ) {
-        // Preallocate the destination for search.
-        // Further, reference the search lambda in the recall lambda.
-        auto results = svs::QueryResult<size_t>{queries.size(), num_neighbors};
-
-        auto do_search = [&](const search_parameters_type& p) {
-            this->search(results.view(), queries, p);
-        };
-
-        auto compute_recall = [&](const search_parameters_type& p) {
-            // Calling `do_search` will mutate `results`.
-            do_search(p);
-            return svs::k_recall_at_n(results, groundtruth, num_neighbors, num_neighbors);
-        };
-
-        auto p = vamana::calibrate(
-            calibration_parameters,
+        return vamana::detail::calibrate_dynamic_index(
             *this,
+            queries,
+            groundtruth,
             num_neighbors,
             target_recall,
-            compute_recall,
-            do_search,
-            logger_
+            calibration_parameters
         );
-
-        set_search_parameters(p);
-        return p;
     }
 
     /// @brief Reconstruct vectors.
@@ -1178,6 +1375,8 @@ class MutableVamanaIndex {
 
     const Data& view_data() const { return data_; }
     const Graph& view_graph() const { return graph_; }
+    const std::vector<SlotMetadata>& view_status() const { return status_; }
+    const IDTranslator& view_translator() const { return translator_; }
 
     ///
     /// @brief Verify the invariants of this data structure.
@@ -1336,14 +1535,14 @@ MutableVamanaIndex(
 ) -> MutableVamanaIndex<graphs::SimpleBlockedGraph<uint32_t>, Data, Dist>;
 namespace detail {
 
-struct VamanaStateLoader {
+template <typename Metadata> struct VamanaStateLoader {
     ///// Loading
     static bool
     check_load_compatibility(std::string_view schema, const lib::Version& version) {
         // We provide the option to load from a static index.
         return VamanaIndexParameters::check_load_compatibility(schema, version) ||
                (schema == "vamana_dynamic_auxiliary_parameters" &&
-                version == lib::Version(0, 0, 0));
+                (version == lib::Version(0, 0, 0) || version == lib::Version(0, 0, 1)));
     }
 
     // Provide a compatibility path for loading static datasets.
@@ -1352,30 +1551,99 @@ struct VamanaStateLoader {
         if (debug_load_from_static) {
             return VamanaStateLoader{
                 lib::load<VamanaIndexParameters>(table),
-                IDTranslator::Identity(assume_datasize)};
+                IDTranslator::Identity(assume_datasize),
+                std::vector<Metadata>(assume_datasize, Metadata::Valid)};
+        }
+
+        auto status = std::vector<Metadata>(assume_datasize, Metadata::Valid);
+        if (table.version() == lib::Version(0, 0, 1)) {
+            std::vector<uint8_t> raw =
+                lib::load_at<lib::BinaryBlobLoader<uint8_t>>(table, "status");
+            status.resize(raw.size());
+            std::transform(raw.begin(), raw.end(), status.begin(), [](uint8_t s) {
+                return static_cast<Metadata>(s);
+            });
         }
 
         return VamanaStateLoader{
             SVS_LOAD_MEMBER_AT_(table, parameters),
             svs::lib::load_at<IDTranslator>(table, "translation"),
+            std::move(status),
         };
     }
 
     ///// Members
     VamanaIndexParameters parameters_;
     IDTranslator translator_;
+    std::vector<Metadata> status_;
 };
 
+template <typename Metadata, typename ConfigProto>
+VamanaStateLoader<Metadata> auto_load_state(
+    ConfigProto&& config_proto,
+    [[maybe_unused]] bool debug_load_from_static,
+    [[maybe_unused]] size_t assume_datasize
+) {
+    if constexpr (std::is_convertible_v<ConfigProto, std::filesystem::path>) {
+        return lib::load_from_disk<VamanaStateLoader<Metadata>>(
+            std::filesystem::path(std::forward<ConfigProto>(config_proto)),
+            debug_load_from_static,
+            assume_datasize
+        );
+    } else {
+        return svs::detail::dispatch_load(std::forward<ConfigProto>(config_proto));
+    }
+}
 } // namespace detail
+
+// Build
+template <
+    typename DataProto,
+    typename Distance,
+    typename ExternalIdsProto,
+    typename ThreadPoolProto,
+    typename GraphAllocator = data::Blocked<HugepageAllocator<uint32_t>>>
+auto auto_dynamic_build(
+    const VamanaBuildParameters& parameters,
+    DataProto&& data_proto,
+    ExternalIdsProto&& external_ids_proto,
+    Distance distance,
+    ThreadPoolProto threadpool_proto,
+    const GraphAllocator& graph_allocator = {},
+    svs::logging::logger_ptr logger = svs::logging::get()
+) {
+    auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
+    auto data = svs::detail::dispatch_load(SVS_FWD(data_proto), threadpool);
+    auto external_ids = svs::detail::dispatch_load(SVS_FWD(external_ids_proto), threadpool);
+    auto entry_point = extensions::compute_entry_point(data, threadpool);
+
+    // Perform graph construction.
+    auto verified_parameters = parameters;
+    verify_and_set_default_index_parameters(verified_parameters, distance);
+
+    auto graph =
+        default_graph(data.size(), verified_parameters.graph_max_degree, graph_allocator);
+    using Idx = typename decltype(graph)::index_type;
+    return MutableVamanaIndex{
+        verified_parameters,
+        std::move(graph),
+        std::move(data),
+        lib::narrow<Idx>(entry_point),
+        std::move(distance),
+        std::move(external_ids),
+        std::move(threadpool),
+        std::move(logger)};
+}
 
 // Assembly
 template <
+    typename ConfigProto,
     typename GraphLoader,
     typename DataLoader,
     typename Distance,
     typename ThreadPoolProto>
 auto auto_dynamic_assemble(
-    const std::filesystem::path& config_path,
+    ConfigProto&& config_proto,
     GraphLoader&& graph_loader,
     DataLoader&& data_loader,
     Distance distance,
@@ -1426,22 +1694,43 @@ auto auto_dynamic_assemble(
     //     }
     // }};
     // auto [parameters, translator] = lib::load_from_disk(reloader, config_path);
-    auto [parameters, translator] = lib::load_from_disk<detail::VamanaStateLoader>(
-        config_path, debug_load_from_static, datasize
+    auto [parameters, translator, status] = detail::auto_load_state<SlotMetadata>(
+        std::forward<ConfigProto>(config_proto), debug_load_from_static, datasize
     );
 
-    // Make sure that the translator covers all the IDs in the graph and data.
-    auto translator_size = translator.size();
-    if (translator_size != datasize) {
+    if (status.size() != datasize) {
         throw ANNEXCEPTION(
-            "Translator has {} IDs but should have {}", translator_size, datasize
+            "Status has {} entries but should have {}", status.size(), datasize
         );
     }
 
-    for (size_t i = 0; i < datasize; ++i) {
-        if (!translator.has_internal(i)) {
-            throw ANNEXCEPTION("Translator is missing internal id {}", i);
+    // A file saved by the concurrent index can still contain deleted IDs. The dynamic
+    // index checks IDs only in the translator (has_id), so remove them.
+    auto to_drop = std::vector<size_t>();
+    for (auto pair : translator) {
+        if (pair.second < datasize && status[pair.second] == SlotMetadata::Deleted) {
+            to_drop.push_back(pair.second);
         }
+    }
+    translator.delete_internal(to_drop, false);
+
+    // The translator must cover exactly the valid slots; copied state may contain
+    // deleted or empty slots.
+    size_t num_valid = 0;
+    for (size_t i = 0; i < datasize; ++i) {
+        if (status[i] == SlotMetadata::Valid) {
+            ++num_valid;
+            if (!translator.has_internal(i)) {
+                throw ANNEXCEPTION("Translator is missing internal id {}", i);
+            }
+        }
+    }
+
+    auto translator_size = translator.size();
+    if (translator_size != num_valid) {
+        throw ANNEXCEPTION(
+            "Translator has {} IDs but should have {}", translator_size, num_valid
+        );
     }
 
     // At this point, we should be completely validated.
@@ -1451,6 +1740,7 @@ auto auto_dynamic_assemble(
         std::move(data),
         std::move(graph),
         std::move(distance),
+        std::move(status),
         std::move(translator),
         std::move(threadpool),
         std::move(logger)};
@@ -1473,6 +1763,7 @@ auto auto_dynamic_assemble(
     // Read the combined TOML (parameters + translation)
     // and the translator binary data.
     auto table = lib::detail::read_metadata(is);
+    auto version = table.template cast<toml::table>().version();
 
     auto parameters = lib::load<VamanaIndexParameters>(
         table.template cast<toml::table>().at("parameters").template cast<toml::table>()
@@ -1482,6 +1773,13 @@ auto auto_dynamic_assemble(
         table.template cast<toml::table>().at("translation").template cast<toml::table>();
 
     auto translator = IDTranslator::load(translation, is);
+
+    auto status = std::vector<SlotMetadata>();
+    if (version == lib::Version(0, 0, 1)) {
+        status.resize(lib::load_at<size_t>(table.template cast<toml::table>(), "num_status")
+        );
+        lib::read_binary(is, status);
+    }
 
     auto data = data_loader();
     auto graph = graph_loader();
@@ -1494,10 +1792,26 @@ auto auto_dynamic_assemble(
         );
     }
 
+    if (version != lib::Version(0, 0, 1)) {
+        status.assign(datasize, SlotMetadata::Valid);
+    }
+
+    // A file saved by the concurrent index can still contain deleted IDs. The dynamic
+    // index checks IDs only in the translator (has_id), so remove them.
+    auto to_drop = std::vector<size_t>();
+    for (auto pair : translator) {
+        if (pair.second < status.size() && status[pair.second] == SlotMetadata::Deleted) {
+            to_drop.push_back(pair.second);
+        }
+    }
+    translator.delete_internal(to_drop, false);
+
+    auto num_valid =
+        static_cast<size_t>(std::count(status.begin(), status.end(), SlotMetadata::Valid));
     auto translator_size = translator.size();
-    if (translator_size != datasize) {
+    if (translator_size != num_valid) {
         throw ANNEXCEPTION(
-            "Translator has {} IDs but should have {}", translator_size, datasize
+            "Translator has {} IDs but should have {}", translator_size, num_valid
         );
     }
 
@@ -1507,6 +1821,7 @@ auto auto_dynamic_assemble(
         std::move(data),
         std::move(graph),
         std::move(distance),
+        std::move(status),
         std::move(translator),
         std::move(threadpool),
         std::move(logger)};

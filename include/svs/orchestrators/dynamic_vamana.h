@@ -53,6 +53,9 @@ class DynamicVamanaInterface : public VamanaInterface {
 
     // Non-templated virtual method for distance calculation
     virtual double get_distance(size_t id, const AnonymousArray<1>& query) const = 0;
+
+    // Check if the index has been consolidated - no `Deleted` entries remain.
+    virtual bool is_consolidated() const = 0;
 };
 
 template <lib::TypeList QueryTypes, typename Impl>
@@ -103,6 +106,9 @@ class DynamicVamanaImpl : public VamanaImpl<QueryTypes, Impl, DynamicVamanaInter
             }
         );
     }
+
+    // Check if the index has been consolidated - no `Deleted` entries remain.
+    bool is_consolidated() const override { return impl().is_consolidated(); }
 };
 
 // Forward Declaractions.
@@ -119,6 +125,9 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     using base_type = manager::IndexManager<DynamicVamanaInterface>;
     using VamanaSearchParameters = index::vamana::VamanaSearchParameters;
 
+    /// @private
+    struct BuildTag {};
+    /// @private
     struct AssembleTag {};
 
     ///
@@ -148,6 +157,10 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     /// @brief Set the search window size used to process queries.
     ///
     /// @param search_window_size The new search window size.
+    ///
+    /// If the search window size is less than the number of neighbors requested in a
+    /// search, it is temporarily set to the number of neighbors for that search. The stored
+    /// value is not changed.
     ///
     DynamicVamana& set_search_window_size(size_t search_window_size) {
         auto parameters = get_search_parameters();
@@ -197,6 +210,11 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
 
     /// @copydoc svs::index::vamana::MutableVamanaIndex::get_graph_max_degree
     size_t get_graph_max_degree() const { return impl_->get_graph_max_degree(); }
+
+    /// @copydoc svs::index::vamana::MutableVamanaIndex::get_memory_breakdown
+    svs::index::vamana::MemoryBreakdown get_memory_breakdown() const {
+        return impl_->get_memory_breakdown();
+    }
 
     /// @copydoc svs::index::vamana::MutableVamanaIndex::set_construction_window_size
     size_t get_construction_window_size() const {
@@ -271,6 +289,7 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     /// @tparam DataLoader   A data loader or dataset type.
     /// @tparam Distance     Distance functor or ``svs::DistanceType`` enum.
     /// @tparam ThreadPoolProto  Thread pool type or size_t).
+    /// @tparam GraphAllocator The type of allocator used for the graph.
     ///
     /// @param parameters Build parameters controlling graph construction.
     /// @param data_loader Loader (or dataset) from which to obtain the data.
@@ -278,18 +297,24 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     /// ``data.size()``.
     /// @param distance Distance functor or enum.
     /// @param threadpool_proto Thread pool or number of threads to use.
+    /// @param graph_allocator Allocator instance to use for the graph.
+    /// @param logger The logger to use for this index. Defaults to the global SVS logger
+    ///     (``svs::logging::get()``).
     ///
     template <
         manager::QueryTypeDefinition QueryTypes,
         typename DataLoader,
         typename Distance,
-        typename ThreadPoolProto>
+        typename ThreadPoolProto,
+        typename GraphAllocator = data::Blocked<HugepageAllocator<uint32_t>>>
     static DynamicVamana build(
         const index::vamana::VamanaBuildParameters& parameters,
         DataLoader&& data_loader,
         std::span<const size_t> ids,
         Distance distance,
-        ThreadPoolProto threadpool_proto
+        ThreadPoolProto threadpool_proto,
+        const GraphAllocator& graph_allocator = {},
+        svs::logging::logger_ptr logger = svs::logging::get()
     ) {
         auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
         auto data =
@@ -299,66 +324,121 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
             auto dispatcher = DistanceDispatcher(distance);
             return dispatcher([&](auto distance_function) {
                 return make_dynamic_vamana<manager::as_typelist<QueryTypes>>(
+                    BuildTag{},
                     parameters,
                     std::move(data),
                     ids,
                     std::move(distance_function),
-                    std::move(threadpool)
+                    std::move(threadpool),
+                    graph_allocator,
+                    std::move(logger)
                 );
             });
         } else {
             return make_dynamic_vamana<manager::as_typelist<QueryTypes>>(
-                parameters, std::move(data), ids, std::move(distance), std::move(threadpool)
+                BuildTag{},
+                parameters,
+                std::move(data),
+                ids,
+                std::move(distance),
+                std::move(threadpool),
+                graph_allocator,
+                std::move(logger)
             );
         }
     }
 
     // Assembly
+    ///
+    /// @brief Load a DynamicVamana index from a previously saved index.
+    ///
+    /// @param config_path Path to the directory where the index configuration was saved.
+    /// @param graph_loader The loader for the graph to use.
+    /// @param data_loader An acceptable data loader or dataset.
+    /// @param distance Distance functor or ``svs::DistanceType`` enum.
+    /// @param threadpool_proto Thread pool or number of threads to use.
+    /// @param logger The logger to use for this index. Defaults to the global SVS logger
+    ///     (``svs::logging::get()``).
+    /// @param debug_load_from_static Internal/unstable: load files produced by the static
+    ///     index using an identity ID translation.
+    ///
     template <
         manager::QueryTypeDefinition QueryTypes,
+        typename ConfigProto,
         typename GraphLoader,
         typename DataLoader,
         typename Distance,
         typename ThreadPoolProto>
+        requires(!std::is_base_of_v<std::istream, std::remove_cvref_t<ConfigProto>> && !is_stream_loader_v<std::decay_t<GraphLoader>> && !is_stream_loader_v<std::decay_t<DataLoader>>)
     static DynamicVamana assemble(
-        const std::filesystem::path& config_path,
+        ConfigProto&& config_proto,
         GraphLoader&& graph_loader,
         DataLoader&& data_loader,
         const Distance& distance,
         ThreadPoolProto threadpool_proto,
+        svs::logging::logger_ptr logger = svs::logging::get(),
         bool debug_load_from_static = false
     ) {
         return DynamicVamana(
             AssembleTag(),
             manager::as_typelist<QueryTypes>(),
             index::vamana::auto_dynamic_assemble(
-                config_path,
+                std::forward<ConfigProto>(config_proto),
                 std::forward<GraphLoader>(graph_loader),
                 std::forward<DataLoader>(data_loader),
                 distance,
                 threads::as_threadpool(std::move(threadpool_proto)),
-                debug_load_from_static
+                debug_load_from_static,
+                std::move(logger)
             )
         );
     }
 
     // Assembly from stream
+    ///
+    /// @brief Assemble a DynamicVamana index from a serialized stream.
+    ///
+    /// Accepts either the native stream format or a directory archive packed into the
+    /// stream.
+    ///
+    /// @tparam QueryTypes   The set of query element types supported by the resulting
+    /// index.
+    /// @tparam GraphLoader  A ``StreamLoader`` for the graph.
+    /// @tparam DataLoader   A ``StreamLoader`` for the dataset.
+    /// @tparam Distance     Distance functor or ``svs::DistanceType`` enum.
+    /// @tparam ThreadPoolProto  Thread pool type or size_t.
+    ///
+    /// @param stream Stream containing the serialized index.
+    /// @param graph_loader The ``StreamLoader`` for the graph to use.
+    /// @param data_loader The ``StreamLoader`` for the data to use.
+    /// @param distance Distance functor or ``svs::DistanceType`` enum.
+    /// @param threadpool_proto Thread pool or number of threads to use.
+    /// @param logger The logger to use for this index. Defaults to the global SVS logger
+    ///     (``svs::logging::get()``).
+    /// @param debug_load_from_static Internal/unstable: load files produced by the static
+    ///     index using an identity ID translation.
+    ///
     template <
         manager::QueryTypeDefinition QueryTypes,
-        typename Data,
+        typename GraphLoader,
+        typename DataLoader,
         typename Distance,
-        typename ThreadPoolProto,
-        typename... DataLoaderArgs>
+        typename ThreadPoolProto>
+        requires(is_stream_loader_v<GraphLoader> && is_stream_loader_v<DataLoader>)
     static DynamicVamana assemble(
         std::istream& stream,
+        const GraphLoader& graph_loader,
+        const DataLoader& data_loader,
         const Distance& distance,
         ThreadPoolProto threadpool_proto,
-        DataLoaderArgs&&... data_args
+        svs::logging::logger_ptr logger = svs::logging::get(),
+        bool debug_load_from_static = false
     ) {
+        using Graph = typename GraphLoader::return_type;
+        using Data = typename DataLoader::return_type;
         auto deserializer = svs::lib::detail::Deserializer::build(stream);
         if (deserializer.is_native()) {
             auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
-            using GraphType = svs::GraphLoader<>::return_type;
             if constexpr (std::is_same_v<std::decay_t<Distance>, DistanceType>) {
                 auto dispatcher = DistanceDispatcher(distance);
                 return dispatcher([&](auto distance_function) {
@@ -366,15 +446,13 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
                         index::vamana::auto_dynamic_assemble(
                             stream,
                             // lazy graph loader
-                            [&]() -> GraphType { return GraphType::load(stream); },
+                            [&]() -> Graph { return graph_loader.load(stream); },
                             // lazy data loader
-                            [&]() -> Data {
-                                return lib::load_from_stream<Data>(
-                                    stream, SVS_FWD(data_args)...
-                                );
-                            },
+                            [&]() -> Data { return data_loader.load(stream); },
                             distance_function,
-                            std::move(threadpool)
+                            std::move(threadpool),
+                            debug_load_from_static,
+                            logger
                         )
                     );
                 });
@@ -383,15 +461,13 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
                     index::vamana::auto_dynamic_assemble(
                         stream,
                         // lazy graph loader
-                        [&]() -> GraphType { return GraphType::load(stream); },
+                        [&]() -> Graph { return graph_loader.load(stream); },
                         // lazy data loader
-                        [&]() -> Data {
-                            return lib::load_from_stream<Data>(
-                                stream, SVS_FWD(data_args)...
-                            );
-                        },
+                        [&]() -> Data { return data_loader.load(stream); },
                         distance,
-                        std::move(threadpool)
+                        std::move(threadpool),
+                        debug_load_from_static,
+                        logger
                     )
                 );
             }
@@ -419,13 +495,53 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
 
             return assemble<QueryTypes>(
                 config_path,
-                svs::GraphLoader{graph_path},
-                lib::load_from_disk<Data>(data_path, SVS_FWD(data_args)...),
+                SVS_LAZY(graph_loader.load(graph_path)),
+                data_loader.load(data_path),
                 distance,
                 threads::as_threadpool(std::move(threadpool_proto)),
-                false
+                logger,
+                debug_load_from_static
             );
         }
+    }
+
+    // Assembly from stream wrapper
+    ///
+    /// @brief Assemble a DynamicVamana index from a serialized stream.
+    ///
+    /// @tparam QueryTypes   The set of query element types supported by the resulting
+    /// index.
+    /// @tparam Data         The dataset type to load.
+    /// @tparam Distance     Distance functor or ``svs::DistanceType`` enum.
+    /// @tparam ThreadPoolProto  Thread pool type or size_t.
+    /// @tparam DataLoaderArgs  Types of extra arguments forwarded to the data loader
+    /// (e.g. an allocator).
+    ///
+    /// @param stream Stream containing the serialized index.
+    /// @param distance Distance functor or enum.
+    /// @param threadpool_proto Thread pool or number of threads to use.
+    /// @param data_args Extra arguments forwarded to the data loader (e.g. an allocator).
+    ///
+    template <
+        manager::QueryTypeDefinition QueryTypes,
+        typename Data,
+        typename Distance,
+        typename ThreadPoolProto,
+        typename... DataLoaderArgs>
+    static DynamicVamana assemble(
+        std::istream& stream,
+        const Distance& distance,
+        ThreadPoolProto threadpool_proto,
+        DataLoaderArgs&&... data_args
+    ) {
+        using GraphType = svs::GraphLoader<>::return_type;
+        return assemble<QueryTypes>(
+            stream,
+            StreamLoader<GraphType>{},
+            make_stream_loader<Data>(SVS_FWD(data_args)...),
+            distance,
+            std::move(threadpool_proto)
+        );
     }
 
     /// @copydoc svs::Vamana::batch_iterator
@@ -490,6 +606,13 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
         AnonymousArray<1> query_array{query.data(), query.size()};
         return impl_->get_distance(id, query_array);
     }
+
+    svs::index::vamana::VamanaIndexParameters parameters() const {
+        return impl_->parameters();
+    }
+
+    /// @brief Check if the index has been consolidated - no `Deleted` entries remain.
+    bool is_consolidated() const { return impl_->is_consolidated(); }
 };
 
 ///
@@ -501,6 +624,13 @@ DynamicVamana make_dynamic_vamana(Args&&... args) {
     using Impl = decltype(index::vamana::MutableVamanaIndex{std::forward<Args>(args)...});
     return DynamicVamana{
         std::make_unique<DynamicVamanaImpl<QueryTypes, Impl>>(std::forward<Args>(args)...)};
+}
+
+template <lib::TypeList QueryTypes, typename... Args>
+DynamicVamana make_dynamic_vamana(DynamicVamana::BuildTag SVS_UNUSED(tag), Args&&... args) {
+    return make_dynamic_vamana<QueryTypes>(
+        index::vamana::auto_dynamic_build(std::forward<Args>(args)...)
+    );
 }
 
 } // namespace svs

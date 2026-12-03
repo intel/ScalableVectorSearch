@@ -65,7 +65,25 @@ class DynamicVamanaIndexImpl {
         }
     }
 
+    virtual ~DynamicVamanaIndexImpl() = default;
+
     size_t size() const { return impl_ ? impl_->size() : 0; }
+
+    size_t get_memory_usage() const {
+        return impl_ ? impl_->get_memory_breakdown().total() : 0;
+    }
+
+    void get_memory_breakdown(MemoryBreakdown& out) const {
+        if (!impl_) {
+            out = MemoryBreakdown{};
+            return;
+        }
+
+        auto breakdown = impl_->get_memory_breakdown();
+        out.graph_bytes = breakdown.graph_bytes;
+        out.data_bytes = breakdown.data_bytes;
+        out.metadata_bytes = breakdown.metadata_bytes;
+    }
 
     size_t blocksize_bytes() const { return 1u << dynamic_index_params_.blocksize_exp; }
 
@@ -344,6 +362,21 @@ class DynamicVamanaIndexImpl {
         return remove(ids_to_delete);
     }
 
+    double get_distance(size_t id, std::span<const float> query) const {
+        if (!impl_) {
+            throw StatusException{ErrorCode::NOT_INITIALIZED, "Index not initialized"};
+        }
+        return impl_->get_distance(id, query);
+    }
+
+    void reconstruct_at(svs::data::SimpleDataView<float> dst, std::span<const size_t> ids) {
+        if (!impl_) {
+            throw StatusException{ErrorCode::NOT_INITIALIZED, "Index not initialized"};
+        }
+        std::vector<uint64_t> id_vec(ids.begin(), ids.end());
+        impl_->reconstruct_at(dst, std::span<const uint64_t>{id_vec});
+    }
+
     void reset() {
         impl_.reset();
         ntotal_soft_deleted = 0;
@@ -512,18 +545,20 @@ class DynamicVamanaIndexImpl {
             );
         } else {
             using storage_type = storage::StorageType_t<Kind, Alloc>;
+            using graph_type =
+                svs::graphs::SimpleGraph<uint32_t, svs::HugepageAllocator<uint32_t>>;
             auto threadpool = default_threadpool();
 
             svs::DistanceDispatcher distance_dispatcher(to_svs_distance(metric));
 
             return distance_dispatcher([&](auto&& distance) {
-                return new svs::DynamicVamana(
-                    svs::DynamicVamana::assemble<float, storage_type>(
-                        stream,
-                        std::forward<decltype(distance)>(distance),
-                        std::move(threadpool)
-                    )
-                );
+                return new svs::DynamicVamana(svs::DynamicVamana::assemble<float>(
+                    stream,
+                    svs::StreamLoader<graph_type>{},
+                    svs::StreamLoader<storage_type>{},
+                    std::forward<decltype(distance)>(distance),
+                    std::move(threadpool)
+                ));
             });
         }
     }

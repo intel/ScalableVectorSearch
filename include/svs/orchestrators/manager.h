@@ -72,8 +72,10 @@ template <typename IFace> class ManagerInterface : public IFace {
     virtual search_parameters_type get_search_parameters() const = 0;
     virtual void set_search_parameters(const search_parameters_type&) = 0;
 
-    // Cancel callback is not thread safe and can be called multiple times
-    // Cancel does not return the partial results
+    // Cancel callback must be thread-safe and can be called multiple times
+    // Vamana: a row with fewer than k valid neighbors (cancelled or not) is padded with the
+    // invalid-neighbor marker (see VamanaIndex::search). Other index types: contents of
+    // `results` are unspecified after a cancel.
     // Cancel is not templated as this is a pure virtual function
     virtual void search(
         svs::QueryResultView<size_t> results,
@@ -102,6 +104,8 @@ template <typename IFace> class ManagerInterface : public IFace {
 
     virtual ~ManagerInterface() = default;
 };
+
+template <typename IFace> class IndexManager;
 
 ///
 /// The base implementation for types meant to implement polymorphic Manager interface.
@@ -190,6 +194,7 @@ class ManagerImpl : public ManagerInterface<IFace> {
     const Impl& impl() const { return implementation_; }
 
   private:
+    friend class IndexManager<IFace>;
     Impl implementation_;
 };
 
@@ -277,6 +282,17 @@ template <typename IFace> class IndexManager {
     ///
     threads::ThreadPoolHandle& get_threadpool_handle() {
         return impl_->get_threadpool_handle();
+    }
+
+    template <lib::TypeList QueryTypes, typename Impl> Impl* get_typed_impl() {
+        auto typed_impl = dynamic_cast<ManagerImpl<QueryTypes, Impl, IFace>*>(impl_.get());
+        return typed_impl != nullptr ? &typed_impl->impl() : nullptr;
+    }
+
+    template <lib::TypeList QueryTypes, typename Impl> const Impl* get_typed_impl() const {
+        auto typed_impl =
+            dynamic_cast<const ManagerImpl<QueryTypes, Impl, IFace>*>(impl_.get());
+        return typed_impl != nullptr ? &typed_impl->impl() : nullptr;
     }
 
     // The implementation is `protected` instead of private because derived classes

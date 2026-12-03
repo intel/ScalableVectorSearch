@@ -270,6 +270,7 @@ class MultiMutableVamanaIndex {
             std::move(data),
             std::move(graph),
             distance_,
+            std::vector<SlotMetadata>(data.size(), SlotMetadata::Valid),
             remapped_translator,
             std::move(threadpool),
             std::move(logger)
@@ -313,6 +314,7 @@ class MultiMutableVamanaIndex {
             std::move(data),
             std::move(graph),
             distance_,
+            std::vector<SlotMetadata>(data.size(), SlotMetadata::Valid),
             remapped_translator,
             std::move(threadpool),
             std::move(logger)
@@ -392,6 +394,37 @@ class MultiMutableVamanaIndex {
         }
         index_->delete_entries(deletes);
         return deletes.size();
+    }
+
+    ///
+    /// @brief Rename label `old_label` to `new_label`, keeping every vector already
+    /// grouped under `old_label` -- and its placement in the parent index -- unchanged.
+    ///
+    /// @param old_label The existing label to rename.
+    /// @param new_label The label to assign. Must not already exist.
+    ///
+    /// Requires that `old_label` exists in the index and `new_label` does not; throws
+    /// otherwise, leaving the index unmodified. Pure bookkeeping on the label maps --
+    /// unlike `delete_entries` followed by `add_points`, it does not touch the
+    /// underlying dataset, graph, or per-vector external ids.
+    ///
+    /// @see has_id, delete_entries
+    ///
+    void replace_external_id(label_type old_label, label_type new_label) {
+        auto it = label_to_external_.find(old_label);
+        if (it == label_to_external_.end()) {
+            throw ANNEXCEPTION("Index does not contain label {}!", old_label);
+        }
+        if (label_to_external_.find(new_label) != label_to_external_.end()) {
+            throw ANNEXCEPTION("Index already contains label {}!", new_label);
+        }
+
+        auto externals = std::move(it->second);
+        label_to_external_.erase(it);
+        for (const auto& ext : externals) {
+            external_to_label_.at(ext) = new_label;
+        }
+        label_to_external_.insert({new_label, std::move(externals)});
     }
 
     template <typename Query>
@@ -742,23 +775,24 @@ struct MultiVamanaStateLoader {
     IDTranslator translator_;
     std::vector<label_type> labels_;
 };
-} // namespace detail
 
 template <
+    typename StateLoader,
     typename GraphLoader,
     typename DataLoader,
     typename Distance,
-    typename ThreadPoolProto>
-auto auto_multi_dynamic_assemble(
+    typename ThreadPoolProto,
+    typename LoadMode,
+    typename Factory>
+auto assemble_multi_from_disk(
     const std::filesystem::path& config_path,
     GraphLoader&& graph_loader,
     DataLoader&& data_loader,
-    Distance distance,
-    ThreadPoolProto threadpool_proto,
-    /// This flag provides compatibility paths for directly loading dynamic vamana or static
-    /// vamana datasets.
-    MultiMutableVamanaLoad load_from = MultiMutableVamanaLoad::FROM_MULTI,
-    svs::logging::logger_ptr logger = svs::logging::get()
+    Distance& distance,
+    ThreadPoolProto& threadpool_proto,
+    LoadMode load_from,
+    svs::logging::logger_ptr& logger,
+    const Factory& make_index
 ) {
     // Load the dataset
     auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
@@ -776,28 +810,27 @@ auto auto_multi_dynamic_assemble(
         );
     }
     auto [parameters, translator, labels] =
-        lib::load_from_disk<detail::MultiVamanaStateLoader>(
-            config_path, load_from, datasize
-        );
+        lib::load_from_disk<StateLoader>(config_path, load_from, datasize);
 
     switch (load_from) {
-        case MultiMutableVamanaLoad::FROM_MULTI: {
+        case LoadMode::FROM_MULTI: {
             if (labels.size() != datasize) {
                 throw ANNEXCEPTION(
                     "Labels has {} IDs but should have {}", labels.size(), datasize
                 );
             }
-            return MultiMutableVamanaIndex{
+            return make_index(
                 parameters,
                 std::move(data),
                 std::move(graph),
                 std::move(distance),
                 labels,
                 std::move(threadpool),
-                std::move(logger)};
+                std::move(logger)
+            );
         }
-        case MultiMutableVamanaLoad::FROM_DYNAMIC:
-        case MultiMutableVamanaLoad::FROM_STATIC: {
+        case LoadMode::FROM_DYNAMIC:
+        case LoadMode::FROM_STATIC: {
             // Make sure that the translator covers all the IDs in the graph and data.
             auto translator_size = translator.size();
             if (translator_size != datasize) {
@@ -812,14 +845,15 @@ auto auto_multi_dynamic_assemble(
                 }
             }
 
-            return MultiMutableVamanaIndex{
+            return make_index(
                 parameters,
                 std::move(data),
                 std::move(graph),
                 std::move(distance),
                 std::move(translator),
                 std::move(threadpool),
-                std::move(logger)};
+                std::move(logger)
+            );
         }
         default:
             throw ANNEXCEPTION("Invalid multi vamana load type");
@@ -830,14 +864,16 @@ template <
     typename LazyGraphLoader,
     typename LazyDataLoader,
     typename Distance,
-    typename ThreadPoolProto>
-auto auto_multi_dynamic_assemble(
+    typename ThreadPoolProto,
+    typename Factory>
+auto assemble_multi_from_stream(
     std::istream& is,
-    LazyGraphLoader graph_loader,
-    LazyDataLoader data_loader,
-    Distance distance,
-    ThreadPoolProto threadpool_proto,
-    svs::logging::logger_ptr logger = svs::logging::get()
+    LazyGraphLoader& graph_loader,
+    LazyDataLoader& data_loader,
+    Distance& distance,
+    ThreadPoolProto& threadpool_proto,
+    svs::logging::logger_ptr& logger,
+    const Factory& make_index
 ) {
     using label_type = size_t;
 
@@ -870,14 +906,73 @@ auto auto_multi_dynamic_assemble(
     }
 
     auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
-    return MultiMutableVamanaIndex{
+    return make_index(
         parameters,
         std::move(data),
         std::move(graph),
         std::move(distance),
         labels,
         std::move(threadpool),
-        std::move(logger)};
+        std::move(logger)
+    );
+}
+
+} // namespace detail
+
+template <
+    typename GraphLoader,
+    typename DataLoader,
+    typename Distance,
+    typename ThreadPoolProto>
+auto auto_multi_dynamic_assemble(
+    const std::filesystem::path& config_path,
+    GraphLoader&& graph_loader,
+    DataLoader&& data_loader,
+    Distance distance,
+    ThreadPoolProto threadpool_proto,
+    /// This flag provides compatibility paths for directly loading dynamic vamana or static
+    /// vamana datasets.
+    MultiMutableVamanaLoad load_from = MultiMutableVamanaLoad::FROM_MULTI,
+    svs::logging::logger_ptr logger = svs::logging::get()
+) {
+    return detail::assemble_multi_from_disk<detail::MultiVamanaStateLoader>(
+        config_path,
+        SVS_FWD(graph_loader),
+        SVS_FWD(data_loader),
+        distance,
+        threadpool_proto,
+        load_from,
+        logger,
+        []<typename... Args>(Args&&... args) {
+            return MultiMutableVamanaIndex{SVS_FWD(args)...};
+        }
+    );
+}
+
+template <
+    typename LazyGraphLoader,
+    typename LazyDataLoader,
+    typename Distance,
+    typename ThreadPoolProto>
+auto auto_multi_dynamic_assemble(
+    std::istream& is,
+    LazyGraphLoader graph_loader,
+    LazyDataLoader data_loader,
+    Distance distance,
+    ThreadPoolProto threadpool_proto,
+    svs::logging::logger_ptr logger = svs::logging::get()
+) {
+    return detail::assemble_multi_from_stream(
+        is,
+        graph_loader,
+        data_loader,
+        distance,
+        threadpool_proto,
+        logger,
+        []<typename... Args>(Args&&... args) {
+            return MultiMutableVamanaIndex{SVS_FWD(args)...};
+        }
+    );
 }
 
 } // namespace svs::index::vamana
