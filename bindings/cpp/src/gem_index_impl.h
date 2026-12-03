@@ -48,6 +48,8 @@
 #include <optional>
 #include <ostream>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace svs {
@@ -94,7 +96,7 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        validate_build_inputs(dim, n_docs);
+        validate_build_inputs(dim, n_docs, build_params);
         auto build_start = std::chrono::steady_clock::now();
 
         auto offsets64 = make_offsets64(offsets, n_docs);
@@ -118,9 +120,8 @@ class GemIndexImpl {
         );
     }
 
-    // As above, but from a codebook already trained by GemTrainingData: no k-means runs,
-    // so quantize_timings' sample/train/normalize/coarse fields stay at their zero
-    // default and finish_build's train_s is correctly 0 for this path.
+    // As above, but the codebook is already trained, so train_s is 0. A positive
+    // codebook_refine_epochs is timed into quantize_timings.refine.
     GemIndexImpl(
         size_t dim,
         size_t n_docs,
@@ -134,15 +135,16 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        validate_build_inputs(dim, n_docs);
+        validate_build_inputs(dim, n_docs, build_params);
         auto build_start = std::chrono::steady_clock::now();
 
         auto offsets64 = make_offsets64(offsets, n_docs);
         auto token_view = make_token_view(tokens, offsets64, dim);
 
-        // Assign/ground-structure parameters only: num_centroids/seed are training
-        // knobs, meaningless once a codebook is already trained.
+        // Assign/ground-structure parameters, plus refine_epochs: num_centroids/seed are
+        // training knobs, meaningless once a codebook is already trained.
         svs::quantization::gem::CodebookParameters codebook_params{};
+        codebook_params.refine_epochs = build_params.codebook_refine_epochs;
 
         auto [quantized, quantize_timings] = svs::quantization::gem::quantize_timed(
             token_view, codebook, codebook_params, pool
@@ -395,17 +397,44 @@ class GemIndexImpl {
     }
 
   private:
-    static void validate_build_inputs(size_t dim, size_t n_docs) {
+    static void validate_build_inputs(
+        size_t dim, size_t n_docs, const GemBuildParameters& build_params
+    ) {
         if (dim == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "dim must be non-zero"};
         }
         if (n_docs == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
         }
+        if (build_params.qemd_pair_cache &&
+            (build_params.qemd_pair_cache_gib == 0 ||
+             build_params.qemd_pair_cache_gib > kMaxPairCacheGib)) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "qemd_pair_cache_gib must be in [1, " + std::to_string(kMaxPairCacheGib) +
+                    "], got " + std::to_string(build_params.qemd_pair_cache_gib)};
+        }
+    }
+
+    // Far above any host's memory; it only keeps the GiB-to-bytes shift from overflowing.
+    static constexpr size_t kMaxPairCacheGib = size_t{1} << 20;
+
+    static svs::index::vamana::GemPairCache
+    pair_cache_from(const GemBuildParameters& build_params) {
+        return {build_params.qemd_pair_cache, build_params.qemd_pair_cache_gib << 30};
     }
 
     static std::vector<uint64_t> make_offsets64(const size_t* offsets, size_t n_docs) {
         return std::vector<uint64_t>(offsets, offsets + n_docs + 1);
+    }
+
+    // GemBuildParameters::qemd_skip_s == 0 means the lower-bound skip is off; QEmd's own
+    // ctor takes that as nullopt (see QEmd::lower_bound).
+    static std::optional<float> qemd_skip_s_from(const GemBuildParameters& build_params) {
+        if (build_params.qemd_skip_s == 0.0F) {
+            return std::nullopt;
+        }
+        return build_params.qemd_skip_s;
     }
 
     static svs::data::ConstVectorSetView<float> make_token_view(
@@ -441,6 +470,7 @@ class GemIndexImpl {
 
         double train_s =
             quantize_timings.sample + quantize_timings.train + quantize_timings.normalize;
+        double refine_s = quantize_timings.refine;
         double assign_s = quantize_timings.assign;
         double ground_s = quantize_timings.ground_table + quantize_timings.coarse;
         num_centroids_ = quantized.K;
@@ -473,7 +503,8 @@ class GemIndexImpl {
         svs::distance::QEmd build_distance{
             quantized.centroid_table,
             build_params.route_inserts ? router_ : nullptr,
-            start};
+            start,
+            qemd_skip_s_from(build_params)};
 
         size_t prune_to =
             build_params.prune_to != 0
@@ -500,10 +531,88 @@ class GemIndexImpl {
             vamana_params,
             pool,
             entry_point,
+            pair_cache_from(build_params),
             svs::lib::Allocator<uint32_t>()
         );
-        (void)report;
         double graph_s = elapsed_s(graph_start);
+
+#ifdef SVS_GEM_QEMD_COUNT
+        // Item 3 step 1 measurement build only; never compiled into a runtime a build
+        // config doesn't explicitly request. See gem.h's QemdCounters.
+        {
+            const auto& qc = svs::distance::gem_detail::qemd_counters;
+            uint64_t total = qc.total_solves.load();
+            uint64_t search = qc.search_candidates.load();
+            uint64_t prune = total > search ? total - search : 0;
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT total_solves=%lu search_candidates=%lu "
+                "prune_solves=%lu bound_calls=%lu mean_bound_ns=%.1f\n",
+                static_cast<unsigned long>(total),
+                static_cast<unsigned long>(search),
+                static_cast<unsigned long>(prune),
+                static_cast<unsigned long>(qc.bound_calls.load()),
+                qc.bound_calls.load() == 0 ? 0.0
+                                           : static_cast<double>(qc.bound_ns_total.load()) /
+                                                 static_cast<double>(qc.bound_calls.load())
+            );
+            for (size_t i = 0; i < svs::distance::gem_detail::kQemdCountSValues.size();
+                 ++i) {
+                std::fprintf(
+                    stderr,
+                    "SVS_GEM_QEMD_COUNT s=%.2f would_skip=%lu share=%.4f\n",
+                    static_cast<double>(svs::distance::gem_detail::kQemdCountSValues[i]),
+                    static_cast<unsigned long>(qc.skip_at_s[i].load()),
+                    qc.bound_calls.load() == 0
+                        ? 0.0
+                        : static_cast<double>(qc.skip_at_s[i].load()) /
+                              static_cast<double>(qc.bound_calls.load())
+                );
+            }
+            // Prune pairs counted separately from search's share above.
+            uint64_t prune_pairs = qc.prune_candidates.load();
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT prune_pairs=%lu prune_decided=%lu "
+                "prune_decided_share=%.4f prune_bound_mean_ns=%.1f "
+                "prune_solve_mean_ns=%.1f "
+                "prune_nw_decided=%lu prune_nw_decided_share=%.4f prune_nw_mean_ns=%.1f\n",
+                static_cast<unsigned long>(prune_pairs),
+                static_cast<unsigned long>(qc.prune_decided.load()),
+                prune_pairs == 0 ? 0.0
+                                 : static_cast<double>(qc.prune_decided.load()) /
+                                       static_cast<double>(prune_pairs),
+                qc.prune_bound_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_bound_ns_total.load()) /
+                          static_cast<double>(qc.prune_bound_calls.load()),
+                qc.prune_solve_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_solve_ns_total.load()) /
+                          static_cast<double>(qc.prune_solve_calls.load()),
+                static_cast<unsigned long>(qc.prune_nw_decided.load()),
+                prune_pairs == 0 ? 0.0
+                                 : static_cast<double>(qc.prune_nw_decided.load()) /
+                                       static_cast<double>(prune_pairs),
+                qc.prune_nw_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_nw_ns_total.load()) /
+                          static_cast<double>(qc.prune_nw_calls.load())
+            );
+            uint64_t lookups = qc.pair_cache_lookups.load();
+            uint64_t hits = qc.pair_cache_hits.load();
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT pair_cache_lookups=%lu pair_cache_hits=%lu "
+                "pair_cache_hit_rate=%.4f\n",
+                static_cast<unsigned long>(lookups),
+                static_cast<unsigned long>(hits),
+                lookups == 0 ? 0.0
+                             : static_cast<double>(hits) / static_cast<double>(lookups)
+            );
+            std::fflush(stderr);
+        }
+#endif
 
         auto tokens_start = std::chrono::steady_clock::now();
         if (keep_tokens_) {
@@ -529,13 +638,16 @@ class GemIndexImpl {
         std::fprintf(
             stderr,
             "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
-            "train_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f router_s=%.3f "
-            "graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
+            "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
+            "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f "
+            "qemd_skip_s=%.3f refine_epochs=%zu pair_cache=%d pair_cache_gib=%zu "
+            "pair_cache_hit_rate=%.4f\n",
             n_docs,
             total_tokens,
             num_centroids_,
             pool.size(),
             train_s,
+            refine_s,
             assign_s,
             ground_s,
             entry_s,
@@ -543,7 +655,12 @@ class GemIndexImpl {
             graph_s,
             tokens_s,
             assemble_s,
-            total_s
+            total_s,
+            build_params.qemd_skip_s,
+            build_params.codebook_refine_epochs,
+            build_params.qemd_pair_cache ? 1 : 0,
+            build_params.qemd_pair_cache_gib,
+            report.pair_cache_hit_rate()
         );
         std::fflush(stderr);
     }

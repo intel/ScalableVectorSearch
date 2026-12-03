@@ -24,6 +24,7 @@
 #include "svs/index/vamana/extensions.h"
 #include "svs/index/vamana/prune.h"
 #include "svs/index/vamana/vamana_build.h"
+#include "svs/lib/misc.h"
 #include "svs/lib/narrow.h"
 #include "svs/lib/threads.h"
 
@@ -38,6 +39,20 @@
 
 // Named (not anonymous) so `svs::index::vamana::PruneStrategy` below can name this type.
 namespace build_stats_test {
+
+// Mimics QEmd's shape (std::less<> compare plus a two-arg lower_bound) without its cost,
+// to check CountingDistance forwards lower_bound rather than dropping it like compute.
+struct LowerBoundTestDistance {
+    using compare = std::less<>;
+
+    template <typename A, typename B> float compute(A a, B b) const {
+        return svs::distance::compute(svs::distance::DistanceL2{}, a, b);
+    }
+
+    template <typename A, typename B> float lower_bound(A a, B b) const {
+        return svs::distance::compute(svs::distance::DistanceL2{}, a, b) - 1.0F;
+    }
+};
 
 // Static atomic: DefaultBuildAdaptor default-constructs a fresh Distance per thread.
 struct CountingTestDistance {
@@ -77,6 +92,31 @@ template <> struct PruneStrategy<build_stats_test::CountingTestDistance> {
     using type = ProgressivePruneStrategy;
 };
 } // namespace svs::index::vamana
+
+CATCH_TEST_CASE("CountingDistance forwards lower_bound", "[vamana][build_stats]") {
+    namespace vamana = svs::index::vamana;
+    static_assert(svs::distance::HasTwoArgLowerBound<
+                  build_stats_test::LowerBoundTestDistance,
+                  float,
+                  float>);
+    static_assert(svs::distance::HasTwoArgLowerBound<
+                  vamana::CountingDistance<build_stats_test::LowerBoundTestDistance>,
+                  float,
+                  float>);
+
+    auto inner = build_stats_test::LowerBoundTestDistance{};
+    uint64_t counter = 0;
+    auto wrapped =
+        vamana::CountingDistance<build_stats_test::LowerBoundTestDistance>(inner, counter);
+
+    auto a = std::vector<float>{1.0F, 2.0F, 3.0F};
+    auto b = std::vector<float>{4.0F, 5.0F, 6.0F};
+    auto a_span = svs::lib::as_span(a);
+    auto b_span = svs::lib::as_span(b);
+    CATCH_REQUIRE(wrapped.lower_bound(a_span, b_span) == inner.lower_bound(a_span, b_span));
+    // lower_bound must not count as a compute() call.
+    CATCH_REQUIRE(counter == 0);
+}
 
 CATCH_TEST_CASE("Build Stats", "[vamana][build_stats]") {
     namespace vamana = svs::index::vamana;
