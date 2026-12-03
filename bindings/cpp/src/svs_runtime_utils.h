@@ -117,7 +117,14 @@ inline constexpr bool is_leanvec_storage(StorageKind kind) {
            kind == StorageKind::LeanVec8x8;
 }
 
+inline constexpr bool is_pq_storage(StorageKind kind) { return kind == StorageKind::PQ; }
+
+// Covers the generic, parameter-free storage factories only. PQ is false here because
+// `dispatch_storage_kind` has no PQ case; `VamanaIndexPQ` handles it.
 inline bool is_supported_storage_kind(StorageKind kind) {
+    if (is_pq_storage(kind)) {
+        return false;
+    }
     if (is_lvq_storage(kind) || is_leanvec_storage(kind)) {
         return svs::detail::lvq_leanvec_enabled();
     }

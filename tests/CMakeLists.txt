@@ -200,6 +200,15 @@ if (SVS_EXPERIMENTAL_ENABLE_IVF)
     )
 endif()
 
+if (SVS_EXPERIMENTAL_ENABLE_PQ)
+    message("Enabling PQ Integration tests!")
+    list(APPEND INTEGRATION_TESTS
+        ${TEST_DIR}/integration/vamana/pq_build.cpp
+        ${TEST_DIR}/integration/vamana/pq_search.cpp
+        ${TEST_DIR}/integration/flat/pq_search.cpp
+    )
+endif()
+
 if ((NOT CMAKE_BUILD_TYPE STREQUAL "Debug") OR SVS_FORCE_INTEGRATION_TESTS)
     message("Enabling Integration Tests!")
     list(APPEND TEST_SOURCES ${INTEGRATION_TESTS})
@@ -229,6 +238,21 @@ if (SVS_EXPERIMENTAL_ENABLE_IVF)
         ${TEST_DIR}/svs/index/ivf/index.cpp
         ${TEST_DIR}/svs/index/ivf/dynamic_ivf.cpp
         ${TEST_DIR}/svs/index/ivf/iterator.cpp
+    )
+endif()
+
+if (SVS_EXPERIMENTAL_ENABLE_IVF OR SVS_EXPERIMENTAL_ENABLE_PQ)
+    message("Enabling shared k-means tests!")
+    list(APPEND TEST_SOURCES
+        ${TEST_DIR}/svs/core/kmeans_training.cpp
+    )
+endif()
+
+if (SVS_EXPERIMENTAL_ENABLE_PQ)
+    message("Enabling PQ tests!")
+    list(APPEND TEST_SOURCES
+        ${TEST_DIR}/svs/quantization/pq/pq.cpp
+        ${TEST_DIR}/svs/quantization/pq/pq_benchmark.cpp
     )
 endif()
 

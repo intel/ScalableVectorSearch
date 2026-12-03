@@ -110,6 +110,11 @@ option(SVS_EXPERIMENTAL_ENABLE_IVF
     OFF # disabled by default
 )
 
+option(SVS_EXPERIMENTAL_ENABLE_PQ
+    "Enable native product quantization. Requires Intel(R) MKL support"
+    OFF # disabled by default
+)
+
 #####
 ##### svsbenchmark
 #####
@@ -161,6 +166,12 @@ if (SVS_EXPERIMENTAL_ENABLE_IVF)
     target_compile_options(${SVS_LIB} INTERFACE -DSVS_ENABLE_IVF=1)
 else()
     target_compile_options(${SVS_LIB} INTERFACE -DSVS_ENABLE_IVF=0)
+endif()
+
+if (SVS_EXPERIMENTAL_ENABLE_PQ)
+    target_compile_options(${SVS_LIB} INTERFACE -DSVS_ENABLE_PQ=1)
+else()
+    target_compile_options(${SVS_LIB} INTERFACE -DSVS_ENABLE_PQ=0)
 endif()
 
 #####

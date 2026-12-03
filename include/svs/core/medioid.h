@@ -321,7 +321,7 @@ size_t find_medioid(
                 double distance = 0;
                 const auto& datum = data.get_datum(i);
                 const auto& mapped = map_local(datum);
-                assert(datum.size() == medioid.size());
+                assert(mapped.size() == medioid.size());
                 for (size_t k = 0, upper = mapped.size(); k < upper; ++k) {
                     double diff = medioid[k] - static_cast<double>(mapped[k]);
                     distance += diff * diff;
