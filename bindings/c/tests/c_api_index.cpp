@@ -26,6 +26,7 @@
 // Standard library
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]") {
@@ -657,16 +658,18 @@ CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]")
     }
 }
 
-CATCH_TEST_CASE("C API Index Prefetch Getters", "[c_api][index]") {
+CATCH_TEST_CASE("C API Index Search Parameters", "[c_api][index][search_params]") {
     const size_t NUM_VECTORS = 100;
     const size_t DIMENSION = 32;
     const size_t BLOCK_SIZE = 1024 * 1024;
+    const size_t SEARCH_WINDOW_SIZE = 50;
 
     std::vector<float> data;
     generate_test_data(data, NUM_VECTORS, DIMENSION);
 
     svs_error_h error = svs_error_create();
-    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+    svs_algorithm_h algorithm =
+        svs_algorithm_create_vamana(16, 32, SEARCH_WINDOW_SIZE, error);
     CATCH_REQUIRE(algorithm != nullptr);
     svs_index_builder_h builder = svs_index_builder_create(
         SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
@@ -683,14 +686,55 @@ CATCH_TEST_CASE("C API Index Prefetch Getters", "[c_api][index]") {
         CATCH_REQUIRE(svs_error_ok(error));
         const auto built = get_prefetch(index, error);
 
+        CATCH_REQUIRE(svs_index_get_search_params(nullptr, error) == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        svs_search_params_h params = svs_index_get_search_params(index, error);
+        CATCH_REQUIRE(params != nullptr);
         size_t value = 0;
-        CATCH_REQUIRE_FALSE(svs_index_get_prefetch_lookahead(nullptr, &value, error));
+        CATCH_REQUIRE(svs_search_params_vamana_get_window_size(params, &value, error));
+        CATCH_REQUIRE(value == SEARCH_WINDOW_SIZE);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(params, nullptr, error)
+        );
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
-        CATCH_REQUIRE_FALSE(svs_index_get_prefetch_lookahead(index, nullptr, error));
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(params, nullptr, error));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
-        CATCH_REQUIRE_FALSE(svs_index_get_prefetch_step(nullptr, &value, error));
+        svs_search_params_free(params);
+
+        // Created parameters carry no prefetch settings.
+        params = svs_search_params_create_vamana(SEARCH_WINDOW_SIZE, error);
+        CATCH_REQUIRE(params != nullptr);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(params, &value, error)
+        );
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
-        CATCH_REQUIRE_FALSE(svs_index_get_prefetch_step(index, nullptr, error));
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(params, &value, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        // Set settings are read back, and searching with them leaves the index's own.
+        const std::pair<size_t, size_t> custom{built.first + 1, built.second + 1};
+        CATCH_REQUIRE(
+            svs_search_params_set_prefetch(params, custom.first, custom.second, error)
+        );
+        CATCH_REQUIRE(svs_search_params_get_prefetch_lookahead(params, &value, error));
+        CATCH_REQUIRE(value == custom.first);
+        CATCH_REQUIRE(svs_search_params_get_prefetch_step(params, &value, error));
+        CATCH_REQUIRE(value == custom.second);
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_topk(
+            index, data.data(), 1, 1, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        svs_search_results_free(&results);
+        CATCH_REQUIRE(get_prefetch(index, error) == built);
+        svs_search_params_free(params);
+
+        CATCH_REQUIRE_FALSE(svs_search_params_set_prefetch(nullptr, 1, 1, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(nullptr, &value, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(nullptr, &value, error));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
 
         // Saving and loading preserves the settings.
