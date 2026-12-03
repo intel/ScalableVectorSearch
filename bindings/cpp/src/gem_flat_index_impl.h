@@ -203,10 +203,18 @@ template <typename Precision> class GemFlatIndexImpl {
         validate_build_inputs(dim, n_docs);
         std::vector<uint64_t> offsets64(offsets, offsets + n_docs + 1);
         // GemFlatIndex::build takes no pool, so this matches GemIndex's num_threads == 0.
-        auto pool = svs::threads::ThreadPoolHandle(
-            svs::threads::DefaultThreadPool(static_cast<size_t>(omp_get_max_threads()))
-        );
-        return Precision::quantize(tokens, offsets64, dim, pool);
+        // Fp32TokenPrecision::quantize ignores the pool; starting DefaultThreadPool's
+        // threads for it is pure overhead, so only non-fp32 precisions get a real pool.
+        if constexpr (Precision::needs_pool) {
+            auto pool = svs::threads::ThreadPoolHandle(
+                svs::threads::DefaultThreadPool(static_cast<size_t>(omp_get_max_threads()))
+            );
+            return Precision::quantize(tokens, offsets64, dim, pool);
+        } else {
+            auto pool =
+                svs::threads::ThreadPoolHandle(svs::threads::SequentialThreadPool{});
+            return Precision::quantize(tokens, offsets64, dim, pool);
+        }
     }
 
     // Exact brute-force MaxSim over every (non-filtered) document, matching

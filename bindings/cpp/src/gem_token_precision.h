@@ -60,6 +60,8 @@ struct Fp32TokenPrecision {
     using TokenStore = svs::data::VectorSetData<float>;
     using Distance = svs::distance::MaxSim<float>;
     static constexpr GemFlatPrecisionTag tag = GemFlatPrecisionTag::FP32;
+    // quantize() below ignores the pool argument; callers skip building a real one.
+    static constexpr bool needs_pool = false;
 
     static TokenStore quantize(
         const float* tokens,
@@ -100,6 +102,7 @@ struct Bf16TokenPrecision {
     // layout, also read into this store.
     static constexpr uint8_t layout = 2;
     static constexpr GemFlatPrecisionTag tag = GemFlatPrecisionTag::BF16;
+    static constexpr bool needs_pool = true;
 
     // The flat input buffer is already laid out exactly as the CSR token matrix wants it
     // (same order, same row width), so this is a per-element cast, not a per-document copy.
@@ -176,6 +179,7 @@ struct Int8TokenPrecision {
     // ever used it, unlike Bf16TokenPrecision's 1.
     static constexpr uint8_t layout = 3;
     static constexpr GemFlatPrecisionTag tag = GemFlatPrecisionTag::INT8;
+    static constexpr bool needs_pool = true;
 
     // Quantizes straight from the caller's buffer: an fp32 copy would double peak memory
     // (about 305 GB at 8.8M ColBERT documents).
