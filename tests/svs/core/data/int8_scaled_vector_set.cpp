@@ -21,6 +21,7 @@
 #include "svs/concepts/vector_set.h"
 #include "svs/core/data/vector_set.h"
 #include "svs/lib/saveload.h"
+#include "svs/lib/threads.h"
 
 // tests
 #include "tests/utils/utils.h"
@@ -28,11 +29,13 @@
 // catch2
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
+#include "catch2/matchers/catch_matchers_string.hpp"
 
 // stl
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -98,6 +101,22 @@ CATCH_TEST_CASE("quantize_token_int8", "[core][data][int8_scaled]") {
         CATCH_REQUIRE(std::all_of(q.begin(), q.end(), [](int8_t v) { return v == 0; }));
     }
 
+    CATCH_SECTION("Non-finite input throws instead of casting NaN or Inf to int8") {
+        for (float bad :
+             {std::numeric_limits<float>::quiet_NaN(),
+              std::numeric_limits<float>::infinity(),
+              -std::numeric_limits<float>::infinity()}) {
+            // The bad value sits after a finite maximum so a NaN-dropping max would hide
+            // it.
+            std::vector<float> src{4.0F, bad, 1.0F};
+            std::vector<int8_t> q(3);
+            CATCH_REQUIRE_THROWS_WITH(
+                svs::quantization::quantize_token_int8(src, q),
+                Catch::Matchers::ContainsSubstring("non-finite")
+            );
+        }
+    }
+
     CATCH_SECTION("Quantized values never exceed the int8 range") {
         std::vector<float> src{100.0F, -100.0F, 0.001F};
         std::vector<int8_t> q(3);
@@ -136,6 +155,61 @@ CATCH_TEST_CASE("ScaledInt8VectorSetData", "[core][data][int8_scaled]") {
                 );
             }
         }
+    }
+
+    CATCH_SECTION("The view overload matches the owning one at any thread count") {
+        std::mt19937 rng(0xF00D);
+        std::uniform_real_distribution<float> dist(-3.0F, 3.0F);
+        std::uniform_int_distribution<size_t> card(0, 9);
+        size_t n_docs = 257;
+        size_t dims = 7;
+        std::vector<uint64_t> offsets{0};
+        for (size_t i = 0; i < n_docs; ++i) {
+            offsets.push_back(offsets.back() + card(rng));
+        }
+        auto tokens = svs::data::SimpleData<float>(offsets.back(), dims);
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            std::vector<float> row(dims);
+            for (float& v : row) {
+                v = dist(rng);
+            }
+            tokens.set_datum(t, row);
+        }
+        auto src = svs::data::VectorSetData<float>(std::move(tokens), offsets);
+        auto expected = svs::data::ScaledInt8VectorSetData<>::from_fp32(src);
+
+        for (size_t num_threads : {1, 3, 8}) {
+            auto pool = svs::threads::DefaultThreadPool(num_threads);
+            auto actual = svs::data::ScaledInt8VectorSetData<>::from_fp32(src.view(), pool);
+            CATCH_REQUIRE(actual.size() == expected.size());
+            CATCH_REQUIRE(std::ranges::equal(actual.scales(), expected.scales()));
+            CATCH_REQUIRE(
+                std::ranges::equal(actual.tokens().offsets(), expected.tokens().offsets())
+            );
+            const auto& a = actual.tokens().tokens();
+            const auto& b = expected.tokens().tokens();
+            CATCH_REQUIRE(std::equal(a.data(), a.data() + a.size() * dims, b.data()));
+        }
+    }
+
+    CATCH_SECTION("A non-finite token is named by its global index") {
+        auto src = make_fp32_tokens();
+        auto tokens = svs::data::SimpleData<float>(3, 3);
+        for (size_t t = 0; t < 3; ++t) {
+            auto row = src.tokens().get_datum(t);
+            tokens.set_datum(t, std::vector<float>(row.begin(), row.end()));
+        }
+        auto bad_row =
+            std::vector<float>{3.0F, std::numeric_limits<float>::quiet_NaN(), 1.0F};
+        tokens.set_datum(2, bad_row);
+        auto bad = svs::data::VectorSetData<float>(
+            std::move(tokens), std::vector<uint64_t>{0, 2, 3}
+        );
+        auto pool = svs::threads::DefaultThreadPool(2);
+        CATCH_REQUIRE_THROWS_WITH(
+            svs::data::ScaledInt8VectorSetData<>::from_fp32(bad.view(), pool),
+            Catch::Matchers::ContainsSubstring("token 2 has a non-finite")
+        );
     }
 
     CATCH_SECTION("Mismatched scale count throws") {

@@ -26,6 +26,7 @@
 #include "svs/lib/memory.h"
 #include "svs/lib/narrow.h"
 #include "svs/lib/saveload.h"
+#include "svs/lib/threads.h"
 
 // stl
 #include <algorithm>
@@ -42,31 +43,54 @@
 namespace svs {
 namespace quantization {
 
-/// Floor on a token's per-row scale (matches `maxsim-rerank`
-/// `scripts/04_rerank_precision.py:85-111`): without it an all-zero token divides by
-/// zero; every non-zero token's scale is unaffected since `max|x| / 127` already exceeds
-/// it for any representable float.
+/// Floor on a token's scale so an all-zero token does not divide by zero; it also replaces
+/// the scale of any token with max|x| below 127 x 1e-12 (about 1.27e-10).
 inline constexpr float scaled_int8_min_scale = 1e-12F;
 
 ///
-/// @brief Quantize one token from fp32 to symmetric int8 with a single scale:
-/// `scale = max|x| / 127`, `q = round(x / scale)` clipped to `[-127, 127]`.
+/// @brief `quantize_token_int8` without the finiteness check, for callers that check the
+/// returned scale themselves (such as a parallel loop, whose workers must not throw).
 ///
-/// @param src The fp32 source token.
-/// @param dst Receives the quantized values; must have the same length as `src`.
-/// @returns The scale used, so a caller can store it alongside `dst`.
+/// @returns The scale used, or a non-finite value (and `dst` untouched) if `src` holds a
+/// NaN or an infinity.
 ///
-inline float quantize_token_int8(std::span<const float> src, std::span<int8_t> dst) {
+inline float
+quantize_token_int8_unchecked(std::span<const float> src, std::span<int8_t> dst) {
     assert(src.size() == dst.size());
     float max_abs = 0.0F;
     for (float v : src) {
-        max_abs = std::max(max_abs, std::abs(v));
+        float a = std::abs(v);
+        // NaN must propagate: std::max would drop it and leave the cast below undefined.
+        max_abs = (a > max_abs || std::isnan(a)) ? a : max_abs;
+    }
+    if (!std::isfinite(max_abs)) {
+        return max_abs;
     }
     float scale = std::max(max_abs / 127.0F, scaled_int8_min_scale);
     float inv_scale = 1.0F / scale;
     for (size_t i = 0, n = src.size(); i < n; ++i) {
         float q = std::round(src[i] * inv_scale);
         dst[i] = static_cast<int8_t>(std::clamp(q, -127.0F, 127.0F));
+    }
+    return scale;
+}
+
+///
+/// @brief Quantize one token from fp32 to symmetric int8 with a single scale:
+/// `scale = max|x| / 127`, `q = round(x / scale)` clipped to `[-127, 127]`.
+///
+/// @param src The fp32 source token; every component must be finite.
+/// @param dst Receives the quantized values; must have the same length as `src`.
+/// @returns The scale used, so a caller can store it alongside `dst`.
+///
+/// @throws ANNException if `src` holds a NaN or an infinity.
+///
+inline float quantize_token_int8(std::span<const float> src, std::span<int8_t> dst) {
+    float scale = quantize_token_int8_unchecked(src, dst);
+    if (!std::isfinite(scale)) {
+        throw ANNEXCEPTION(
+            "quantize_token_int8: token has a non-finite component (max |x| = {})", scale
+        );
     }
     return scale;
 }
@@ -156,33 +180,71 @@ class ScaledInt8VectorSetData {
     }
 
     ///
-    /// @brief Quantize a fp32 `VectorSetData`, document by document and token by token,
-    /// through `quantization::quantize_token_int8`. The query follows the same path
-    /// (see `distance::MaxSimInt8` below): both query and document tokens are quantized
-    /// from their fp32 source, never from an intermediate lower-precision copy.
+    /// @brief Quantize borrowed fp32 vector sets token by token through
+    /// `quantization::quantize_token_int8`, in parallel over documents on `pool`. The
+    /// query follows the same path (see `distance::MaxSimInt8`): both query and document
+    /// tokens are quantized from their fp32 source, never from a lower-precision copy.
+    ///
+    /// No intermediate fp32 copy is made. The result does not depend on the pool's size,
+    /// since every token is quantized on its own.
+    ///
+    /// @throws ANNException naming the first token (by global index) with a NaN or an
+    ///     infinity.
+    ///
+    template <threads::ThreadPool Pool>
+    static ScaledInt8VectorSetData from_fp32(
+        ConstVectorSetView<float, Extent> src, Pool& pool, const Alloc& allocator = {}
+    ) {
+        size_t dims = src.dimensions();
+        size_t total = src.total_tokens();
+        size_t n_docs = src.size();
+        auto token_matrix = typename tokens_type::tokens_type(total, dims, allocator);
+        auto scales = std::vector<float>(total);
+        auto offsets = std::vector<uint64_t>(n_docs + 1);
+        offsets[0] = 0;
+        for (size_t i = 0; i < n_docs; ++i) {
+            offsets[i + 1] = offsets[i] + src.cardinality(i);
+        }
+        threads::parallel_for(
+            pool,
+            threads::StaticPartition{n_docs},
+            [&](const auto& docs, uint64_t /*tid*/) {
+                for (size_t i : docs) {
+                    auto doc = src.get_datum(i);
+                    size_t first = lib::narrow<size_t>(offsets[i]);
+                    for (size_t j = 0, m = doc.cardinality(); j < m; ++j) {
+                        scales[first + j] = quantization::quantize_token_int8_unchecked(
+                            doc.token(j), token_matrix.get_datum(first + j)
+                        );
+                    }
+                }
+            }
+        );
+        for (size_t t = 0; t < total; ++t) {
+            if (!std::isfinite(scales[t])) {
+                throw ANNEXCEPTION(
+                    "ScaledInt8VectorSetData::from_fp32: token {} has a non-finite "
+                    "component (max |x| = {})",
+                    t,
+                    scales[t]
+                );
+            }
+        }
+        return ScaledInt8VectorSetData(
+            tokens_type(std::move(token_matrix), std::move(offsets)), std::move(scales)
+        );
+    }
+
+    ///
+    /// @brief Quantize an owned fp32 `VectorSetData` on the calling thread; see the view
+    /// overload.
     ///
     template <typename SrcAlloc>
     static ScaledInt8VectorSetData from_fp32(
         const VectorSetData<float, Extent, SrcAlloc>& src, const Alloc& allocator = {}
     ) {
-        size_t dims = src.dimensions();
-        size_t total = src.total_tokens();
-        auto token_matrix = typename tokens_type::tokens_type(total, dims, allocator);
-        auto scales = std::vector<float>(total);
-        size_t running = 0;
-        for (size_t i = 0, n = src.size(); i < n; ++i) {
-            auto doc = src.get_datum(i);
-            for (size_t j = 0, m = doc.cardinality(); j < m; ++j) {
-                scales[running] = quantization::quantize_token_int8(
-                    doc.token(j), token_matrix.get_datum(running)
-                );
-                ++running;
-            }
-        }
-        auto offsets = std::vector<uint64_t>(src.offsets().begin(), src.offsets().end());
-        return ScaledInt8VectorSetData(
-            tokens_type(std::move(token_matrix), std::move(offsets)), std::move(scales)
-        );
+        auto pool = threads::SequentialThreadPool();
+        return from_fp32(src.view(), pool, allocator);
     }
 
     /// Return the number of documents (vector sets) in the dataset.
