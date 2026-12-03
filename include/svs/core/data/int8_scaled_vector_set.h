@@ -312,6 +312,17 @@ class ScaledInt8VectorSetData {
         size_t num_scales = lib::load_at<size_t>(table, "num_scales");
         auto scales_path = table.resolve_at("scales_file");
 
+        // Check against the already-loaded token count, and before computing
+        // `expected_bytes`, so a corrupt `num_scales` can't overflow that multiply or
+        // drive an oversized allocation below.
+        if (num_scales != tokens.total_tokens()) {
+            throw ANNEXCEPTION(
+                "Scaled int8 dataset has {} scales but {} tokens",
+                num_scales,
+                tokens.total_tokens()
+            );
+        }
+
         size_t expected_bytes = num_scales * sizeof(float);
         size_t actual_bytes = std::filesystem::file_size(scales_path);
         if (actual_bytes != expected_bytes) {

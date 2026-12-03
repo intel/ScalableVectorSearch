@@ -250,4 +250,30 @@ CATCH_TEST_CASE("ScaledInt8VectorSetData", "[core][data][int8_scaled]") {
             }
         }
     }
+
+    CATCH_SECTION("A corrupt num_scales throws before allocating") {
+        auto src = make_fp32_tokens();
+        auto quantized = svs::data::ScaledInt8VectorSetData<>::from_fp32(src);
+
+        auto temp_directory = svs_test::prepare_temp_directory_v2();
+        svs::lib::save_to_disk(quantized, temp_directory);
+
+        auto file = temp_directory / svs::lib::config_file_name;
+        auto t = toml::parse_file(file.c_str());
+        // Picked to wrap `num_scales * sizeof(float)` on a 32-bit size_t, and still be
+        // absurd on a 64-bit one; either way it must be rejected before the allocation.
+        t["object"].as_table()->insert_or_assign(
+            "num_scales", static_cast<int64_t>(0x40000001)
+        );
+        {
+            auto io = svs::lib::open_write(file);
+            io << t << '\n';
+        }
+
+        CATCH_REQUIRE_THROWS_WITH(
+            svs::lib::load_from_disk<svs::data::ScaledInt8VectorSetData<>>(temp_directory),
+            Catch::Matchers::ContainsSubstring("scales but") &&
+                Catch::Matchers::ContainsSubstring("tokens")
+        );
+    }
 }
