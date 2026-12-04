@@ -1100,7 +1100,7 @@ CATCH_TEST_CASE(
             &id_filter,
             error
         ));
-        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
         CATCH_REQUIRE(
             std::string(svs_error_get_message(error)) ==
             "Search stopped: filter hit rate below filter_rate"

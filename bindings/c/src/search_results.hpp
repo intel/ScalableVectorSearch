@@ -22,6 +22,7 @@
 #include <svs/core/query_result.h>
 #include <svs/lib/neighbor.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <memory>
@@ -121,23 +122,21 @@ class SearchResults {
         r_.total_results = pos;
     }
 
-    // Writes one neighbor list per query in CSR layout.
-    void assign(std::span<const std::vector<svs::Neighbor<size_t>>> neighbors) {
-        const size_t num_queries = neighbors.size();
+    // Writes the rows of a range search, each cut to its first `max_row_size` neighbors.
+    void assign(const svs::RangeQueryResult<size_t>& results, size_t max_row_size) {
+        const size_t num_queries = results.n_queries();
         std::vector<size_t> counts(num_queries);
         for (size_t q = 0; q < num_queries; ++q) {
-            counts[q] = neighbors[q].size();
+            counts[q] = std::min(results.n_neighbors(q), max_row_size);
         }
         reserve(counts);
 
         size_t pos = 0;
         for (size_t q = 0; q < num_queries; ++q) {
             r_.offsets[q] = pos;
-            for (const auto& neighbor : neighbors[q]) {
-                r_.indices[pos] = neighbor.id();
-                r_.distances[pos] = neighbor.distance();
-                ++pos;
-            }
+            std::copy_n(results.indices(q).begin(), counts[q], r_.indices + pos);
+            std::copy_n(results.distances(q).begin(), counts[q], r_.distances + pos);
+            pos += counts[q];
         }
         r_.offsets[num_queries] = pos;
         r_.num_queries = num_queries;

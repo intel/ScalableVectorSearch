@@ -56,7 +56,9 @@ struct Index {
         const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>()),
         std::atomic<bool>* hit_rate_stopped = nullptr
     ) = 0;
-    virtual void search_range(
+    // Returns SVS_OK, or the reason the search ended early: `out_results` then holds the
+    // neighbors found so far.
+    virtual svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
