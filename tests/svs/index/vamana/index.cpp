@@ -888,13 +888,22 @@ CATCH_TEMPLATE_TEST_CASE(
                 results.view(),
                 queries.cview(),
                 search_parameters,
-                svs::lib::Returns(svs::lib::Const<false>()),
+                svs::lib::ReturnsFalseType{},
                 filter
             );
             return results;
         };
         index.search(unfiltered.view(), queries.cview(), search_parameters);
         svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const auto& cancel, const auto& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
     }
 
     CATCH_SECTION("Orchestrator") {
@@ -904,12 +913,26 @@ CATCH_TEMPLATE_TEST_CASE(
         auto search = [&](const std::function<bool(size_t)>& filter) {
             auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
             index.filtered_search(
-                results.view(), queries.cview(), search_parameters, filter
+                results.view(),
+                queries.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                filter
             );
             return results;
         };
         index.search(unfiltered.view(), queries.cview(), search_parameters);
         svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const svs::lib::DefaultPredicate& cancel,
+                                    const std::function<bool(size_t)>& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.filtered_search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
 
         // The index was built for float queries only.
         auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
@@ -919,6 +942,7 @@ CATCH_TEMPLATE_TEST_CASE(
                 results.view(),
                 bytes.cview(),
                 search_parameters,
+                svs::lib::ReturnsFalseType{},
                 [](size_t) { return true; }
             ),
             svs::ANNException
