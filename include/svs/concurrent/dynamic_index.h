@@ -1181,13 +1181,9 @@ class MutableVamanaIndex {
                         cancel
                     ),
                     [&]() {
-                        {
-                            auto translation_lock = lock_for_translation();
-                            buffer.append_results(rows, [&](Idx internal) {
-                                return unsafe_translate_internal_id(internal);
-                            });
-                        }
-                        // The filter runs without the translation lock, as in the search.
+                        buffer.append_results(rows, [&](Idx internal) {
+                            return translate_internal_id(internal);
+                        });
                         rows.erase_if([&](size_t id) {
                             return id == no_external_id || !recheck_filter(filter, id);
                         });
