@@ -110,10 +110,20 @@ class VamanaInterface {
     virtual svs::index::vamana::MemoryBreakdown get_memory_breakdown() const = 0;
     virtual svs::index::vamana::VamanaIndexParameters parameters() const = 0;
 
-    // Filtered search; keep last (ABI).
+    // Filtered search.
     virtual bool filtered_search(
         svs::QueryResultView<size_t> results,
         AnonymousArray<2> queries,
+        const index::vamana::VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) = 0;
+
+    // Range search; keep last (ABI).
+    virtual bool range_search(
+        RangeQueryResult<size_t>& results,
+        AnonymousArray<2> queries,
+        float radius,
         const index::vamana::VamanaSearchParameters& search_parameters,
         const lib::DefaultPredicate& cancel,
         const std::function<bool(size_t)>& filter
@@ -304,6 +314,27 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
         bool completed = true;
         this->dispatch_queries(queries, [&](const auto& view) {
             completed = impl().search(results, view, search_parameters, cancel, filter);
+        });
+        return completed;
+    }
+
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        AnonymousArray<2> queries,
+        float radius,
+        const index::vamana::VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) override {
+        bool completed = true;
+        this->dispatch_queries(queries, [&](const auto& view) {
+            // An empty filter stands for no filter: the search then calls none.
+            completed =
+                filter
+                    ? impl().range_search(
+                          results, view, radius, search_parameters, cancel, filter
+                      )
+                    : impl().range_search(results, view, radius, search_parameters, cancel);
         });
         return completed;
     }
@@ -828,6 +859,40 @@ class Vamana : public manager::IndexManager<VamanaInterface> {
     ) {
         return impl_->filtered_search(
             results, AnonymousArray<2>(queries), search_parameters, cancel, filter
+        );
+    }
+
+    /// @brief Range search: find the neighbors of each query that are strictly closer to
+    /// it than ``radius``.
+    ///
+    /// @param results Row `i` receives the neighbors of the `i`th query, ordered from
+    ///     nearest to furthest. The previous contents are discarded.
+    /// @param queries The queries.
+    /// @param radius The bound of the search: an upper bound on the distance for L2, a
+    ///     lower bound on the similarity for inner product and cosine similarity.
+    /// @param search_parameters The search window is the number of candidates the search
+    ///     visits before the radius may end it. The total buffer capacity limits the
+    ///     neighbors returned for a query to the nearest ones:
+    ///     ``svs::index::vamana::no_result_limit`` returns all of those found.
+    /// @param cancel Predicate invoked before each query and before each graph hop of a
+    ///     query. Returning ``true`` ends the search of that query early, keeping the
+    ///     neighbors found so far. It must be thread-safe.
+    /// @param filter Only the ids for which ``filter(id)`` is true are returned. An empty
+    ///     function returns all. It must be thread-safe and must not call into the same
+    ///     index.
+    ///
+    /// @returns ``false`` if the search of any query ended early and ``true`` otherwise.
+    template <typename QueryType>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        data::ConstSimpleDataView<QueryType> queries,
+        float radius,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{},
+        const std::function<bool(size_t)>& filter = {}
+    ) {
+        return impl_->range_search(
+            results, AnonymousArray<2>(queries), radius, search_parameters, cancel, filter
         );
     }
 

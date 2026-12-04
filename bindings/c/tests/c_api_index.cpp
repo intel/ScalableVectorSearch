@@ -1745,7 +1745,7 @@ CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") 
             &id_filter,
             error
         ));
-        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
         CATCH_REQUIRE(
             std::string(svs_error_get_message(error)) ==
             "Search stopped: filter hit rate below filter_rate"
@@ -1856,10 +1856,10 @@ CATCH_TEST_CASE(
 
     // With filter_rate 0.4 the hit-rate check stops the search early: the hits found so
     // far are returned, at most K and not necessarily the nearest, and the call reports
-    // SVS_ERROR_CANCELLED with a message that differs from a callback cancel.
+    // SVS_ERROR_FILTER_TOO_STRICT, not the SVS_ERROR_CANCELLED of a cancel interface.
     svs_search_results_t partial = SVS_INIT_SEARCH_RESULTS();
     CATCH_REQUIRE_FALSE(run(true, &partial));
-    CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+    CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
     CATCH_REQUIRE(
         std::string(svs_error_get_message(error)) ==
         "Search stopped: filter hit rate below filter_rate"

@@ -664,6 +664,23 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
             results, AnonymousArray<2>(queries), search_parameters, cancel, filter
         );
     }
+
+    /// @brief Range search: find the neighbors of each query that are strictly closer to
+    /// it than ``radius``. Deleted points are never returned.
+    /// See ``svs::Vamana::range_search`` for the arguments and the returned value.
+    template <typename QueryType>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        data::ConstSimpleDataView<QueryType> queries,
+        float radius,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{},
+        const std::function<bool(size_t)>& filter = {}
+    ) {
+        return impl_->range_search(
+            results, AnonymousArray<2>(queries), radius, search_parameters, cancel, filter
+        );
+    }
 };
 
 ///

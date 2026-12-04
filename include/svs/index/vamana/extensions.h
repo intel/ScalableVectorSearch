@@ -591,6 +591,84 @@ void svs_invoke(
     }
 }
 
+///
+/// @brief Customization point for the range search of a batch of queries on one thread.
+///
+/// Extend it for datasets whose search works on approximate distances that are corrected
+/// afterwards: such a dataset may let the search follow a radius of its own with
+/// ``RangeBuffer::set_search_radius()``.
+///
+struct VamanaPerThreadRangeSearchType {
+    ///
+    /// @brief Dispatch to the implementation for the range search of a batch of queries.
+    ///
+    /// @param data The dataset being queried.
+    /// @param search_buffer The ``RangeBuffer`` to pass to the ``search`` functor.
+    /// @param scratch The scratch space returned by
+    ///        ``svs::index::vamana::extensions::per_thread_batch_search_setup()``.
+    /// @param queries The global batch of queries.
+    /// @param thread_indices The entries in ``queries`` that this function is responsible
+    ///        for handling.
+    /// @param search A functor for processing a single query and storing the results in
+    ///        the ``search_buffer`` argument. See the documentation for
+    ///        ``svs::index::vamana::extensions::VamanaSingleSearchType`` for details on
+    ///        the signature of ``search``.
+    /// @param collect A functor taking no arguments that reads the results of a query
+    ///        from ``search_buffer``.
+    ///
+    /// This function is expected to search for the queries of ``thread_indices`` in
+    /// their order and to call ``collect()`` after each of them, when ``search_buffer``
+    /// holds the candidates of the query with their final distances, sorted.
+    ///
+    template <
+        data::ImmutableMemoryDataset Data,
+        typename SearchBuffer,
+        typename Scratch,
+        data::ImmutableMemoryDataset Queries,
+        typename Search,
+        typename Collect>
+    SVS_FORCE_INLINE void operator()(
+        const Data& data,
+        SearchBuffer& search_buffer,
+        Scratch& scratch,
+        const Queries& queries,
+        threads::UnitRange<size_t> thread_indices,
+        const Search& search,
+        const Collect& collect
+    ) const {
+        svs::svs_invoke(
+            *this, data, search_buffer, scratch, queries, thread_indices, search, collect
+        );
+    }
+};
+
+/// @brief Customization point object for range search.
+inline constexpr VamanaPerThreadRangeSearchType per_thread_range_search{};
+
+// Default Implementation
+template <
+    typename Data,
+    typename SearchBuffer,
+    typename Distance,
+    typename Queries,
+    typename Search,
+    typename Collect>
+void svs_invoke(
+    svs::tag_t<per_thread_range_search>,
+    const Data& dataset,
+    SearchBuffer& search_buffer,
+    Distance& distance,
+    const Queries& queries,
+    threads::UnitRange<size_t> thread_indices,
+    const Search& search,
+    const Collect& collect
+) {
+    for (auto i : thread_indices) {
+        single_search(dataset, search_buffer, distance, queries.get_datum(i), search);
+        collect();
+    }
+}
+
 /////
 ///// Calibration Hooks
 /////

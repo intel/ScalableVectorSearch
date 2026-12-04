@@ -1638,7 +1638,7 @@ extern "C" bool svs_index_search_topk(
             if (hit_rate_stopped.load(std::memory_order_relaxed)) {
                 SET_ERROR(
                     out_err,
-                    SVS_ERROR_CANCELLED,
+                    SVS_ERROR_FILTER_TOO_STRICT,
                     "Search stopped: filter hit rate below filter_rate"
                 );
                 return false;
@@ -1666,6 +1666,8 @@ extern "C" bool svs_index_search_range(
             EXPECT_ARG_NOT_NULL(index);
             EXPECT_ARG_NOT_NULL(queries);
             EXPECT_ARG_GT_THAN(num_queries, 0);
+            // Written to reject NaN as well.
+            INVALID_ARGUMENT_IF(!(radius > 0.0f), "radius should be greater than 0");
             EXPECT_ARG_NOT_NULL(out_results);
             auto& index_ptr = index->impl;
             INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
@@ -1680,7 +1682,7 @@ extern "C" bool svs_index_search_range(
 
             IDFilterAdapter id_filter_adapter(id_filter);
 
-            index_ptr->search_range(
+            const auto status = index_ptr->search_range(
                 results,
                 queries_view,
                 radius,
@@ -1688,6 +1690,12 @@ extern "C" bool svs_index_search_range(
                 search_params == nullptr ? nullptr : search_params->impl,
                 id_filter == nullptr ? nullptr : &id_filter_adapter
             );
+            if (status == SVS_ERROR_FILTER_TOO_STRICT) {
+                SET_ERROR(
+                    out_err, status, "Search stopped: filter hit rate below filter_rate"
+                );
+                return false;
+            }
             return true;
         },
         out_err

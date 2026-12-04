@@ -50,7 +50,7 @@ struct IndexVamana : public Index {
         std::atomic<bool>* hit_rate_stopped
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
@@ -114,7 +114,7 @@ struct DynamicIndexVamana : public DynamicIndex {
         std::atomic<bool>* hit_rate_stopped
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
@@ -210,7 +210,7 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         std::atomic<bool>* hit_rate_stopped
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,

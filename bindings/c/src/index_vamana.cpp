@@ -140,7 +140,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
     return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
-void IndexVamana::search_range(
+svs_error_code_t IndexVamana::search_range(
     SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     float radius,
@@ -156,15 +156,19 @@ void IndexVamana::search_range(
         vamana_search_params->apply_to(params);
     }
 
-    filtered_range_search(
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<size_t> dist(0, index.size() - 1);
+    auto sample_generator = [&]() -> size_t { return dist(rng); };
+
+    return filtered_range_search(
         index,
         out_results,
         queries,
         radius,
         max_results,
-        to_distance_type(builder->distance_metric),
         params,
-        id_filter
+        id_filter,
+        sample_generator
     );
 }
 
@@ -265,7 +269,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
     return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
-void DynamicIndexVamana::search_range(
+svs_error_code_t DynamicIndexVamana::search_range(
     SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     float radius,
@@ -282,15 +286,15 @@ void DynamicIndexVamana::search_range(
         vamana_search_params->apply_to(params);
     }
 
-    filtered_range_search(
+    return filtered_range_search(
         index,
         out_results,
         queries,
         radius,
         max_results,
-        to_distance_type(builder->distance_metric),
         params,
-        id_filter
+        id_filter,
+        make_sample_generator()
     );
 }
 
@@ -413,7 +417,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::
     );
 }
 
-void ConcurrentIndexVamana::search_range(
+svs_error_code_t ConcurrentIndexVamana::search_range(
     SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     float radius,
@@ -427,7 +431,7 @@ void ConcurrentIndexVamana::search_range(
             "FINE GRAIN dynamic index only supports searching one query at a time."
         );
     }
-    DynamicIndexVamana::search_range(
+    return DynamicIndexVamana::search_range(
         out_results, queries, radius, max_results, search_params, id_filter
     );
 }

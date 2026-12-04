@@ -20,8 +20,13 @@
 #include "svs/lib/array.h"
 #include "svs/lib/neighbor.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cstddef>
+#include <numeric>
+#include <span>
 #include <type_traits>
+#include <vector>
 
 namespace svs {
 
@@ -170,5 +175,162 @@ template <typename Idx> using QueryResult = QueryResultImpl<Idx, Matrix>;
 /// @brief Default type alias for query results viewing a span of memory.
 ///
 template <typename Idx> using QueryResultView = QueryResultImpl<Idx, MatrixView>;
+
+template <typename Idx> class RangeQueryResult;
+
+///
+/// @brief The rows of consecutive queries of a ``RangeQueryResult``, as one thread of a
+/// range search collects them.
+///
+/// A row is collected with ``emplace_back()`` and finished with ``end_row()``.
+///
+template <typename Idx> class RangeQueryRows {
+  public:
+    RangeQueryRows() = default;
+
+    /// @brief Forget all rows. The next row collected is that of ``first_query``.
+    void restart(size_t first_query) {
+        first_query_ = first_query;
+        ends_.clear();
+        indices_.clear();
+        distances_.clear();
+    }
+
+    /// @brief Append a neighbor to the row being collected.
+    void emplace_back(Idx id, float distance) {
+        indices_.push_back(id);
+        distances_.push_back(distance);
+    }
+
+    /// @brief Remove the neighbors of the row being collected whose ID satisfies ``pred``.
+    template <typename Pred> void erase_if(const Pred& pred) {
+        size_t kept = ends_.empty() ? 0 : ends_.back();
+        for (size_t i = kept, imax = indices_.size(); i < imax; ++i) {
+            if (!pred(indices_[i])) {
+                indices_[kept] = indices_[i];
+                distances_[kept] = distances_[i];
+                ++kept;
+            }
+        }
+        indices_.resize(kept);
+        distances_.resize(kept);
+    }
+
+    /// @brief Finish the row being collected and begin that of the next query.
+    void end_row() { ends_.push_back(indices_.size()); }
+
+    /// @brief Return the query of the first row.
+    size_t first_query() const { return first_query_; }
+
+    /// @brief Return the number of finished rows.
+    size_t n_queries() const { return ends_.size(); }
+
+  private:
+    friend class RangeQueryResult<Idx>;
+
+    size_t first_query_ = 0;
+    // One past the last neighbor of each finished row.
+    std::vector<size_t> ends_{};
+    std::vector<Idx> indices_{};
+    std::vector<float> distances_{};
+};
+
+///
+/// @brief The results of a range search: a row of neighbors for each query, of any length.
+///
+/// The rows are stored one after another: row ``q`` holds the entries
+/// ``[offsets()[q], offsets()[q + 1])`` of ``indices()`` and ``distances()``.
+///
+template <typename Idx> class RangeQueryResult {
+  public:
+    RangeQueryResult() = default;
+
+    /// @brief Construct the result of ``n_queries`` queries without neighbors.
+    explicit RangeQueryResult(size_t n_queries)
+        : offsets_(n_queries + 1, 0) {}
+
+    /// Return the number of queries this instance has neighbors for.
+    size_t n_queries() const { return offsets_.size() - 1; }
+    /// Return the number of neighbors of ``query``. Must be in `[0, n_queries())`.
+    size_t n_neighbors(size_t query) const { return offsets_[query + 1] - offsets_[query]; }
+    /// Return the number of neighbors of all queries together.
+    size_t n_results() const { return indices_.size(); }
+
+    /// Return the first entry of each row, followed by ``n_results()``.
+    std::span<const size_t> offsets() const { return offsets_; }
+    /// Return the IDs of all rows, one row after another.
+    std::span<const Idx> indices() const { return indices_; }
+    /// Return the distances of all rows, one row after another.
+    std::span<const float> distances() const { return distances_; }
+
+    /// Return the IDs of the neighbors of ``query``.
+    std::span<const Idx> indices(size_t query) const {
+        return indices().subspan(offsets_[query], n_neighbors(query));
+    }
+    /// Return the distances of the neighbors of ``query``.
+    std::span<const float> distances(size_t query) const {
+        return distances().subspan(offsets_[query], n_neighbors(query));
+    }
+
+    ///
+    /// @brief Return the ID for the requested position.
+    ///
+    /// @param query The query index to lookup. Must be in `[0, n_queries())`.
+    /// @param neighbor The neighbor number to return. Must be in
+    ///     `[0, n_neighbors(query))`.
+    ///
+    Idx index(size_t query, size_t neighbor) const {
+        return indices_[offsets_[query] + neighbor];
+    }
+    /// Return the distance for the requested position. See ``index``.
+    float distance(size_t query, size_t neighbor) const {
+        return distances_[offsets_[query] + neighbor];
+    }
+
+    ///
+    /// @brief Replace the contents with the rows of ``blocks``.
+    ///
+    /// @param n_queries The number of queries. A query no block has a row for gets an
+    ///     empty one.
+    /// @param blocks Rows of distinct queries in `[0, n_queries)`. Their contents are
+    ///     unspecified afterwards.
+    ///
+    void assign(size_t n_queries, std::span<RangeQueryRows<Idx>> blocks) {
+        offsets_.assign(n_queries + 1, 0);
+        for (const auto& block : blocks) {
+            assert(block.first_query_ + block.n_queries() <= n_queries);
+            size_t row_begin = 0;
+            for (size_t i = 0, imax = block.n_queries(); i < imax; ++i) {
+                offsets_[block.first_query_ + i + 1] = block.ends_[i] - row_begin;
+                row_begin = block.ends_[i];
+            }
+        }
+        std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
+
+        // A single block already holds the rows the way they are stored here.
+        if (blocks.size() == 1 && blocks[0].indices_.size() == offsets_.back()) {
+            indices_.swap(blocks[0].indices_);
+            distances_.swap(blocks[0].distances_);
+            return;
+        }
+
+        indices_.resize(offsets_.back());
+        distances_.resize(offsets_.back());
+        for (const auto& block : blocks) {
+            if (block.ends_.empty()) {
+                continue;
+            }
+            const auto at = static_cast<std::ptrdiff_t>(offsets_[block.first_query_]);
+            const size_t count = block.ends_.back();
+            std::copy_n(block.indices_.begin(), count, indices_.begin() + at);
+            std::copy_n(block.distances_.begin(), count, distances_.begin() + at);
+        }
+    }
+
+  private:
+    std::vector<size_t> offsets_ = std::vector<size_t>(1, 0);
+    std::vector<Idx> indices_{};
+    std::vector<float> distances_{};
+};
 
 } // namespace svs
