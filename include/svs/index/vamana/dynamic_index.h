@@ -503,10 +503,11 @@ class MutableVamanaIndex {
         if (status_.size() != data_.size()) {
             throw ANNEXCEPTION("Status size does not match data size");
         }
-        // TODO: There is the logical error in the add_points() method that needs to be
-        // addressed to make the following code correct:
-        // first_empty_ = std::find(status_.begin(), status_.end(), SlotMetadata::Empty)
-        //                - status_.begin();
+        // Restored indexes may contain empty slots from an earlier consolidation.
+        // Start the default add path at the first one instead of appending past them.
+        first_empty_ = static_cast<size_t>(
+            std::find(status_.begin(), status_.end(), SlotMetadata::Empty) - status_.begin()
+        );
     }
 
     ///// Scratchspace
@@ -883,9 +884,9 @@ class MutableVamanaIndex {
     /// @param points Dataset of points to add.
     /// @param external_ids The external IDs of the corresponding points. Must be a
     ///     container implementing forward iteration.
-    /// @param reuse_empty A flag that determines whether to reuse empty entries that may
-    /// exist after deletion and consolidation. When enabled, scan from the beginning to
-    /// find and fill these empty entries when adding new points.
+    /// @param reuse_empty A flag that determines whether to scan from slot zero for empty
+    /// entries. The default path starts at the first known empty slot, which is lowered by
+    /// consolidation and restored when loading an index. When enabled, scan from the beginning.
     ///
     template <data::ImmutableMemoryDataset Points, class ExternalIds>
     std::vector<size_t> add_points(
@@ -1239,10 +1240,13 @@ class MutableVamanaIndex {
             check_is_deleted
         );
 
-        // After consolidation - set all `Deleted` slots to `Empty`.
-        for (auto& status : status_) {
-            if (status == SlotMetadata::Deleted) {
-                status = SlotMetadata::Empty;
+        // After consolidation, set deleted slots to empty and lower the allocation
+        // cursor to the earliest slot that can now be reused. This keeps the default
+        // add_points() path efficient: it scans only from the first known empty slot.
+        for (size_t i = 0; i < status_.size(); ++i) {
+            if (status_[i] == SlotMetadata::Deleted) {
+                status_[i] = SlotMetadata::Empty;
+                first_empty_ = std::min(first_empty_, i);
             }
         }
     }
