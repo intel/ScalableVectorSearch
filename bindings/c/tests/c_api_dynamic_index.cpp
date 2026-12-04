@@ -435,6 +435,121 @@ CATCH_TEST_CASE("C API Dynamic Index Memory", "[c_api][index][memory][dynamic]")
         svs_index_free(index);
     }
 
+    CATCH_SECTION("Consolidation Reuses Freed Slots Through the C API") {
+        constexpr size_t NUM_REUSED = 32;
+        const size_t reuse_block_size_bytes =
+            NUM_VECTORS * DIMENSION * sizeof(float);
+        svs_index_h index = svs_index_build_dynamic(
+            builder, data.data(), ids.data(), NUM_VECTORS, reuse_block_size_bytes, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        std::vector<size_t> deleted_ids(NUM_REUSED);
+        for (size_t i = 0; i < NUM_REUSED; ++i) {
+            deleted_ids[i] = i;
+        }
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, deleted_ids.data(), deleted_ids.size(), nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(svs_index_dynamic_consolidate(index, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        svs_memory_breakdown_t before = SVS_INIT_MEMORY_BREAKDOWN();
+        CATCH_REQUIRE(svs_index_get_memory_breakdown(index, &before, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        std::vector<float> new_data;
+        generate_test_data(new_data, NUM_REUSED, DIMENSION);
+        std::vector<size_t> new_ids(NUM_REUSED);
+        for (size_t i = 0; i < NUM_REUSED; ++i) {
+            new_ids[i] = NUM_VECTORS + i;
+        }
+        size_t added_count = 0;
+        CATCH_REQUIRE(svs_index_dynamic_add_points(
+            index, new_data.data(), new_ids.data(), NUM_REUSED, &added_count, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(added_count == NUM_REUSED);
+
+        svs_memory_breakdown_t after = SVS_INIT_MEMORY_BREAKDOWN();
+        CATCH_REQUIRE(svs_index_get_memory_breakdown(index, &after, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+        // Reusing the consolidated slots must not allocate additional graph or data blocks.
+        CATCH_REQUIRE(after.data_bytes == before.data_bytes);
+        CATCH_REQUIRE(after.graph_bytes == before.graph_bytes);
+
+        for (size_t id : deleted_ids) {
+            bool has_id = true;
+            CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &has_id, error));
+            CATCH_REQUIRE_FALSE(has_id);
+        }
+        for (size_t id : new_ids) {
+            bool has_id = false;
+            CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &has_id, error));
+            CATCH_REQUIRE(has_id);
+        }
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Loaded Consolidated Index Reuses Freed Slots") {
+        constexpr size_t NUM_REUSED = 32;
+        const size_t reuse_block_size_bytes =
+            NUM_VECTORS * DIMENSION * sizeof(float);
+        svs_index_h index = svs_index_build_dynamic(
+            builder, data.data(), ids.data(), NUM_VECTORS, reuse_block_size_bytes, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        std::vector<size_t> deleted_ids(NUM_REUSED);
+        for (size_t i = 0; i < NUM_REUSED; ++i) {
+            deleted_ids[i] = i;
+        }
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, deleted_ids.data(), deleted_ids.size(), nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(svs_index_dynamic_consolidate(index, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        TempDir temp_dir;
+        auto temp_path = temp_dir.path();
+        const char* directory = temp_path.c_str();
+        CATCH_REQUIRE(svs_index_save(index, directory, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+        svs_index_free(index);
+
+        svs_index_h loaded_index = svs_index_load_dynamic(builder, directory, reuse_block_size_bytes, error);
+        CATCH_REQUIRE(loaded_index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        svs_memory_breakdown_t before = SVS_INIT_MEMORY_BREAKDOWN();
+        CATCH_REQUIRE(svs_index_get_memory_breakdown(loaded_index, &before, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        std::vector<float> new_data;
+        generate_test_data(new_data, NUM_REUSED, DIMENSION);
+        std::vector<size_t> new_ids(NUM_REUSED);
+        for (size_t i = 0; i < NUM_REUSED; ++i) {
+            new_ids[i] = NUM_VECTORS + i;
+        }
+        size_t added_count = 0;
+        CATCH_REQUIRE(svs_index_dynamic_add_points(
+            loaded_index, new_data.data(), new_ids.data(), NUM_REUSED, &added_count, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(added_count == NUM_REUSED);
+
+        svs_memory_breakdown_t after = SVS_INIT_MEMORY_BREAKDOWN();
+        CATCH_REQUIRE(svs_index_get_memory_breakdown(loaded_index, &after, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(after.data_bytes == before.data_bytes);
+        CATCH_REQUIRE(after.graph_bytes == before.graph_bytes);
+        svs_index_free(loaded_index);
+    }
+
     CATCH_SECTION("Estimate Memory vs Actual Breakdown") {
         // Build a dynamic index and compare its actual memory breakdown against
         // the pre-build estimate produced by
