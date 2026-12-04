@@ -26,6 +26,7 @@
 // Standard library
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]") {
@@ -98,6 +99,30 @@ CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]")
         for (size_t i = 0; i < NUM_QUERIES * K; ++i) {
             CATCH_REQUIRE(results.distances[i] >= 0.0f);
         }
+
+        // Search with a buffer capacity above the search window size.
+        CATCH_REQUIRE(
+            svs_search_params_vamana_set_buffer_capacity(search_params, 100, error)
+        );
+        svs_search_results_t capacity_results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_topk(
+            index,
+            queries.data(),
+            NUM_QUERIES,
+            K,
+            &capacity_results,
+            search_params,
+            nullptr,
+            error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(capacity_results.num_queries == NUM_QUERIES);
+        for (size_t i = 0; i < NUM_QUERIES; ++i) {
+            CATCH_REQUIRE(
+                capacity_results.offsets[i + 1] - capacity_results.offsets[i] == K
+            );
+        }
+        svs_search_results_free(&capacity_results);
 
         // Cleanup
         svs_search_results_free(&results);
@@ -633,6 +658,108 @@ CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]")
     }
 }
 
+CATCH_TEST_CASE("C API Index Search Parameters", "[c_api][index][search_params]") {
+    const size_t NUM_VECTORS = 100;
+    const size_t DIMENSION = 32;
+    const size_t BLOCK_SIZE = 1024 * 1024;
+    const size_t SEARCH_WINDOW_SIZE = 50;
+
+    std::vector<float> data;
+    generate_test_data(data, NUM_VECTORS, DIMENSION);
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm =
+        svs_algorithm_create_vamana(16, 32, SEARCH_WINDOW_SIZE, error);
+    CATCH_REQUIRE(algorithm != nullptr);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(builder != nullptr);
+
+    auto check = [&](bool dynamic) {
+        svs_index_h index =
+            dynamic ? svs_index_build_dynamic(
+                          builder, data.data(), nullptr, NUM_VECTORS, BLOCK_SIZE, error
+                      )
+                    : svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        const auto built = get_prefetch(index, error);
+
+        CATCH_REQUIRE(svs_index_get_search_params(nullptr, error) == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        svs_search_params_h params = svs_index_get_search_params(index, error);
+        CATCH_REQUIRE(params != nullptr);
+        size_t value = 0;
+        CATCH_REQUIRE(svs_search_params_vamana_get_window_size(params, &value, error));
+        CATCH_REQUIRE(value == SEARCH_WINDOW_SIZE);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(params, nullptr, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(params, nullptr, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        svs_search_params_free(params);
+
+        // Created parameters carry no prefetch settings.
+        params = svs_search_params_create_vamana(SEARCH_WINDOW_SIZE, error);
+        CATCH_REQUIRE(params != nullptr);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(params, &value, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(params, &value, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        // Set settings are read back, and searching with them leaves the index's own.
+        const std::pair<size_t, size_t> custom{built.first + 1, built.second + 1};
+        CATCH_REQUIRE(
+            svs_search_params_set_prefetch(params, custom.first, custom.second, error)
+        );
+        CATCH_REQUIRE(svs_search_params_get_prefetch_lookahead(params, &value, error));
+        CATCH_REQUIRE(value == custom.first);
+        CATCH_REQUIRE(svs_search_params_get_prefetch_step(params, &value, error));
+        CATCH_REQUIRE(value == custom.second);
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_topk(
+            index, data.data(), 1, 1, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        svs_search_results_free(&results);
+        CATCH_REQUIRE(get_prefetch(index, error) == built);
+        svs_search_params_free(params);
+
+        CATCH_REQUIRE_FALSE(svs_search_params_set_prefetch(nullptr, 1, 1, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(nullptr, &value, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(nullptr, &value, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        // Saving and loading preserves the settings.
+        TempDir dir;
+        CATCH_REQUIRE(svs_index_save(index, dir.string().c_str(), error));
+        svs_index_h loaded =
+            dynamic
+                ? svs_index_load_dynamic(builder, dir.string().c_str(), BLOCK_SIZE, error)
+                : svs_index_load(builder, dir.string().c_str(), error);
+        CATCH_REQUIRE(loaded != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(get_prefetch(loaded, error) == built);
+
+        svs_index_free(loaded);
+        svs_index_free(index);
+    };
+
+    CATCH_SECTION("Static") { check(false); }
+    CATCH_SECTION("Dynamic") { check(true); }
+
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
+}
+
 CATCH_TEST_CASE("C API Threadpool Management", "[c_api][index][threadpool]") {
     const size_t NUM_VECTORS = 100;
     const size_t DIMENSION = 32;
@@ -1134,6 +1261,21 @@ CATCH_TEST_CASE("C API Index Memory Management", "[c_api][index][memory]") {
         CATCH_REQUIRE(success);
         CATCH_REQUIRE(svs_error_ok(error));
         CATCH_REQUIRE(many_neighbors_size >= params_size);
+
+        // A buffer capacity above the search window size grows the estimate.
+        svs_search_params_h capacity_params = svs_search_params_create_vamana(50, error);
+        CATCH_REQUIRE(capacity_params != nullptr);
+        CATCH_REQUIRE(
+            svs_search_params_vamana_set_buffer_capacity(capacity_params, 400, error)
+        );
+        size_t capacity_size = 0;
+        success = svs_index_builder_estimate_search_memory(
+            builder, NUM_QUERIES, K, capacity_params, nullptr, &capacity_size, error
+        );
+        CATCH_REQUIRE(success);
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(capacity_size > params_size);
+        svs_search_params_free(capacity_params);
 
         // The estimate grows if filtering is applied.
         bool (*is_member)(void*, size_t) = [](void*, size_t) { return true; };

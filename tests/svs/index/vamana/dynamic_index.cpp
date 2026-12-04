@@ -17,14 +17,18 @@
 // header under test.
 #include "svs/index/vamana/dynamic_index.h"
 #include "svs/index/vamana/consolidate.h"
+#include "svs/index/vamana/index.h"
 
 // stl
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -445,12 +449,16 @@ CATCH_TEST_CASE("MutableVamana Index Memory Usage", "[graph_index][dynamic_index
     const size_t expected_graph_bytes = index.view_graph().get_data().capacity() *
                                         index.view_graph().get_data().element_size();
     using Index = decltype(index);
+    using ExternalId = typename Index::external_id_type;
+    using InternalId = typename Index::internal_id_type;
+    const size_t translator_bytes = index.view_translator().get_memory_usage();
+    CATCH_REQUIRE(
+        translator_bytes >= indices.size() * (sizeof(ExternalId) + sizeof(InternalId)) +
+                                indices.size() * sizeof(ExternalId)
+    );
     const size_t expected_metadata_bytes =
-        data_size * sizeof(svs::index::vamana::SlotMetadata) +
-        sizeof(typename Index::internal_id_type) +
-        2 * indices.size() *
-            (sizeof(typename Index::external_id_type) +
-             sizeof(typename Index::internal_id_type));
+        data_size * sizeof(svs::index::vamana::SlotMetadata) + sizeof(InternalId) +
+        translator_bytes;
     const size_t expected_total_bytes =
         expected_data_bytes + expected_graph_bytes + expected_metadata_bytes;
 
@@ -463,4 +471,194 @@ CATCH_TEST_CASE("MutableVamana Index Memory Usage", "[graph_index][dynamic_index
     CATCH_REQUIRE(breakdown.total() == expected_total_bytes);
     const size_t usage = index.get_memory_breakdown().total();
     CATCH_REQUIRE(usage == expected_total_bytes);
+}
+
+CATCH_TEST_CASE("Vamana Cancelled Search", "[graph_index][dynamic_index][cancel]") {
+    using Distance = svs::distance::DistanceL2;
+    const size_t num_neighbors = 10;
+    auto data = test_dataset::data_f32();
+    auto queries = test_dataset::queries();
+    auto sp = svs::index::vamana::VamanaSearchParameters{};
+    sp.buffer_config_ = svs::index::vamana::SearchBufferConfig{20};
+    svs::index::vamana::VamanaBuildParameters parameters{1.2, 64, 10, 20, 10, true};
+
+    // ``to_row`` maps a returned ID to the row of ``data`` holding its vector; ``live``
+    // says whether that row is still in the index.
+    auto check = [&](auto& index, auto to_row, auto live) {
+        auto exact = [&](size_t id, size_t q) {
+            float sum = 0;
+            for (size_t d = 0; d < queries.dimensions(); ++d) {
+                float diff = data.get_datum(to_row(id))[d] - queries.get_datum(q)[d];
+                sum += diff * diff;
+            }
+            return sum;
+        };
+        const size_t marker = std::numeric_limits<size_t>::max();
+        auto search = [&](auto cancel) {
+            svs::QueryResult<size_t> results{queries.size(), num_neighbors};
+            index.search(results.view(), queries.cview(), sp, cancel);
+            return results;
+        };
+
+        // A predicate that never fires gives the same results as no predicate.
+        svs::QueryResult<size_t> reference{queries.size(), num_neighbors};
+        index.search(reference.view(), queries.cview(), sp);
+        auto never = search(svs::lib::Returns(svs::lib::Const<false>()));
+        for (size_t q = 0; q < queries.size(); ++q) {
+            for (size_t j = 0; j < num_neighbors; ++j) {
+                CATCH_REQUIRE(reference.index(q, j) != marker);
+                CATCH_REQUIRE(live(to_row(reference.index(q, j))));
+                CATCH_REQUIRE(never.index(q, j) == reference.index(q, j));
+                CATCH_REQUIRE(never.distance(q, j) == reference.distance(q, j));
+            }
+        }
+
+        // Fire after a number of polls: each row is a prefix of live neighbors (nearest
+        // first, exact distances), followed only by markers.
+        std::atomic<size_t> polls{0};
+        auto results = search([&]() { return polls.fetch_add(1) >= 500; });
+        size_t partial = 0;
+        for (size_t q = 0; q < queries.size(); ++q) {
+            size_t valid = 0;
+            while (valid < num_neighbors && results.index(q, valid) != marker) {
+                size_t id = results.index(q, valid);
+                CATCH_REQUIRE(live(to_row(id)));
+                CATCH_REQUIRE(results.distance(q, valid) == Catch::Approx(exact(id, q)));
+                CATCH_REQUIRE(
+                    (valid == 0 ||
+                     results.distance(q, valid - 1) <= results.distance(q, valid))
+                );
+                ++valid;
+            }
+            for (size_t j = valid; j < num_neighbors; ++j) {
+                CATCH_REQUIRE(results.index(q, j) == marker);
+            }
+            partial += valid < num_neighbors;
+        }
+        CATCH_REQUIRE(partial > 0);
+    };
+
+    CATCH_SECTION("Static index") {
+        auto index = svs::index::vamana::auto_build(parameters, data, Distance(), 2);
+        check(
+            index, [](size_t id) { return id; }, [](size_t) { return true; }
+        );
+    }
+
+    CATCH_SECTION("Dynamic index with deletions and external IDs") {
+        std::vector<size_t> ids(data.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = 1000 + 3 * i;
+        }
+        auto index = svs::index::vamana::MutableVamanaIndex(
+            parameters, test_dataset::data_blocked_f32(), ids, Distance(), 2
+        );
+        std::vector<size_t> deleted;
+        for (size_t i = 0; i < ids.size(); i += 7) {
+            deleted.push_back(ids[i]);
+        }
+        // Row `i` has external ID `1000 + 3 * i`; delete every 7th row.
+        index.delete_entries(deleted);
+        check(
+            index,
+            [](size_t id) { return (id - 1000) / 3; },
+            [](size_t row) { return row % 7 != 0; }
+        );
+
+        // The batch iterator forwards ``cancel`` too: a search cancelled before it starts
+        // is not topped up from the live IDs, while an uncancelled one fills the batch.
+        const size_t batch = 50;
+        auto query_datum = queries.get_datum(0);
+        auto query = std::span<const float>(query_datum.data(), query_datum.size());
+        auto full = index.make_batch_iterator(query);
+        full.next(batch);
+        CATCH_REQUIRE(full.size() == batch);
+        auto cancelled = index.make_batch_iterator(query);
+        cancelled.next(batch, []() { return true; });
+        CATCH_REQUIRE(cancelled.size() < batch);
+    }
+
+    // Without any cancel, a row with fewer than k live points holds them first, then
+    // markers.
+    auto check_short = [&](auto& index, auto to_row, size_t live) {
+        const size_t marker = std::numeric_limits<size_t>::max();
+        svs::QueryResult<size_t> results{queries.size(), num_neighbors};
+        index.search(results.view(), queries.cview(), sp);
+        for (size_t q = 0; q < queries.size(); ++q) {
+            std::set<size_t> seen;
+            for (size_t j = 0; j < live; ++j) {
+                CATCH_REQUIRE(results.index(q, j) != marker);
+                CATCH_REQUIRE(to_row(results.index(q, j)) < live);
+                seen.insert(results.index(q, j));
+            }
+            CATCH_REQUIRE(seen.size() == live);
+            for (size_t j = live; j < num_neighbors; ++j) {
+                CATCH_REQUIRE(results.index(q, j) == marker);
+            }
+        }
+    };
+
+    CATCH_SECTION("Static index with fewer than k points") {
+        const size_t live = 5;
+        svs::data::SimpleData<float> small(live, data.dimensions());
+        for (size_t i = 0; i < live; ++i) {
+            small.set_datum(i, data.get_datum(i));
+        }
+        auto index = svs::index::vamana::auto_build(parameters, small, Distance(), 2);
+        check_short(
+            index, [](size_t id) { return id; }, live
+        );
+    }
+
+    CATCH_SECTION("Dynamic index with fewer than k live points") {
+        const size_t live = 5;
+        std::vector<size_t> ids(data.size());
+        std::iota(ids.begin(), ids.end(), size_t{0});
+        auto index = svs::index::vamana::MutableVamanaIndex(
+            parameters, test_dataset::data_blocked_f32(), ids, Distance(), 2
+        );
+        index.delete_entries(std::span<const size_t>(ids).subspan(live));
+        check_short(
+            index, [](size_t id) { return id; }, live
+        );
+    }
+}
+
+// The entry point reaches only a few of the points: a search pads its row instead of
+// filling it with points the graph does not lead to.
+CATCH_TEST_CASE("Vamana Search Of A Disconnected Graph", "[graph_index][dynamic_index]") {
+    const size_t num_points = 16;
+    const size_t num_reachable = 4;
+    const size_t num_neighbors = 8;
+
+    auto data = svs::data::BlockedData<float>(num_points, 2);
+    auto graph = svs::graphs::SimpleBlockedGraph<uint32_t>(num_points, num_points);
+    for (uint32_t i = 0; i < num_points; ++i) {
+        data.set_datum(i, std::vector<float>{svs::lib::narrow<float>(i), 0.0f});
+        if (i != 0 && i < num_reachable) {
+            graph.add_edge(0, i);
+            graph.add_edge(i, 0);
+        }
+    }
+    auto index = svs::index::vamana::MutableVamanaIndex{
+        std::move(graph),
+        std::move(data),
+        uint32_t{0},
+        svs::distance::DistanceL2(),
+        svs::threads::UnitRange<size_t>(0, num_points),
+        1};
+
+    auto queries = svs::data::SimpleData<float>(1, 2);
+    queries.set_datum(0, std::vector<float>{0.0f, 0.0f});
+    auto results = svs::QueryResult<size_t>(1, num_neighbors);
+    index.search(
+        results.view(),
+        queries.cview(),
+        svs::index::vamana::VamanaSearchParameters{
+            {num_neighbors, num_neighbors}, false, 0, 0}
+    );
+    for (size_t j = 0; j < num_neighbors; ++j) {
+        const size_t marker = std::numeric_limits<size_t>::max();
+        CATCH_REQUIRE(results.index(0, j) == (j < num_reachable ? j : marker));
+    }
 }

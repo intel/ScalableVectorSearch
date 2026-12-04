@@ -597,7 +597,8 @@ struct svs_memory_breakdown {
 /// With SVS_SYNC_KIND_FINE_GRAIN, the handle is backed by a concurrent index that
 /// synchronizes updates itself: add_points, delete_points, consolidate and compact take a
 /// shared lock and run alongside searches and each other (compact still waits for
-/// in-flight operations inside the index). Only save, set_num_threads, memory queries
+/// in-flight operations inside the index). save also takes a shared lock: it runs
+/// alongside searches and makes writers wait. Only set_num_threads, memory queries
 /// and use as a conversion source take an exclusive lock.
 ///
 /// @remarks Synchronization covers operations on the index only:
@@ -932,6 +933,93 @@ SVS_API svs_search_params_h svs_search_params_create_vamana(
 /// @brief Free the search parameters handle
 /// @param params The search parameters handle to free
 SVS_API void svs_search_params_free(svs_search_params_h params);
+
+/// @brief Get the search window size of Vamana search parameters
+/// @param params The Vamana search parameters handle
+/// @param out_window_size Pointer to store the search window size
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+SVS_API bool svs_search_params_vamana_get_window_size(
+    svs_search_params_h params, size_t* out_window_size, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the search buffer capacity of Vamana search parameters
+/// @param params The Vamana search parameters handle
+/// @param out_buffer_capacity Pointer to store the search buffer capacity
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+SVS_API bool svs_search_params_vamana_get_buffer_capacity(
+    svs_search_params_h params, size_t* out_buffer_capacity, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Set the search buffer capacity of Vamana search parameters
+/// @param params The Vamana search parameters handle
+/// @param buffer_capacity The search buffer capacity
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if buffer_capacity is less than the search window
+/// size
+SVS_API bool svs_search_params_vamana_set_buffer_capacity(
+    svs_search_params_h params, size_t buffer_capacity, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the number of search iterations ahead for which candidate vectors are
+/// prefetched
+/// @param params The search parameters handle
+/// @param out_prefetch_lookahead Pointer to store the prefetch lookahead; 0 means
+/// prefetching is disabled
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks Search parameters carry prefetch settings if they were obtained with
+/// svs_index_get_search_params or the settings were set with
+/// svs_search_params_set_prefetch. A search given @p params uses these settings, even on
+/// an index other than the one they were read from; a search given parameters without
+/// them uses the searched index's own. A search with an ID filter always uses the
+/// searched index's own settings, because filtered search runs through the index's batch
+/// iterator, which takes no search parameters. An index estimates its settings from its
+/// stored vectors when it is built, and restores the saved settings when it is loaded. A
+/// converted index keeps the source's settings unless the estimate for the new storage
+/// differs from the source's, in which case it re-estimates them.
+/// @error SVS_ERROR_INVALID_ARGUMENT if params or out_prefetch_lookahead is NULL, if
+/// params is not Vamana search parameters, or if params carries no prefetch settings
+SVS_API bool svs_search_params_get_prefetch_lookahead(
+    svs_search_params_h params,
+    size_t* out_prefetch_lookahead,
+    svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the prefetch step, which controls how quickly prefetching ramps up to the
+/// lookahead at the start of a search
+/// @param params The search parameters handle
+/// @param out_prefetch_step Pointer to store the prefetch step
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks See svs_search_params_get_prefetch_lookahead.
+/// @error SVS_ERROR_INVALID_ARGUMENT if params or out_prefetch_step is NULL, if params
+/// is not Vamana search parameters, or if params carries no prefetch settings
+SVS_API bool svs_search_params_get_prefetch_step(
+    svs_search_params_h params, size_t* out_prefetch_step, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Set the prefetch settings that a search given these parameters uses
+/// @param params The search parameters handle
+/// @param prefetch_lookahead The number of search iterations ahead for which candidate
+/// vectors are prefetched; 0 disables prefetching
+/// @param prefetch_step How quickly prefetching ramps up to the lookahead at the start of
+/// a search; 0 disables prefetching
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks Both settings are set together because an index estimates them jointly from
+/// its stored vectors. See svs_search_params_get_prefetch_lookahead for how a search
+/// uses them.
+/// @error SVS_ERROR_INVALID_ARGUMENT if params is NULL or is not Vamana search
+/// parameters, the only algorithm whose search uses these settings
+SVS_API bool svs_search_params_set_prefetch(
+    svs_search_params_h params,
+    size_t prefetch_lookahead,
+    size_t prefetch_step,
+    svs_error_h out_err /*=NULL*/
+);
 
 /// @brief Create a simple storage configuration
 /// @param data_type The data type of the vectors
@@ -1411,6 +1499,27 @@ SVS_API svs_index_h svs_index_load_stream_dynamic(
     svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Load a dynamic index from a caller-supplied stream with explicit parameters
+/// @param builder The index builder handle (used for configuration)
+/// @param stream The stream interface to read the index from
+/// @param params Pointer to the dynamic index parameters structure, or NULL for defaults
+/// @param out_err An optional error handle to capture errors
+/// @return A handle to the loaded dynamic index
+/// @remarks The block parameters only affect the in-memory layout, not the on-disk
+/// format. The sync kind is not persisted with the index and must be passed on every load.
+/// @remarks The operations table is copied, but @p stream->self is retained as-is. It only
+///   needs to remain valid until this function returns.
+/// @remarks Accepts both the native stream encoding and a packed directory archive. The
+///   native encoding carries no total length, so a load may read up to 64 KiB past the end
+///   of the index; frame the payload if embedding it in a larger stream.
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p params is invalid (see svs_dynamic_index_params)
+SVS_API svs_index_h svs_index_load_stream_dynamic_ex(
+    svs_index_builder_h builder,
+    svs_stream_i stream,
+    const svs_dynamic_index_params_t* params /*=NULL*/,
+    svs_error_h out_err /*=NULL*/
+);
+
 /// @brief Convert an index using new builder configuration
 /// @param builder The index builder handle (used for configuration)
 /// @param src_index The source index handle to convert from
@@ -1695,6 +1804,22 @@ SVS_API bool svs_index_get_num_threads(
 SVS_API bool svs_index_set_num_threads(
     svs_index_h index, size_t num_threads, svs_error_h out_err /*=NULL*/
 );
+
+/// @brief Get the search window size, search buffer capacity and prefetch settings the
+/// index currently uses by default
+/// @param index The index handle
+/// @param out_err An optional error handle to capture errors
+/// @return A new search parameters handle, to be freed with svs_search_params_free, or
+/// NULL on failure
+/// @remarks Unlike parameters from svs_search_params_create_vamana, the returned handle
+/// carries the index's prefetch settings; see svs_search_params_get_prefetch_lookahead.
+/// Other search settings of the index are not carried, so a search with the handle uses
+/// the searched index's own.
+/// @error On failure, if out_err is provided, it will contain:
+/// - SVS_ERROR_INVALID_ARGUMENT if index is NULL
+/// - SVS_ERROR_RUNTIME for other runtime failures
+SVS_API svs_search_params_h
+svs_index_get_search_params(svs_index_h index, svs_error_h out_err /*=NULL*/);
 
 /// @brief Get the total memory usage of the index in bytes
 /// @param index The index handle

@@ -54,6 +54,8 @@ template <std::integral I> struct RestartInitializer {
             return;
         }
 
+        // Let ids dropped from the buffer be inserted again in the larger window.
+        buffer.reset_visited_to_contents();
         // Otherwise, sort the buffer to prepare for the next search.
         buffer.sort();
     }
@@ -307,9 +309,17 @@ class BatchIteratorBase {
                 scratchspace_.scratch,
                 lib::as_const_span(query_),
                 search_closure,
-                *parent_
+                *parent_,
+                cancel
             );
         });
+
+        if constexpr (Index::needs_id_translation) {
+            // A search continuing from the previous batch can run out of candidates.
+            extensions::check_and_supplement_search_buffer(
+                *parent_, scratchspace_.buffer, lib::as_const_span(query_), cancel
+            );
+        }
 
         ++iteration_;
         restart_search_ = false;
