@@ -194,7 +194,7 @@ template <typename Filter> class FilteredValidBuilder {
   public:
     FilteredValidBuilder(
         const lib::SegmentedVector<SlotMetadata>& status,
-        const IDTranslator& translator,
+        const ConcurrentIDTranslator& translator,
         std::shared_mutex& translator_mutex,
         const Filter& filter,
         const void* owner
@@ -228,7 +228,7 @@ template <typename Filter> class FilteredValidBuilder {
 
   private:
     const lib::SegmentedVector<SlotMetadata>& status_;
-    const IDTranslator& translator_;
+    const ConcurrentIDTranslator& translator_;
     std::shared_mutex& translator_mutex_;
     const Filter& filter_;
     const void* owner_;
