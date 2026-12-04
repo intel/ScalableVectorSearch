@@ -125,6 +125,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/logging.cpp
     ${TEST_DIR}/svs/core/kmeans.cpp
     ${TEST_DIR}/svs/core/medioid.cpp
+    ${TEST_DIR}/svs/core/query_result.cpp
     ${TEST_DIR}/svs/core/recall.cpp
     ${TEST_DIR}/svs/core/translation.cpp
     # Index Specific Functionality

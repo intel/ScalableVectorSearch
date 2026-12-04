@@ -959,6 +959,16 @@ class MutableVamanaIndex {
         return std::shared_lock<std::shared_mutex>(*translator_mutex_);
     }
 
+    // A concurrent remap may have changed what the filter says about a result: ask again.
+    template <typename Filter> bool recheck_filter(const Filter& filter, size_t id) const {
+        if constexpr (std::is_same_v<Filter, AcceptAll>) {
+            return true;
+        } else {
+            FilterScope scope{this};
+            return filter(id);
+        }
+    }
+
     // The search of a query ends when `done` is satisfied, or early when `early` asks for
     // it: it then keeps the results it found, so a query starting after that has none.
     // `completed` is cleared if it ended early.
@@ -1098,17 +1108,13 @@ class MutableVamanaIndex {
         translate_to_external(results.indices());
 
         if constexpr (!std::is_same_v<Filter, AcceptAll>) {
-            // A concurrent remap may have changed the answer: re-check the final ids.
             constexpr auto sentinel =
                 type_traits::sentinel_v<Neighbor<I>, distance::compare_t<Dist>>;
             for (size_t i = 0; i < results.n_queries(); ++i) {
                 for (size_t j = 0; j < results.n_neighbors(); ++j) {
                     auto id = results.index(i, j);
-                    if (id != sentinel.id()) {
-                        FilterScope scope{this};
-                        if (!filter(id)) {
-                            results.index(i, j) = sentinel.id();
-                        }
+                    if (id != sentinel.id() && !recheck_filter(filter, id)) {
+                        results.index(i, j) = sentinel.id();
                     }
                     // Also covers ids a concurrent erase left without a translation.
                     if (results.index(i, j) == sentinel.id()) {
@@ -1117,6 +1123,83 @@ class MutableVamanaIndex {
                 }
             }
         }
+        return completed;
+    }
+
+    /// See ``VamanaIndex::range_search``. Deleted points are never returned, and a
+    /// neighbor consolidated while the search ran is dropped.
+    template <
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        const Queries& queries,
+        float radius,
+        const search_parameters_type& sp,
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
+    ) {
+        check_range_search_config(sp.buffer_config_);
+        // One block of rows for each thread: `parallel_for` runs no more of them.
+        auto blocks =
+            std::vector<RangeQueryRows<size_t>>(std::min(queries.size(), threadpool_.size())
+            );
+        std::atomic<bool> completed{true};
+        // Internal IDs must retain their meaning until translation has completed.
+        auto compact_lock = lock_storage_shared();
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{queries.size()},
+            [&](const auto is, uint64_t tid) {
+                auto buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
+                    sp.buffer_config_,
+                    radius,
+                    distance::comparator(distance_),
+                    sp.search_buffer_visited_set_};
+
+                auto prefetch_parameters = GreedySearchPrefetchParameters{
+                    sp.prefetch_lookahead_, sp.prefetch_step_};
+
+                auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
+
+                const auto thread_indices = threads::UnitRange{is};
+                auto& rows = blocks[tid];
+                rows.restart(thread_indices.start());
+
+                bool thread_completed = true;
+                extensions::per_thread_range_search(
+                    data_,
+                    buffer,
+                    scratch,
+                    queries,
+                    thread_indices,
+                    greedy_search_closure(
+                        internal_search_builder(filter),
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    ),
+                    [&]() {
+                        {
+                            auto translation_lock = lock_for_translation();
+                            buffer.append_results(rows, [&](Idx internal) {
+                                return unsafe_translate_internal_id(internal);
+                            });
+                        }
+                        // The filter runs without the translation lock, as in the search.
+                        rows.erase_if([&](size_t id) {
+                            return id == no_external_id || !recheck_filter(filter, id);
+                        });
+                        rows.end_row();
+                    }
+                );
+                if (!thread_completed) {
+                    completed = false;
+                }
+            }
+        );
+        results.assign(queries.size(), blocks);
         return completed;
     }
 

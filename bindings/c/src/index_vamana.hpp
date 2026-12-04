@@ -48,7 +48,7 @@ struct IndexVamana : public Index {
         const IDFilterInterface* id_filter
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
@@ -106,7 +106,7 @@ struct DynamicIndexVamana : public DynamicIndex {
         const IDFilterInterface* id_filter
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
@@ -195,7 +195,7 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         const IDFilterInterface* id_filter
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
