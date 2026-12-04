@@ -195,13 +195,11 @@ template <typename Filter> class FilteredValidBuilder {
     FilteredValidBuilder(
         const lib::SegmentedVector<SlotMetadata>& status,
         const ConcurrentIDTranslator& translator,
-        std::shared_mutex& translator_mutex,
         const Filter& filter,
         const void* owner
     )
         : status_{status}
         , translator_{translator}
-        , translator_mutex_{translator_mutex}
         , filter_{filter}
         , owner_{owner} {}
 
@@ -211,14 +209,8 @@ template <typename Filter> class FilteredValidBuilder {
             std::atomic_ref<SlotMetadata>(const_cast<SlotMetadata&>(getindex(status_, i)))
                 .load(std::memory_order_acquire) == SlotMetadata::Valid;
         if (valid) {
-            size_t external;
-            // TODO: refactor translator to provide a more efficient way to get the external
-            // id without locking.
-            {
-                // Released before the filter runs so a slow filter cannot stall writers.
-                std::shared_lock lock{translator_mutex_};
-                external = translator_.get_external_or(i, no_external_id);
-            }
+            // No lock: ConcurrentIDTranslator reads internal->external against one writer.
+            const size_t external = translator_.get_external_or(i, no_external_id);
             // An erased slot has no external id and fails.
             FilterScope scope{owner_};
             valid = external != no_external_id && filter_(external);
@@ -229,7 +221,6 @@ template <typename Filter> class FilteredValidBuilder {
   private:
     const lib::SegmentedVector<SlotMetadata>& status_;
     const ConcurrentIDTranslator& translator_;
-    std::shared_mutex& translator_mutex_;
     const Filter& filter_;
     const void* owner_;
 };
@@ -298,8 +289,9 @@ class MutableVamanaIndex {
     // Wrapped in unique_ptr because std::atomic is not movable.
     std::unique_ptr<std::atomic<size_t>> num_valid_{
         std::make_unique<std::atomic<size_t>>(0)};
-    // Protects translator access: exclusive for writes (add/consolidate/compact),
-    // shared for reads (delete/search). Wrapped in unique_ptr for movability.
+    // Protects translator access: exclusive for writes (add/consolidate/compact), shared
+    // for external->internal reads and traversals. Internal->external reads take no lock.
+    // Wrapped in unique_ptr for movability.
     std::unique_ptr<std::shared_mutex> translator_mutex_{
         std::make_unique<std::shared_mutex>()};
     // Initialized single-vector insertions that may not yet have an incoming edge.
@@ -713,11 +705,10 @@ class MutableVamanaIndex {
     // Locking accessors (`foo`) acquire the shared lock; `unsafe_foo` accessors require
     // the caller to hold `lock_for_translation()`. Use the latter for batches or when
     // already holding the lock: `std::shared_mutex` is non-recursive, so reacquiring it
-    // can deadlock. Internal-to-external reads follow the same locking scheme.
+    // can deadlock.
     //
-    // TODO: `ConcurrentIDTranslator` would allow internal->external reads without the
-    // lock, but the accessors below do not rely on that. Consider using it to avoid
-    // unnecessary locks.
+    // Internal-to-external reads take no lock: `ConcurrentIDTranslator` allows them against
+    // one writer, and every writer holds the exclusive lock.
 
     ///
     /// @brief Get the internal ID mapped to be `e`.
@@ -779,15 +770,13 @@ class MutableVamanaIndex {
     /// @param i The internal ID to translate to an external ID.
     ///
     /// Returns `no_external_id` if `i` has no mapping (a concurrent consolidation erased
-    /// it).
+    /// it). Takes no lock: a concurrent writer's update of `i` is seen either before or
+    /// after.
     ///
-    size_t translate_internal_id(Idx i) const {
-        std::shared_lock lock{*translator_mutex_};
-        return unsafe_translate_internal_id(i);
-    }
+    size_t translate_internal_id(Idx i) const { return unsafe_translate_internal_id(i); }
 
     /// @copydoc translate_internal_id
-    /// Requires the caller to hold `lock_for_translation()`.
+    /// Same as `translate_internal_id`, kept for callers holding `lock_for_translation()`.
     size_t unsafe_translate_internal_id(Idx i) const {
         // Not `i` itself: an internal ID is no label, and a caller would report it as one.
         return translator_.get_external_or(i, no_external_id);
@@ -855,7 +844,6 @@ class MutableVamanaIndex {
     template <class Dims, class Base>
         requires(std::tuple_size_v<Dims> == 2)
     void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
-        std::shared_lock lock{*translator_mutex_};
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{getsize<0>(ids)},
@@ -943,8 +931,7 @@ class MutableVamanaIndex {
 
     template <typename Filter>
     FilteredValidBuilder<Filter> internal_search_builder(const Filter& filter) const {
-        return FilteredValidBuilder<Filter>{
-            status_, translator_, *translator_mutex_, filter, this};
+        return FilteredValidBuilder<Filter>{status_, translator_, filter, this};
     }
 
     /// @brief Shared lock taken first by every writer; waits behind a pending save().
@@ -966,8 +953,8 @@ class MutableVamanaIndex {
     }
 
     /// @brief RAII reader lock guarding translator_ against erase/remap by
-    /// consolidate/compact. Used by BatchIterator::next() to protect
-    /// internal->external ID translation.
+    /// consolidate/compact. Needed by external->internal lookups and traversals of the
+    /// translator; internal->external translation does not need it.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_for_translation() const {
         return std::shared_lock<std::shared_mutex>(*translator_mutex_);
     }
