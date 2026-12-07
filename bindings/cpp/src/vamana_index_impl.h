@@ -113,6 +113,10 @@ class VamanaIndexImpl {
 
     void add(const data::ConstSimpleDataView<float>& data) {
         if (!impl_) {
+            // A failed build must drop the borrowed pool too: a retried add() would
+            // otherwise run on it after the caller destroyed it.
+            auto drop_pool =
+                svs::lib::make_scope_guard([this]() noexcept { injected_pool_ = nullptr; });
             return init_impl(data);
         }
 

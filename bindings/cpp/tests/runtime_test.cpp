@@ -28,6 +28,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 
 // For memory tracking
 #include <fstream>
@@ -81,11 +82,15 @@ struct UsageInfo {
 struct CountingThreadPool : svs::runtime::v0::ThreadPoolInterface {
     size_t pool_size = 1;
     size_t num_calls = 0;
+    bool fail = false;
 
     size_t size() const override { return pool_size; }
 
     void parallel_for(size_t n, const std::function<void(size_t)>& fn) override {
         ++num_calls;
+        if (fail) {
+            throw std::runtime_error("injected pool failed");
+        }
         for (size_t i = 0; i < n; ++i) {
             fn(i);
         }
@@ -1053,6 +1058,39 @@ CATCH_TEST_CASE(
     status = index->search(nq, test_data.data(), k, distances.data(), labels.data());
     CATCH_REQUIRE(status.ok());
     CATCH_REQUIRE(pool.num_calls == calls_after_add);
+
+    svs::runtime::v0::VamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "Static Vamana retries a failed add without the injected pool",
+    "[runtime][static_vamana]"
+) {
+    const auto& test_data = get_test_data();
+    CountingThreadPool pool;
+    pool.pool_size = 4;
+    pool.fail = true;
+
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::VamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        pool,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(!status.ok());
+    const size_t calls_after_failure = pool.num_calls;
+    CATCH_REQUIRE(calls_after_failure > 0);
+
+    // The borrowed pool is released by the failed add(), so the retry builds without it.
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(pool.num_calls == calls_after_failure);
 
     svs::runtime::v0::VamanaIndex::destroy(index);
 }
