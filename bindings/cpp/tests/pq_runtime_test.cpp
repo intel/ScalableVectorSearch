@@ -237,4 +237,30 @@ CATCH_TEST_CASE("PQ Vamana build runs on the injected pool", "[runtime][pq]") {
     CATCH_REQUIRE(pool.num_calls == 0);
     CATCH_REQUIRE(index->add(pq_n, data.data()).ok());
     CATCH_REQUIRE(pool.num_calls > 0);
+
+    // Searches run on the runtime's own pool, never on the borrowed one.
+    const size_t calls_after_add = pool.num_calls;
+    std::vector<float> queries(data.begin(), data.begin() + 8 * pq_d);
+    search(*index, queries, 50);
+    CATCH_REQUIRE(pool.num_calls == calls_after_add);
+}
+
+CATCH_TEST_CASE("PQ Vamana searches after the injected pool is gone", "[runtime][pq]") {
+    auto data = make_clustered_data(pq_n, pq_d, 11);
+    auto pool = std::make_unique<CountingThreadPool>();
+    pool->pool_size = 4;
+
+    rt::PQParameters pq_params;
+    pq_params.subspace_width = 4;
+    rt::VamanaIndex* raw = nullptr;
+    auto status = rt::VamanaIndexPQ::build(
+        &raw, pq_d, rt::MetricType::L2, pq_params, *pool, rt::VamanaIndex::BuildParams{}
+    );
+    CATCH_REQUIRE(status.ok());
+    IndexPtr index{raw};
+    CATCH_REQUIRE(index->add(pq_n, data.data()).ok());
+    pool.reset();
+
+    std::vector<float> queries(data.begin(), data.begin() + 8 * pq_d);
+    search(*index, queries, 50);
 }

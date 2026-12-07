@@ -24,6 +24,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1042,6 +1043,51 @@ CATCH_TEST_CASE(
     status = index->add(test_n, test_data.data());
     CATCH_REQUIRE(status.ok());
     CATCH_REQUIRE(pool.num_calls > 0);
+
+    // Searches run on the runtime's own pool, never on the borrowed one.
+    const size_t nq = 8;
+    const size_t k = 10;
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> labels(nq * k);
+    const size_t calls_after_add = pool.num_calls;
+    status = index->search(nq, test_data.data(), k, distances.data(), labels.data());
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(pool.num_calls == calls_after_add);
+
+    svs::runtime::v0::VamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "Static Vamana searches after the injected pool is gone", "[runtime][static_vamana]"
+) {
+    const auto& test_data = get_test_data();
+    auto pool = std::make_unique<CountingThreadPool>();
+    pool->pool_size = 4;
+
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::VamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        *pool,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(status.ok());
+    pool.reset();
+
+    const size_t nq = 8;
+    const size_t k = 10;
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> labels(nq * k);
+    status = index->search(nq, test_data.data(), k, distances.data(), labels.data());
+    CATCH_REQUIRE(status.ok());
+    for (size_t q = 0; q < nq; ++q) {
+        CATCH_REQUIRE(labels[q * k] == q);
+    }
 
     svs::runtime::v0::VamanaIndex::destroy(index);
 }

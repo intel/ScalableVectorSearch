@@ -70,9 +70,8 @@ class VamanaIndexImpl {
         }
     }
 
-    // As above, but the graph build that `add()` triggers runs on `pool` instead of
-    // spawning its own threads. `pool` is borrowed until that `add()` call returns; the
-    // reference must outlive it.
+    // As above, but the graph build that the first `add()` triggers runs on `pool`. `pool`
+    // is borrowed until that `add()` returns; searches run on a runtime-owned pool.
     VamanaIndexImpl(
         size_t dim,
         MetricType metric,
@@ -471,6 +470,7 @@ class VamanaIndexImpl {
             },
             data
         ));
+        release_build_threadpool();
         get_impl()->set_search_parameters(make_search_parameters(&default_search_params_));
     }
 
@@ -580,8 +580,7 @@ class VamanaIndexImpl {
     VamanaIndex::SearchParams default_search_params_;
     std::unique_ptr<svs::Vamana> impl_;
     std::unique_ptr<std::istream> mapped_stream_;
-    // Non-null only when a caller-supplied pool was given at construction; borrowed, not
-    // owned. `init_impl` builds on it instead of spawning a `default_threadpool()`.
+    // Borrowed from the caller; non-null only until the graph build that uses it is done.
     ThreadPoolInterface* injected_pool_ = nullptr;
 
     svs::threads::ThreadPoolHandle make_build_threadpool() const {
@@ -589,6 +588,15 @@ class VamanaIndexImpl {
             return svs::threads::ThreadPoolHandle(InjectedThreadPool(*injected_pool_));
         }
         return default_threadpool();
+    }
+
+    // `Vamana::build` keeps its build pool for searches; left on the borrowed pool, every
+    // later search would run on the caller's pool, a use-after-free once it is destroyed.
+    void release_build_threadpool() {
+        if (injected_pool_ != nullptr) {
+            get_impl()->set_threadpool(default_threadpool());
+            injected_pool_ = nullptr;
+        }
     }
 };
 
@@ -676,6 +684,7 @@ struct VamanaIndexLeanVecImpl : public VamanaIndexImpl {
             },
             data
         ));
+        release_build_threadpool();
         impl_->set_search_parameters(make_search_parameters(&default_search_params_));
     }
 

@@ -121,8 +121,8 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
         default_search_params_ = default_search_params;
     }
 
-    // As above, but the PQ compress and the static Vamana build that `add()` triggers run
-    // on `pool`. `pool` is borrowed until that `add()` call returns.
+    // As above, but the PQ compress and the graph build that the first `add()` triggers run
+    // on `pool`. `pool` is borrowed until that `add()` returns.
     VamanaIndexPQImpl(
         size_t dim,
         MetricType metric,
@@ -179,6 +179,7 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
                 std::move(threadpool)
             ));
         });
+        release_build_threadpool();
         get_impl()->set_search_parameters(make_search_parameters(&default_search_params_));
     }
 

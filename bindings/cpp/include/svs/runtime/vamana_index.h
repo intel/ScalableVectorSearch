@@ -114,9 +114,9 @@ struct SVS_RUNTIME_API VamanaIndex {
         const VamanaIndex::SearchParams& default_search_params = VamanaIndex::SearchParams{}
     ) noexcept;
 
-    /// As above, but the graph build that the first `add()` call triggers runs on `pool`
-    /// and the runtime starts no thread. `pool` is borrowed until that `add()` call
-    /// returns; the reference must outlive it.
+    /// As above, but the graph build that the first `add()` call triggers runs on `pool`.
+    /// `pool` is borrowed until that `add()` call returns and may be destroyed after it;
+    /// later searches run on a pool the runtime owns.
     static Status build(
         VamanaIndex** index,
         size_t dim,
@@ -209,7 +209,8 @@ struct SVS_RUNTIME_API VamanaIndexPQ : public VamanaIndex {
 
     /// As above, but the PQ compress and the static Vamana build that the first `add()`
     /// call triggers both run on `pool`. `pool` is borrowed until that `add()` call
-    /// returns; the reference must outlive it.
+    /// returns and may be destroyed after it; later searches run on a pool the runtime
+    /// owns.
     static Status build(
         VamanaIndex** index,
         size_t dim,
