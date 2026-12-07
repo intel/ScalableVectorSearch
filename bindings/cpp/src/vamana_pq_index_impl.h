@@ -164,26 +164,73 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
     }
 
   protected:
+    // The graph is built on the float view, not on PQ codes: a build on codes pays a lookup
+    // table per distance (20-30x slower) and loses the quality measured on float graphs.
     void init_impl(const data::ConstSimpleDataView<float>& data) override {
         auto threadpool = make_build_threadpool();
-        auto dataset = svs::quantization::pq::PQDataset<>::compress(
-            data, pq_params_.subspace_width, num_centroids_, threadpool
-        );
-        dataset.set_table_type(pq_storage::to_pq_table_type(pq_params_.table_type));
-
         impl_ = pq_storage::dispatch_distance(metric_type_, [&](auto distance) {
-            return std::make_unique<svs::Vamana>(svs::Vamana::build<float>(
-                vamana_build_parameters(),
+            auto [graph, entry_point, parameters] =
+                build_float_graph(data, distance, threadpool);
+
+            auto dataset = svs::quantization::pq::PQDataset<>::compress(
+                data, pq_params_.subspace_width, num_centroids_, threadpool
+            );
+            dataset.set_table_type(pq_storage::to_pq_table_type(pq_params_.table_type));
+
+            auto index = svs::index::vamana::VamanaIndex{
+                std::move(graph),
                 std::move(dataset),
+                entry_point,
                 distance,
-                std::move(threadpool)
-            ));
+                std::move(threadpool)};
+            // Saved with the index config; without it a loaded index reports defaults.
+            index.apply(svs::index::vamana::VamanaIndexParameters{
+                entry_point, parameters, index.get_search_parameters()});
+            return std::make_unique<svs::Vamana>(
+                svs::make_vamana<svs::manager::as_typelist<float>>(std::move(index))
+            );
         });
         release_build_threadpool();
         get_impl()->set_search_parameters(make_search_parameters(&default_search_params_));
     }
 
   private:
+    using PQGraph = svs::Vamana::default_graph_type<svs::quantization::pq::PQDataset<>>;
+
+    struct FloatGraph {
+        PQGraph graph;
+        uint32_t entry_point;
+        svs::index::vamana::VamanaBuildParameters parameters;
+    };
+
+    // The same steps as `svs::index::vamana::auto_build`, minus the index that would own
+    // the data: building straight on the view keeps the float data uncopied.
+    template <typename Distance>
+    FloatGraph build_float_graph(
+        const data::ConstSimpleDataView<float>& data,
+        const Distance& distance,
+        svs::threads::ThreadPoolHandle& threadpool
+    ) const {
+        namespace vamana = svs::index::vamana;
+        auto parameters = vamana_build_parameters();
+        vamana::verify_and_set_default_index_parameters(parameters, distance);
+        auto entry_point =
+            lib::narrow<uint32_t>(vamana::extensions::compute_entry_point(data, threadpool)
+            );
+        auto graph = svs::default_graph<uint32_t>(data.size(), parameters.graph_max_degree);
+        auto builder = vamana::VamanaBuilder(
+            graph,
+            data,
+            distance,
+            parameters,
+            threadpool,
+            vamana::extensions::estimate_prefetch_parameters(data)
+        );
+        builder.construct(1.0F, entry_point);
+        builder.construct(parameters.alpha, entry_point);
+        return {std::move(graph), entry_point, parameters};
+    }
+
     template <typename Alloc, typename... AllocArgs>
     static std::unique_ptr<svs::Vamana> assemble(
         std::istream& stream,

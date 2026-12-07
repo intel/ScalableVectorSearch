@@ -100,19 +100,22 @@ double overlap(const std::vector<size_t>& actual, const std::vector<size_t>& exp
     return static_cast<double>(hits) / static_cast<double>(actual.size());
 }
 
-std::vector<size_t>
-exact_l2_topk(const std::vector<float>& data, const std::vector<float>& queries) {
+std::vector<size_t> exact_topk(
+    const std::vector<float>& data, const std::vector<float>& queries, rt::MetricType metric
+) {
     size_t nq = queries.size() / pq_d;
     std::vector<size_t> result(nq * pq_k);
     std::vector<std::pair<float, size_t>> scored(pq_n);
     for (size_t q = 0; q < nq; ++q) {
         for (size_t i = 0; i < pq_n; ++i) {
-            float dist = 0;
+            float l2 = 0;
+            float ip = 0;
             for (size_t j = 0; j < pq_d; ++j) {
                 float diff = data[i * pq_d + j] - queries[q * pq_d + j];
-                dist += diff * diff;
+                l2 += diff * diff;
+                ip += data[i * pq_d + j] * queries[q * pq_d + j];
             }
-            scored[i] = {dist, i};
+            scored[i] = {metric == rt::MetricType::L2 ? l2 : -ip, i};
         }
         std::partial_sort(scored.begin(), scored.begin() + pq_k, scored.end());
         for (size_t j = 0; j < pq_k; ++j) {
@@ -167,7 +170,7 @@ CATCH_TEST_CASE("PQ parameters are validated", "[runtime][pq]") {
 CATCH_TEST_CASE("PQ Vamana builds, searches, saves and loads", "[runtime][pq]") {
     auto data = make_clustered_data(pq_n, pq_d, 7);
     auto queries = make_clustered_data(100, pq_d, 8);
-    auto exact = exact_l2_topk(data, queries);
+    auto exact = exact_topk(data, queries, rt::MetricType::L2);
 
     for (auto table_type :
          {rt::PQTableType::FP32,
@@ -192,6 +195,11 @@ CATCH_TEST_CASE("PQ Vamana builds, searches, saves and loads", "[runtime][pq]") 
             );
             IndexPtr loaded{raw};
             CATCH_REQUIRE(search(*loaded, queries, 50) == graph);
+            // Byte-equal on resave: the built index carries the same config a loaded one
+            // does.
+            std::stringstream resaved;
+            CATCH_REQUIRE(loaded->save(resaved).ok());
+            CATCH_REQUIRE(resaved.str() == bytes);
 
             raw = nullptr;
             size_t read_bytes = 0;
@@ -211,12 +219,35 @@ CATCH_TEST_CASE("PQ Vamana builds, searches, saves and loads", "[runtime][pq]") 
     }
 }
 
+CATCH_TEST_CASE("PQ Vamana graph is built on the float data", "[runtime][pq]") {
+    auto data = make_clustered_data(pq_n, pq_d, 12);
+    auto queries = make_clustered_data(100, pq_d, 13);
+    auto index = build_pq(data, rt::PQTableType::FP32, rt::MetricType::L2);
+    auto exhaustive = search(*index, queries, pq_n);
+    auto exact = exact_topk(data, queries, rt::MetricType::L2);
+
+    // Measured 0.94 and 0.97 on the float-built graph; the build is not deterministic.
+    auto graph = search(*index, queries, 20);
+    CATCH_REQUIRE(overlap(graph, exhaustive) >= 0.9);
+    CATCH_REQUIRE(overlap(graph, exact) >= 0.9 * overlap(exhaustive, exact));
+
+    // Only the codes stay: the float data would be pq_n * pq_d * 4 bytes.
+    rt::MemoryBreakdown memory;
+    CATCH_REQUIRE(index->get_memory_breakdown(&memory).ok());
+    CATCH_REQUIRE(memory.data_bytes > 0);
+    CATCH_REQUIRE(memory.data_bytes < pq_n * pq_d * sizeof(float) / 2);
+}
+
 CATCH_TEST_CASE("PQ Vamana supports inner product", "[runtime][pq]") {
     auto data = make_clustered_data(pq_n, pq_d, 9);
     auto queries = make_clustered_data(50, pq_d, 10);
     auto index = build_pq(data, rt::PQTableType::FP32, rt::MetricType::INNER_PRODUCT);
     auto exhaustive = search(*index, queries, pq_n);
-    CATCH_REQUIRE(overlap(search(*index, queries, 50), exhaustive) >= 0.9);
+    auto exact = exact_topk(data, queries, rt::MetricType::INNER_PRODUCT);
+    // Judged against exact IP: a float-built graph does not follow the PQ scan's own
+    // ranking as closely (about 0.88 overlap at window 50) but keeps its true recall.
+    auto graph = search(*index, queries, 50);
+    CATCH_REQUIRE(overlap(graph, exact) >= 0.9 * overlap(exhaustive, exact));
 }
 
 CATCH_TEST_CASE("PQ Vamana build runs on the injected pool", "[runtime][pq]") {
