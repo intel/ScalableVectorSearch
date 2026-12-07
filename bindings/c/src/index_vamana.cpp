@@ -85,6 +85,13 @@ void compact_found(
         found_per_query[i] = found;
     }
 }
+// Result of a search that was cancelled before it started: no neighbors for any query.
+std::pair<svs::QueryResult<size_t>, std::vector<size_t>>
+cancelled_before_start(size_t num_queries, size_t num_neighbors) {
+    auto results = svs::QueryResult<size_t>(num_queries, num_neighbors);
+    set_empty_result(results);
+    return {std::move(results), std::vector<size_t>(num_queries, 0)};
+}
 } // namespace
 
 std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
@@ -103,11 +110,16 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
         vamana_search_params->apply_to(params);
     }
 
+    // Checked after the arguments are validated, so an invalid call reports its own error.
+    if (cancel()) {
+        return cancelled_before_start(queries.size(), num_neighbors);
+    }
+
     if (id_filter == nullptr) {
         index.search(results.view(), queries, params, cancel);
         auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
         compact_found(results, found_neighbors_per_query);
-        return {results, std::move(found_neighbors_per_query)};
+        return {std::move(results), std::move(found_neighbors_per_query)};
     }
 
     std::mt19937 rng(42);
@@ -120,7 +132,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
     auto found_neighbors_per_query = filtered_topk_search(
         index, results, queries, batch_hint, id_filter, sample_generator, cancel
     );
-    return {results, found_neighbors_per_query};
+    return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
 void IndexVamana::set_num_threads(size_t num_threads) {
@@ -166,6 +178,11 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
         vamana_search_params->apply_to(params);
     }
 
+    // Checked after the arguments are validated, so an invalid call reports its own error.
+    if (cancel()) {
+        return cancelled_before_start(queries.size(), num_neighbors);
+    }
+
     if (id_filter == nullptr) {
         index.search(results.view(), queries, params, cancel);
         auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
@@ -205,7 +222,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
     auto found_neighbors_per_query = filtered_topk_search(
         index, results, queries, batch_hint, id_filter, sample_generator, cancel
     );
-    return {results, found_neighbors_per_query};
+    return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
 size_t DynamicIndexVamana::add_points(

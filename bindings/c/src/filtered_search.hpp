@@ -197,7 +197,9 @@ std::vector<size_t> filtered_topk_search(
     auto search_closure = [&](const auto& range, uint64_t SVS_UNUSED(tid)) {
         for (auto i : range) {
             if (cancel()) {
-                return;
+                // Not started: no hits, the row is all padding.
+                pad_result(results, i, 0);
+                continue;
             }
             auto query = queries.get_datum(i);
             auto iterator = index.batch_iterator(query);

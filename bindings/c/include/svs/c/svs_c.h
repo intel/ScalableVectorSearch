@@ -985,10 +985,13 @@ SVS_API void svs_search_params_free(svs_search_params_h params);
 /// It may be called concurrently from several threads, so it must be thread-safe and
 /// cheap. After it returns true, other threads may still call it a few more times before
 /// they stop. The search then returns false with SVS_ERROR_CANCELLED and @c out_results
-/// holds, per query, the neighbors found so far (possibly fewer than k; queries that had
-/// not started when the cancel fired may hold a few candidates). If the interface already
-/// returns true when the call starts, no search is run and @c out_results holds no
-/// results. A call can be reported cancelled even if it had finished.
+/// holds, per query, the neighbors found so far (possibly fewer than k). Queries that had
+/// not started when the cancel fired may return their graph entry points, which are not
+/// search results. If the interface already returns true when the call starts (and the
+/// call is otherwise valid), no search is run and @c out_results holds no results. The
+/// call is reported cancelled only if the interface returned true during the call.
+/// @note @p params must not be modified (including by another call to this function)
+/// while a search using it is running; handles are not internally synchronized.
 /// @param params The search parameters handle
 /// @param cancel The cancel interface, or NULL to remove a previously set one. The
 /// operations table is copied; @c cancel->self is not, and it must stay valid for every

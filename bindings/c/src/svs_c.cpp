@@ -1675,15 +1675,6 @@ extern "C" bool svs_index_search_topk(
                 };
             }
 
-            // Cancelled before the search starts: report no results, search nothing.
-            if (cancel()) {
-                out_results->num_queries = num_queries;
-                out_results->total_results = 0;
-                std::fill_n(out_results->offsets, num_queries + 1, size_t{0});
-                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
-                return false;
-            }
-
             auto [search_results, found_neighbors_per_query] = index_ptr->search(
                 queries_view,
                 k,
@@ -1710,7 +1701,7 @@ extern "C" bool svs_index_search_topk(
             }
             out_results->offsets[num_queries] = result_index; // sentinel
 
-            if (cancel()) {
+            if (fired.load(std::memory_order_relaxed)) {
                 SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
                 return false;
             }
