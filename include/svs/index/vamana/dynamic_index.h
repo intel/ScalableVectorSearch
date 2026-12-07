@@ -554,8 +554,8 @@ class MutableVamanaIndex {
     ///
     /// Reports the allocated memory for graph, data, and metadata components. Uses
     /// capacity-based accounting for datasets that expose ``capacity()``, so that block
-    /// over-allocation is reflected. Metadata includes status array, entry points, and an
-    /// estimated size of the ID translation maps (external/internal ID translation maps).
+    /// over-allocation is reflected. Metadata includes status array, entry points, and the
+    /// allocated size of the ID translation tables.
     MemoryBreakdown get_memory_breakdown() const {
         using namespace svs::data;
         MemoryBreakdown usage{};
@@ -565,14 +565,7 @@ class MutableVamanaIndex {
         size_t metadata_bytes = status_.capacity() * sizeof(SlotMetadata);
         metadata_bytes +=
             entry_point_.capacity() * sizeof(typename entry_point_type::value_type);
-        // The IDTranslator holds two tsl::robin_map instances (external->internal and
-        // internal->external), neither of which exposes its allocated byte count. We
-        // approximate the storage as the id pair held in each of the two directions. This
-        // ignores the maps' load-factor slack and control bytes, so it is an estimate of
-        // the hash-map overhead that is accurate to within a few percent.
-        metadata_bytes += 2 * translator_.size() *
-                          (sizeof(IDTranslator::external_id_type) +
-                           sizeof(IDTranslator::internal_id_type));
+        metadata_bytes += translator_.get_memory_usage();
         usage.metadata_bytes = metadata_bytes;
         return usage;
     }
@@ -686,7 +679,7 @@ class MutableVamanaIndex {
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
                     for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker written by a cancelled search.
+                        // Skip the invalid-neighbor marker padding a short row.
                         if (ids.at(i, j) == invalid_id) {
                             continue;
                         }
@@ -778,7 +771,8 @@ class MutableVamanaIndex {
     }
 
     // If ``cancel`` returns ``true``, ``results`` holds the (external) neighbors found so
-    // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``.
+    // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``. A search
+    // reaching fewer points than requested pads its row the same way.
     template <typename I, data::ImmutableMemoryDataset Queries>
     void search(
         QueryResultView<I> results,

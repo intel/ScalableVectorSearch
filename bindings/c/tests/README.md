@@ -142,6 +142,7 @@ The tests cover the following aspects of the C API:
 - Distance calculation
 - Vector reconstruction
 - Thread count management
+- Reading an index's search parameters, including prefetch settings after save and load, and after conversion, which keeps a loaded index's saved settings when the new storage gets the same estimate; setting prefetch settings on search parameters
 
 ### Logging
 

@@ -219,7 +219,10 @@ svs::Vamana copy_vamana_index(
     using value_type = typename DstDataBuilder::allocator_type::value_type;
     auto data = dst_builder.build(src_data, pool, allocator_builder.build<value_type>());
 
-    return svs::Vamana::assemble<float>(
+    const bool reset_prefetch =
+        prefetch_estimate_differs(src_index_impl->view_data(), data);
+
+    auto index = svs::Vamana::assemble<float>(
         config,
         std::move(graph),
         std::move(data),
@@ -227,6 +230,10 @@ svs::Vamana copy_vamana_index(
         std::move(pool),
         std::move(logger)
     );
+    if (reset_prefetch) {
+        index.experimental_reset_performance_parameters();
+    }
+    return index;
 }
 
 template <typename Dispatcher>

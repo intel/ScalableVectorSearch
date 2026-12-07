@@ -449,12 +449,16 @@ CATCH_TEST_CASE("MutableVamana Index Memory Usage", "[graph_index][dynamic_index
     const size_t expected_graph_bytes = index.view_graph().get_data().capacity() *
                                         index.view_graph().get_data().element_size();
     using Index = decltype(index);
+    using ExternalId = typename Index::external_id_type;
+    using InternalId = typename Index::internal_id_type;
+    const size_t translator_bytes = index.view_translator().get_memory_usage();
+    CATCH_REQUIRE(
+        translator_bytes >= indices.size() * (sizeof(ExternalId) + sizeof(InternalId)) +
+                                indices.size() * sizeof(ExternalId)
+    );
     const size_t expected_metadata_bytes =
-        data_size * sizeof(svs::index::vamana::SlotMetadata) +
-        sizeof(typename Index::internal_id_type) +
-        2 * indices.size() *
-            (sizeof(typename Index::external_id_type) +
-             sizeof(typename Index::internal_id_type));
+        data_size * sizeof(svs::index::vamana::SlotMetadata) + sizeof(InternalId) +
+        translator_bytes;
     const size_t expected_total_bytes =
         expected_data_bytes + expected_graph_bytes + expected_metadata_bytes;
 
@@ -617,5 +621,44 @@ CATCH_TEST_CASE("Vamana Cancelled Search", "[graph_index][dynamic_index][cancel]
         check_short(
             index, [](size_t id) { return id; }, live
         );
+    }
+}
+
+// The entry point reaches only a few of the points: a search pads its row instead of
+// filling it with points the graph does not lead to.
+CATCH_TEST_CASE("Vamana Search Of A Disconnected Graph", "[graph_index][dynamic_index]") {
+    const size_t num_points = 16;
+    const size_t num_reachable = 4;
+    const size_t num_neighbors = 8;
+
+    auto data = svs::data::BlockedData<float>(num_points, 2);
+    auto graph = svs::graphs::SimpleBlockedGraph<uint32_t>(num_points, num_points);
+    for (uint32_t i = 0; i < num_points; ++i) {
+        data.set_datum(i, std::vector<float>{svs::lib::narrow<float>(i), 0.0f});
+        if (i != 0 && i < num_reachable) {
+            graph.add_edge(0, i);
+            graph.add_edge(i, 0);
+        }
+    }
+    auto index = svs::index::vamana::MutableVamanaIndex{
+        std::move(graph),
+        std::move(data),
+        uint32_t{0},
+        svs::distance::DistanceL2(),
+        svs::threads::UnitRange<size_t>(0, num_points),
+        1};
+
+    auto queries = svs::data::SimpleData<float>(1, 2);
+    queries.set_datum(0, std::vector<float>{0.0f, 0.0f});
+    auto results = svs::QueryResult<size_t>(1, num_neighbors);
+    index.search(
+        results.view(),
+        queries.cview(),
+        svs::index::vamana::VamanaSearchParameters{
+            {num_neighbors, num_neighbors}, false, 0, 0}
+    );
+    for (size_t j = 0; j < num_neighbors; ++j) {
+        const size_t marker = std::numeric_limits<size_t>::max();
+        CATCH_REQUIRE(results.index(0, j) == (j < num_reachable ? j : marker));
     }
 }
