@@ -41,13 +41,17 @@ template <typename Index> using scratchspace_t = typename Index::scratchspace_ty
 ///// Batch Search
 /////
 
-template <typename Index, std::integral I, data::ImmutableMemoryDataset Queries>
+template <
+    typename Index,
+    std::integral I,
+    data::ImmutableMemoryDataset Queries,
+    typename Cancel = lib::ReturnsFalseType>
 void search_batch_into_with(
     Index& index,
     svs::QueryResultView<I> result,
     const Queries& queries,
     const search_parameters_t<Index>& search_parameters,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Cancel& cancel = Cancel{}
 ) {
     // Assert pre-conditions.
     assert(result.n_queries() == queries.size());

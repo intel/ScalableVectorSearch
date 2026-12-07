@@ -149,9 +149,11 @@ class ManagerImpl : public ManagerInterface<IFace> {
         const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
     ) override {
         dispatch_queries(data, [&](const auto& view) {
-            svs::index::search_batch_into_with(
-                implementation_, result, view, search_parameters, cancel
-            );
+            lib::with_predicate(cancel, [&](const auto& maybe_cancel) {
+                svs::index::search_batch_into_with(
+                    implementation_, result, view, search_parameters, maybe_cancel
+                );
+            });
         });
     }
 
