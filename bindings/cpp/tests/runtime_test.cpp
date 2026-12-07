@@ -75,6 +75,22 @@ struct UsageInfo {
     size_t rss_increase;
 };
 
+// Runs every `fn(i)` serially on the calling thread and counts the `parallel_for` calls,
+// so a test can assert a build used the pool it was given instead of spawning its own.
+struct CountingThreadPool : svs::runtime::v0::ThreadPoolInterface {
+    size_t pool_size = 1;
+    size_t num_calls = 0;
+
+    size_t size() const override { return pool_size; }
+
+    void parallel_for(size_t n, const std::function<void(size_t)>& fn) override {
+        ++num_calls;
+        for (size_t i = 0; i < n; ++i) {
+            fn(i);
+        }
+    }
+};
+
 } // namespace
 
 // Template function to write and read an index
@@ -999,6 +1015,35 @@ CATCH_TEST_CASE("SetIfSpecifiedUtility", "[runtime]") {
         set_if_specified(target, false);
         CATCH_REQUIRE(target == false);
     }
+}
+
+CATCH_TEST_CASE(
+    "Static Vamana build runs on the injected pool", "[runtime][static_vamana]"
+) {
+    const auto& test_data = get_test_data();
+    CountingThreadPool pool;
+    pool.pool_size = 4;
+
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::VamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        pool,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // The graph build happens inside add(), not build(): nothing ran on the pool yet.
+    CATCH_REQUIRE(pool.num_calls == 0);
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(pool.num_calls > 0);
+
+    svs::runtime::v0::VamanaIndex::destroy(index);
 }
 
 CATCH_TEST_CASE("WriteAndReadStaticIndexSVS", "[runtime][static_vamana]") {

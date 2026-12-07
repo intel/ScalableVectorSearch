@@ -70,6 +70,21 @@ class VamanaIndexImpl {
         }
     }
 
+    // As above, but the graph build that `add()` triggers runs on `pool` instead of
+    // spawning its own threads. `pool` is borrowed until that `add()` call returns; the
+    // reference must outlive it.
+    VamanaIndexImpl(
+        size_t dim,
+        MetricType metric,
+        StorageKind storage_kind,
+        const VamanaIndex::BuildParams& build_params,
+        const VamanaIndex::SearchParams& default_search_params,
+        ThreadPoolInterface& pool
+    )
+        : VamanaIndexImpl{dim, metric, storage_kind, build_params, default_search_params} {
+        injected_pool_ = &pool;
+    }
+
     virtual ~VamanaIndexImpl() = default;
 
     size_t size() const { return impl_ ? get_impl()->size() : 0; }
@@ -416,9 +431,9 @@ class VamanaIndexImpl {
         MetricType metric,
         const index::vamana::VamanaBuildParameters& parameters,
         const svs::data::ConstSimpleDataView<float>& data,
+        svs::threads::ThreadPoolHandle threadpool,
         StorageArgs&&... storage_args
     ) {
-        auto threadpool = default_threadpool();
         using storage_alloc_t = typename Tag::allocator_type;
         auto allocator = storage::make_allocator<storage_alloc_t>();
 
@@ -450,7 +465,8 @@ class VamanaIndexImpl {
                     std::forward<Tag>(tag),
                     this->metric_type_,
                     this->vamana_build_parameters(),
-                    data
+                    data,
+                    this->make_build_threadpool()
                 );
             },
             data
@@ -564,6 +580,16 @@ class VamanaIndexImpl {
     VamanaIndex::SearchParams default_search_params_;
     std::unique_ptr<svs::Vamana> impl_;
     std::unique_ptr<std::istream> mapped_stream_;
+    // Non-null only when a caller-supplied pool was given at construction; borrowed, not
+    // owned. `init_impl` builds on it instead of spawning a `default_threadpool()`.
+    ThreadPoolInterface* injected_pool_ = nullptr;
+
+    svs::threads::ThreadPoolHandle make_build_threadpool() const {
+        if (injected_pool_ != nullptr) {
+            return svs::threads::ThreadPoolHandle(InjectedThreadPool(*injected_pool_));
+        }
+        return default_threadpool();
+    }
 };
 
 #ifdef SVS_RUNTIME_HAVE_LVQ_LEANVEC
@@ -643,6 +669,7 @@ struct VamanaIndexLeanVecImpl : public VamanaIndexImpl {
                     this->metric_type_,
                     this->vamana_build_parameters(),
                     data,
+                    this->make_build_threadpool(),
                     leanvec_dims_,
                     leanvec_matrices_
                 );

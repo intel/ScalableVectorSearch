@@ -166,6 +166,26 @@ Status VamanaIndex::build(
     });
 }
 
+Status VamanaIndex::build(
+    VamanaIndex** index,
+    size_t dim,
+    MetricType metric,
+    StorageKind storage_kind,
+    ThreadPoolInterface& pool,
+    const VamanaIndex::BuildParams& params,
+    const VamanaIndex::SearchParams& default_search_params
+) noexcept {
+    using Impl = VamanaIndexImpl;
+    *index = nullptr;
+
+    return runtime_error_wrapper([&] {
+        auto impl = std::make_unique<Impl>(
+            dim, metric, storage_kind, params, default_search_params, pool
+        );
+        *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
+    });
+}
+
 Status VamanaIndex::destroy(VamanaIndex* index) noexcept {
     return runtime_error_wrapper([&] { delete index; });
 }
