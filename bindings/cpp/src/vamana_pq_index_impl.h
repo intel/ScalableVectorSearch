@@ -22,11 +22,13 @@
 #include "vamana_index_impl.h"
 
 #include <svs/core/io/memstream.h>
+#include <svs/core/logging.h>
 #include <svs/extensions/vamana/pq.h>
 #include <svs/lib/saveload.h>
 #include <svs/orchestrators/vamana.h>
 #include <svs/quantization/pq/pq.h>
 
+#include <chrono>
 #include <istream>
 #include <memory>
 #include <utility>
@@ -212,6 +214,7 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
         svs::threads::ThreadPoolHandle& threadpool
     ) const {
         namespace vamana = svs::index::vamana;
+        const auto start = std::chrono::steady_clock::now();
         auto parameters = vamana_build_parameters();
         vamana::verify_and_set_default_index_parameters(parameters, distance);
         auto entry_point =
@@ -228,6 +231,13 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
         );
         builder.construct(1.0F, entry_point);
         builder.construct(parameters.alpha, entry_point);
+        const std::chrono::duration<double> seconds =
+            std::chrono::steady_clock::now() - start;
+        // The Milvus driver parses this line per segment; a changed format makes its
+        // graph-phase gate stop seeing builds.
+        svs::logging::info(
+            "svs-pq-float-graph docs={} graph_seconds={:.3f}", data.size(), seconds.count()
+        );
         return {std::move(graph), entry_point, parameters};
     }
 

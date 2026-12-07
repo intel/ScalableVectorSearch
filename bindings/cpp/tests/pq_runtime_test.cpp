@@ -20,17 +20,95 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <random>
+#include <regex>
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 namespace rt = svs::runtime::v0;
+
+// The library reads these once, at its first log call; set any later, the float-graph
+// line never reaches stderr and the float-graph test fails.
+[[maybe_unused]] const bool log_env_set = [] {
+    const char* level = std::getenv("SVS_LOG_LEVEL");
+    std::string_view kept = level == nullptr ? "" : level;
+    if (kept != "trace" && kept != "debug") {
+        setenv("SVS_LOG_LEVEL", "info", 1);
+    }
+    setenv("SVS_LOG_SINK", "stderr", 1);
+    return true;
+}();
+
+// Redirects fd 2 into a temporary file until `stop()`; the SVS stderr sink flushes each
+// line, so `stop()` returns everything logged in between.
+class StderrCapture {
+  public:
+    StderrCapture()
+        : file_{std::tmpfile()} {
+        CATCH_REQUIRE(file_ != nullptr);
+        std::fflush(stderr);
+        saved_ = dup(STDERR_FILENO);
+        CATCH_REQUIRE(saved_ >= 0);
+        CATCH_REQUIRE(dup2(fileno(file_), STDERR_FILENO) >= 0);
+    }
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+    ~StderrCapture() {
+        restore();
+        std::fclose(file_);
+    }
+
+    std::string stop() {
+        restore();
+        std::string out;
+        std::rewind(file_);
+        char buffer[4096];
+        size_t n = 0;
+        while ((n = std::fread(buffer, 1, sizeof(buffer), file_)) > 0) {
+            out.append(buffer, n);
+        }
+        return out;
+    }
+
+  private:
+    void restore() {
+        if (saved_ >= 0) {
+            std::fflush(stderr);
+            dup2(saved_, STDERR_FILENO);
+            close(saved_);
+            saved_ = -1;
+        }
+    }
+
+    std::FILE* file_;
+    int saved_ = -1;
+};
+
+// The `docs=` value of every float-graph build line in `log`.
+std::vector<size_t> float_graph_builds(const std::string& log) {
+    static const std::regex line{
+        R"(svs-pq-float-graph docs=(\d+) graph_seconds=\d+\.\d{3}$)"};
+    std::vector<size_t> docs;
+    std::istringstream lines{log};
+    for (std::string text; std::getline(lines, text);) {
+        std::smatch match;
+        if (std::regex_search(text, match, line)) {
+            docs.push_back(std::stoull(match[1].str()));
+        }
+    }
+    return docs;
+}
 
 constexpr size_t pq_n = 2000;
 constexpr size_t pq_d = 32;
@@ -222,7 +300,10 @@ CATCH_TEST_CASE("PQ Vamana builds, searches, saves and loads", "[runtime][pq]") 
 CATCH_TEST_CASE("PQ Vamana graph is built on the float data", "[runtime][pq]") {
     auto data = make_clustered_data(pq_n, pq_d, 12);
     auto queries = make_clustered_data(100, pq_d, 13);
+    StderrCapture capture;
     auto index = build_pq(data, rt::PQTableType::FP32, rt::MetricType::L2);
+    // Only the float build emits this line; a graph built on the PQ codes would not.
+    CATCH_REQUIRE(float_graph_builds(capture.stop()) == std::vector<size_t>{pq_n});
     auto exhaustive = search(*index, queries, pq_n);
     auto exact = exact_topk(data, queries, rt::MetricType::L2);
 
@@ -245,9 +326,10 @@ CATCH_TEST_CASE("PQ Vamana supports inner product", "[runtime][pq]") {
     auto exhaustive = search(*index, queries, pq_n);
     auto exact = exact_topk(data, queries, rt::MetricType::INNER_PRODUCT);
     // Judged against exact IP: a float-built graph does not follow the PQ scan's own
-    // ranking as closely (about 0.88 overlap at window 50) but keeps its true recall.
+    // ranking as closely (measured 0.874 and 0.88 at window 50) but keeps its true recall.
     auto graph = search(*index, queries, 50);
     CATCH_REQUIRE(overlap(graph, exact) >= 0.9 * overlap(exhaustive, exact));
+    CATCH_REQUIRE(overlap(graph, exhaustive) >= 0.8);
 }
 
 CATCH_TEST_CASE("PQ Vamana build runs on the injected pool", "[runtime][pq]") {
