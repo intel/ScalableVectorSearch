@@ -25,19 +25,21 @@ namespace svs {
 namespace runtime {
 SVS_DECLARE_NAMESPACE_VERSION(0) {
 
-/// Exact MaxSim rerank of a host-supplied candidate list over a bf16 token store owned by
-/// the runtime. Serves first stages that search a single-vector encoding of each document
-/// (MUVERA FDE, pooled vectors) and need the multi-vector score only for their candidates.
+/// Exact MaxSim rerank of a host-supplied candidate list over a token store owned by the
+/// runtime, at bf16 or int8 precision. Serves first stages that search a single-vector
+/// encoding of each document (MUVERA FDE, pooled vectors) and need the multi-vector score
+/// only for their candidates.
 struct SVS_RUNTIME_API MaxSimReranker {
     /// `tokens`: fp32, row-major, `offsets[n_docs]` tokens of `dim` floats; `offsets` has
-    /// `n_docs + 1` entries, `offsets[0] == 0`. The tokens are rounded to bf16 into an
-    /// owned store; neither array is retained past this call.
+    /// `n_docs + 1` entries, `offsets[0] == 0`. The tokens are quantized to `precision`
+    /// into an owned store; neither array is retained past this call.
     static Status build(
         MaxSimReranker** reranker,
         size_t dim,
         size_t n_docs,
         const float* tokens,
-        const size_t* offsets
+        const size_t* offsets,
+        TokenPrecision precision = TokenPrecision::BF16
     ) noexcept;
 
     static Status destroy(MaxSimReranker* reranker) noexcept;

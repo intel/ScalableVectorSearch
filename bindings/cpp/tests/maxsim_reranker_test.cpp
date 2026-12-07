@@ -197,6 +197,42 @@ CATCH_TEST_CASE("MaxSimReranker scores match fp32 MaxSim", "[runtime][maxsim_rer
         CATCH_REQUIRE(s[2] == -std::numeric_limits<float>::infinity());
     }
 
+    CATCH_SECTION("int8 precision gives near-identical top results to bf16") {
+        MaxSimReranker* raw = nullptr;
+        auto status = MaxSimReranker::build(
+            &raw,
+            docs.dim,
+            docs.offsets.size() - 1,
+            docs.tokens.data(),
+            docs.offsets.data(),
+            svs::runtime::TokenPrecision::Int8
+        );
+        CATCH_REQUIRE(status.ok());
+        RerankerPtr int8_reranker{raw};
+        CATCH_REQUIRE(int8_reranker->size() == n_docs);
+
+        std::vector<float> int8_scores(n_queries * k);
+        std::vector<size_t> int8_labels(n_queries * k);
+        CATCH_REQUIRE(int8_reranker
+                          ->rerank(
+                              n_queries,
+                              queries.tokens.data(),
+                              queries.offsets.data(),
+                              n_candidates,
+                              candidates.data(),
+                              k,
+                              int8_scores.data(),
+                              int8_labels.data()
+                          )
+                          .ok());
+
+        for (size_t q = 0; q < n_queries; ++q) {
+            // Both precisions pick (almost) the same top candidate out of 50 random ones;
+            // int8's coarser quantization can occasionally swap two close-scoring docs.
+            CATCH_REQUIRE(labels[q * k] == int8_labels[q * k]);
+        }
+    }
+
     CATCH_SECTION("an out-of-range candidate is rejected") {
         std::vector<size_t> bad = {n_docs};
         std::vector<float> s(k);
