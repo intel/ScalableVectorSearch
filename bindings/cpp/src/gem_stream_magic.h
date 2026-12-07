@@ -24,8 +24,14 @@ namespace detail {
 
 // Per-type header tags, shared between gem_index_impl.h and gem_flat_index_impl.h so
 // each can name the other's stream in a load error instead of misreading it.
-inline constexpr uint64_t kGemIndexStreamMagic = 0x47454d494e445801ULL;     // "GEMINDX"+v1
-inline constexpr uint64_t kGemFlatIndexStreamMagic = 0x47454d464c415401ULL; // "GEMFLAT"+v1
+inline constexpr uint64_t kGemIndexStreamMagic = 0x47454d494e445801ULL; // "GEMINDX"+v1
+// v1: {magic, dim}, always an exact fp32 store. v2 adds a trailing precision byte so
+// GemFlatIndex can also save bf16/int8; load() tells the two apart by magic, since v1's
+// header has no field to hold a precision tag.
+inline constexpr uint64_t kGemFlatIndexStreamMagicV1 =
+    0x47454d464c415401ULL; // "GEMFLAT"+v1
+inline constexpr uint64_t kGemFlatIndexStreamMagicV2 =
+    0x47454d464c415402ULL; // "GEMFLAT"+v2
 
 } // namespace detail
 } // namespace runtime
