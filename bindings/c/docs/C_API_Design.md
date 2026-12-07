@@ -283,8 +283,8 @@ Invalid parameters are rejected with `SVS_ERROR_INVALID_ARGUMENT`; unlike the le
 Synchronization limits:
 - `svs_index_free()` must not run concurrently with any other call on the same handle.
 - Each thread must use its own `svs_search_results_t` and `svs_error_h`.
-- The lock gives no writer priority; sustained read load may starve operations that
-  need an exclusive lock.
+- The `svs_sync_kind` contract lists the lock mode for each operation and describes
+  writer admission. [C API header](../include/svs/c/svs_c.h)
 - With `SVS_SYNC_KIND_FINE_GRAIN`, add/delete counts and the index size are a snapshot
   and may be affected by concurrent updates.
 - The concurrent index keeps a reverse-edge list per node; its memory is reported (and

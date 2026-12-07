@@ -23,6 +23,7 @@
 
 #include <svs/core/data/simple.h>
 #include <svs/core/query_result.h>
+#include <svs/index/vamana/dynamic_index.h>
 #include <svs/index/vamana/index.h>
 #include <svs/lib/misc.h>
 
@@ -64,9 +65,25 @@ struct Index {
     virtual size_t size() const = 0;
 };
 
+using DeleteResponse = svs::index::vamana::DeleteResponse;
+
 struct DynamicIndex : public Index {
+  private:
+    // Readers hold the gate only while acquiring access. An exclusive caller can
+    // then close the gate while earlier readers finish, even when their calls overlap.
+    struct Mutexes {
+        std::shared_mutex gatekeeper;
+        std::shared_mutex access;
+    };
+    mutable std::optional<Mutexes> mutexes;
+
+  public:
     svs_sync_kind_t sync_kind;
-    mutable std::optional<std::shared_mutex> mutex;
+
+    struct WriteLock {
+        std::unique_lock<std::shared_mutex> gatekeeper;
+        std::unique_lock<std::shared_mutex> access;
+    };
 
     explicit DynamicIndex(
         std::unique_ptr<IndexBuilder> builder,
@@ -75,26 +92,35 @@ struct DynamicIndex : public Index {
         : Index(std::move(builder))
         , sync_kind(sync_kind) {
         if (sync_kind != SVS_SYNC_KIND_NONE) {
-            mutex.emplace();
+            mutexes.emplace();
         }
     }
     ~DynamicIndex() = default;
 
     // An empty lock (no mutex) is returned when synchronization is disabled.
     [[nodiscard]] std::shared_lock<std::shared_mutex> read_lock() const {
-        return mutex ? std::shared_lock{*mutex} : std::shared_lock<std::shared_mutex>{};
+        if (!mutexes) {
+            return {};
+        }
+        std::shared_lock gate{mutexes->gatekeeper};
+        return std::shared_lock{mutexes->access};
     }
 
-    [[nodiscard]] std::unique_lock<std::shared_mutex> write_lock() const {
-        return mutex ? std::unique_lock{*mutex} : std::unique_lock<std::shared_mutex>{};
+    [[nodiscard]] WriteLock write_lock() const {
+        if (!mutexes) {
+            return {};
+        }
+        return {std::unique_lock{mutexes->gatekeeper}, std::unique_lock{mutexes->access}};
     }
 
     virtual size_t add_points(
         svs::data::ConstSimpleDataView<float> new_points, std::span<const size_t> ids
     ) = 0;
     virtual size_t delete_points(std::span<const size_t> ids) = 0;
+    virtual size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) = 0;
     virtual bool has_id(size_t id) const = 0;
     virtual void consolidate() = 0;
+    virtual size_t consolidate_edges_of(const DeleteResponse& response) = 0;
     virtual void compact(size_t batchsize) = 0;
 };
 } // namespace svs::c_runtime
