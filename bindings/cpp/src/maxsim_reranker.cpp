@@ -50,13 +50,54 @@ using Store = std::variant<Bf16Store, Int8Store>;
 
 // Distinct from the GEM stream tags in gem_stream_magic.h, so a GEM stream handed to
 // load() fails on the tag instead of being misread as a token store.
-inline constexpr uint64_t kMaxSimRerankerStreamMagic = 0x4d5853524e4b0001ULL;
+inline constexpr uint64_t kMaxSimRerankerStreamMagicV1 = 0x4d5853524e4b0001ULL;
+// A header layout change needs a new magic: an old reader would otherwise take the new
+// fields for token data, and a new reader would misread every old stream.
+inline constexpr uint64_t kMaxSimRerankerStreamMagicV2 = 0x4d5853524e4b0002ULL;
+
+// v1 streams (bf16 only) end their header here; v2 streams follow it with a precision.
+struct StreamHeaderV1 {
+    uint64_t magic = kMaxSimRerankerStreamMagicV1;
+    uint64_t dim = 0;
+};
 
 struct StreamHeader {
-    uint64_t magic = kMaxSimRerankerStreamMagic;
+    uint64_t magic = kMaxSimRerankerStreamMagicV2;
     uint64_t dim = 0;
     uint64_t precision = 0; // TokenPrecision, widened so the layout is fixed-size on disk
 };
+
+TokenPrecision read_precision(std::istream& in, uint64_t magic) {
+    if (magic == kMaxSimRerankerStreamMagicV1) {
+        return TokenPrecision::BF16;
+    }
+    if (magic != kMaxSimRerankerStreamMagicV2) {
+        throw StatusException{
+            ErrorCode::INVALID_ARGUMENT,
+            fmt::format(
+                "MaxSimReranker::load: not a MaxSimReranker stream (header magic "
+                "0x{:016x})",
+                magic
+            )};
+    }
+    uint64_t precision = 0;
+    in.read(reinterpret_cast<char*>(&precision), sizeof(precision));
+    if (!in) {
+        throw StatusException{
+            ErrorCode::RUNTIME_ERROR,
+            "MaxSimReranker::load: stream too short for a header"};
+    }
+    switch (precision) {
+        case static_cast<uint64_t>(TokenPrecision::BF16):
+            return TokenPrecision::BF16;
+        case static_cast<uint64_t>(TokenPrecision::Int8):
+            return TokenPrecision::Int8;
+        default:
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                fmt::format("MaxSimReranker::load: unknown token precision {}", precision)};
+    }
+}
 
 Bf16Store
 make_bf16_store(size_t dim, size_t n_docs, const float* tokens, const size_t* offsets) {
@@ -209,23 +250,14 @@ class MaxSimRerankerImpl final : public MaxSimReranker {
 
     static std::unique_ptr<MaxSimRerankerImpl> load(std::istream& in) {
         svs::lib::detail::Deserializer::build(in);
-        StreamHeader header{};
+        StreamHeaderV1 header{};
         in.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (!in) {
             throw StatusException{
                 ErrorCode::RUNTIME_ERROR,
                 "MaxSimReranker::load: stream too short for a header"};
         }
-        if (header.magic != kMaxSimRerankerStreamMagic) {
-            throw StatusException{
-                ErrorCode::INVALID_ARGUMENT,
-                fmt::format(
-                    "MaxSimReranker::load: not a MaxSimReranker stream (header magic "
-                    "0x{:016x})",
-                    header.magic
-                )};
-        }
-        auto precision = static_cast<TokenPrecision>(header.precision);
+        auto precision = read_precision(in, header.magic);
         if (precision == TokenPrecision::BF16) {
             auto matrix =
                 svs::lib::load_from_stream<svs::data::SimpleData<svs::BFloat16>>(in);
@@ -238,6 +270,19 @@ class MaxSimRerankerImpl final : public MaxSimReranker {
         auto offsets = load_offsets(in);
         uint64_t n_scales = 0;
         in.read(reinterpret_cast<char*>(&n_scales), sizeof(n_scales));
+        if (!in) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR, "MaxSimReranker::load: truncated int8 scales"};
+        }
+        if (n_scales != matrix.size()) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR,
+                fmt::format(
+                    "MaxSimReranker::load: {} int8 scales for {} tokens",
+                    n_scales,
+                    matrix.size()
+                )};
+        }
         std::vector<float> scales(n_scales);
         in.read(
             reinterpret_cast<char*>(scales.data()),
