@@ -121,6 +121,20 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
         default_search_params_ = default_search_params;
     }
 
+    // As above, but the PQ compress and the static Vamana build that `add()` triggers run
+    // on `pool`. `pool` is borrowed until that `add()` call returns.
+    VamanaIndexPQImpl(
+        size_t dim,
+        MetricType metric,
+        const PQParameters& pq_params,
+        const VamanaIndex::BuildParams& build_params,
+        const VamanaIndex::SearchParams& default_search_params,
+        ThreadPoolInterface& pool
+    )
+        : VamanaIndexPQImpl{dim, metric, pq_params, build_params, default_search_params} {
+        injected_pool_ = &pool;
+    }
+
     VamanaIndexPQImpl(
         std::unique_ptr<svs::Vamana> impl,
         MetricType metric,
@@ -151,7 +165,7 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
 
   protected:
     void init_impl(const data::ConstSimpleDataView<float>& data) override {
-        auto threadpool = default_threadpool();
+        auto threadpool = make_build_threadpool();
         auto dataset = svs::quantization::pq::PQDataset<>::compress(
             data, pq_params_.subspace_width, num_centroids_, threadpool
         );

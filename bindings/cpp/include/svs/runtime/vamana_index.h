@@ -207,6 +207,19 @@ struct SVS_RUNTIME_API VamanaIndexPQ : public VamanaIndex {
         const VamanaIndex::SearchParams& default_search_params = {}
     ) noexcept;
 
+    /// As above, but the PQ compress and the static Vamana build that the first `add()`
+    /// call triggers both run on `pool`. `pool` is borrowed until that `add()` call
+    /// returns; the reference must outlive it.
+    static Status build(
+        VamanaIndex** index,
+        size_t dim,
+        MetricType metric,
+        const PQParameters& pq_params,
+        ThreadPoolInterface& pool,
+        const VamanaIndex::BuildParams& params = {},
+        const VamanaIndex::SearchParams& default_search_params = {}
+    ) noexcept;
+
     // The table type is not part of the saved index, so every load names it.
     static Status load(
         VamanaIndex** index, std::istream& in, MetricType metric, PQTableType table_type

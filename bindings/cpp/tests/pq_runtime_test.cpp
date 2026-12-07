@@ -121,6 +121,23 @@ exact_l2_topk(const std::vector<float>& data, const std::vector<float>& queries)
     }
     return result;
 }
+
+// Runs every `fn(i)` serially on the calling thread and counts the `parallel_for` calls,
+// so a test can assert a build used the pool it was given instead of spawning its own.
+struct CountingThreadPool : svs::runtime::ThreadPoolInterface {
+    size_t pool_size = 1;
+    size_t num_calls = 0;
+
+    size_t size() const override { return pool_size; }
+
+    void parallel_for(size_t n, const std::function<void(size_t)>& fn) override {
+        ++num_calls;
+        for (size_t i = 0; i < n; ++i) {
+            fn(i);
+        }
+    }
+};
+
 } // namespace
 
 CATCH_TEST_CASE("PQ storage kind is static-Vamana only", "[runtime][pq]") {
@@ -200,4 +217,24 @@ CATCH_TEST_CASE("PQ Vamana supports inner product", "[runtime][pq]") {
     auto index = build_pq(data, rt::PQTableType::FP32, rt::MetricType::INNER_PRODUCT);
     auto exhaustive = search(*index, queries, pq_n);
     CATCH_REQUIRE(overlap(search(*index, queries, 50), exhaustive) >= 0.9);
+}
+
+CATCH_TEST_CASE("PQ Vamana build runs on the injected pool", "[runtime][pq]") {
+    auto data = make_clustered_data(pq_n, pq_d, 11);
+    CountingThreadPool pool;
+    pool.pool_size = 4;
+
+    rt::PQParameters pq_params;
+    pq_params.subspace_width = 4;
+    rt::VamanaIndex* raw = nullptr;
+    auto status = rt::VamanaIndexPQ::build(
+        &raw, pq_d, rt::MetricType::L2, pq_params, pool, rt::VamanaIndex::BuildParams{}
+    );
+    CATCH_REQUIRE(status.ok());
+    IndexPtr index{raw};
+
+    // The PQ compress and the graph build happen inside add(), not build().
+    CATCH_REQUIRE(pool.num_calls == 0);
+    CATCH_REQUIRE(index->add(pq_n, data.data()).ok());
+    CATCH_REQUIRE(pool.num_calls > 0);
 }

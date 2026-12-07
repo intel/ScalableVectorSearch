@@ -323,6 +323,25 @@ Status VamanaIndexPQ::build(
     });
 }
 
+Status VamanaIndexPQ::build(
+    VamanaIndex** index,
+    size_t dim,
+    MetricType metric,
+    const PQParameters& pq_params,
+    ThreadPoolInterface& pool,
+    const VamanaIndex::BuildParams& params,
+    const VamanaIndex::SearchParams& default_search_params
+) noexcept {
+    using Impl = VamanaIndexPQImpl;
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        auto impl = std::make_unique<Impl>(
+            dim, metric, pq_params, params, default_search_params, pool
+        );
+        *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
+    });
+}
+
 Status VamanaIndexPQ::load(
     VamanaIndex** index, std::istream& in, MetricType metric, PQTableType table_type
 ) noexcept {
@@ -357,6 +376,14 @@ Status VamanaIndexPQ::map_to_memory(
 #else  // SVS_RUNTIME_ENABLE_PQ
 Status VamanaIndexPQ::
     build(VamanaIndex**, size_t, MetricType, const PQParameters&, const VamanaIndex::BuildParams&, const VamanaIndex::SearchParams&) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+
+Status VamanaIndexPQ::
+    build(VamanaIndex**, size_t, MetricType, const PQParameters&, ThreadPoolInterface&, const VamanaIndex::BuildParams&, const VamanaIndex::SearchParams&) noexcept {
     return Status(
         ErrorCode::NOT_IMPLEMENTED,
         "VamanaIndexPQ is not supported in this build configuration."
