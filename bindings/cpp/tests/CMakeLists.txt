@@ -48,11 +48,21 @@ if (SVS_RUNTIME_ENABLE_IVF)
     list(APPEND TEST_SOURCES ${CMAKE_CURRENT_LIST_DIR}/ivf_runtime_test.cpp)
 endif()
 
+if (SVS_RUNTIME_ENABLE_GEM)
+    list(APPEND TEST_SOURCES
+        ${CMAKE_CURRENT_LIST_DIR}/gem_runtime_test.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/maxsim_reranker_test.cpp
+    )
+endif()
+
 add_executable(svs_runtime_test ${TEST_SOURCES})
 
-# Link with the runtime library
+# Link with the runtime library. svs::svs is linked directly (not just transitively
+# through svs_runtime, which links it PRIVATE) so the GEM test can build a legacy fp16
+# token stream with the core library's own save_to_stream/SimpleData<Float16>.
 target_link_libraries(svs_runtime_test PRIVATE
     svs_runtime
+    svs::svs
     Catch2::Catch2WithMain
 )
 
@@ -73,6 +83,11 @@ target_include_directories(svs_runtime_test PRIVATE
 # Pass IVF enable flag to tests
 if (SVS_RUNTIME_ENABLE_IVF)
     target_compile_definitions(svs_runtime_test PRIVATE SVS_RUNTIME_ENABLE_IVF)
+endif()
+
+# Pass GEM enable flag to tests
+if (SVS_RUNTIME_ENABLE_GEM)
+    target_compile_definitions(svs_runtime_test PRIVATE SVS_RUNTIME_ENABLE_GEM)
 endif()
 
 # Enable testing with CTest

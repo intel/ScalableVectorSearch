@@ -57,6 +57,15 @@
     M(512, AVX512) \
     M(768, AVX512) \
     M(svs::Dynamic, AVX512) \
+    M(64, AMX) \
+    M(96, AMX) \
+    M(100, AMX) \
+    M(128, AMX) \
+    M(160, AMX) \
+    M(200, AMX) \
+    M(512, AMX) \
+    M(768, AMX) \
+    M(svs::Dynamic, AMX) \
     /* end */
 
 // Invokes M(isa_level) once per ISA level, weakest first. AVX_AVAILABILITY
@@ -64,9 +73,11 @@
 #define SVS_FOR_EACH_ISA_LEVEL(M) \
     M(AVX2) \
     M(AVX512) \
+    M(AMX) \
     /* end */
 
 // One per ISA level in the surface, and only those: a level absent from it has no
 // instantiations. Tested with `defined` so a -Wundef build stays quiet.
 #define SVS_ISA_LEVEL_AVX2 1
 #define SVS_ISA_LEVEL_AVX512 1
+#define SVS_ISA_LEVEL_AMX 1

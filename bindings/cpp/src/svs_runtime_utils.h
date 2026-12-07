@@ -24,6 +24,7 @@
 #include <svs/extensions/vamana/scalar.h>
 #include <svs/lib/exception.h>
 #include <svs/lib/float16.h>
+#include <svs/lib/threads.h>
 #include <svs/orchestrators/dynamic_vamana.h>
 #include <svs/quantization/scalar/scalar.h>
 
@@ -53,9 +54,13 @@ inline bool lvq_leanvec_enabled() { return false; }
 
 #include <algorithm>
 #include <concepts>
+#include <cstdint>
 #include <functional>
+#include <istream>
 #include <memory>
+#include <ostream>
 #include <random>
+#include <span>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -491,6 +496,55 @@ pad_empty_results(svs::QueryResultView<size_t>& result, size_t num_queries, size
             result.set(Neighbor{Unspecify<size_t>(), Unspecify<float>()}, i, j);
         }
     }
+}
+
+// Adapts a caller-owned `ThreadPoolInterface` to `svs::threads::ThreadPool`, so a GEM
+// build can run on it via `ThreadPoolHandle` instead of a pool the runtime spawns itself.
+class InjectedThreadPool {
+  public:
+    explicit InjectedThreadPool(ThreadPoolInterface& pool)
+        : pool_{&pool} {
+        if (pool.size() == 0) {
+            throw StatusException(
+                ErrorCode::INVALID_ARGUMENT, "Injected thread pool must have size() > 0"
+            );
+        }
+    }
+
+    size_t size() const { return pool_->size(); }
+
+    void parallel_for(std::function<void(size_t)> f, size_t n) {
+        pool_->parallel_for(n, f);
+    }
+
+  private:
+    ThreadPoolInterface* pool_;
+};
+
+// A vector-set CSR offsets array, written as a length prefix plus the raw uint64_t run,
+// shared by every binding that persists that layout to a stream (GemIndex, GemFlatIndex)
+// so the two cannot drift into incompatible on-disk layouts.
+inline void save_offsets(std::span<const uint64_t> offsets, std::ostream& out) {
+    uint64_t count = offsets.size();
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    out.write(
+        reinterpret_cast<const char*>(offsets.data()),
+        static_cast<std::streamsize>(offsets.size() * sizeof(uint64_t))
+    );
+}
+
+inline std::vector<uint64_t> load_offsets(std::istream& in) {
+    uint64_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), sizeof(count));
+    std::vector<uint64_t> offsets(count);
+    in.read(
+        reinterpret_cast<char*>(offsets.data()),
+        static_cast<std::streamsize>(count * sizeof(uint64_t))
+    );
+    if (!in) {
+        throw StatusException{ErrorCode::RUNTIME_ERROR, "load_offsets: truncated offsets"};
+    }
+    return offsets;
 }
 
 inline svs::threads::ThreadPoolHandle default_threadpool() {
