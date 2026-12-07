@@ -632,20 +632,20 @@ struct svs_memory_breakdown {
 /// get_size, get_num_threads) always take a shared lock and may run concurrently.
 ///
 /// With SVS_SYNC_KIND_GLOBAL, mutating operations (add_points, delete_points,
-/// consolidate, compact, save, set_num_threads) take an exclusive lock.
+/// consolidate, compact, save, set_num_threads) take an exclusive lock. Memory queries
+/// and use as a conversion source take a shared lock.
 ///
 /// With SVS_SYNC_KIND_FINE_GRAIN, the handle is backed by a concurrent index that
-/// synchronizes updates itself: add_points, delete_points, consolidate and compact take a
-/// shared lock and run alongside searches and each other (compact still waits for
-/// in-flight operations inside the index). save also takes a shared lock: it runs
-/// alongside searches and makes writers wait. Only set_num_threads, memory queries
-/// and use as a conversion source take an exclusive lock.
+/// synchronizes online updates. Add, delete and consolidate take a shared lock
+/// and may run alongside searches and each other. save also takes a shared lock: it runs
+/// alongside searches and makes writers wait. Compaction, set_num_threads, memory
+/// queries and use as a conversion source take an exclusive lock.
 ///
 /// @remarks Synchronization covers operations on the index only:
 /// * svs_index_free() must not run concurrently with any other call on the same handle.
 /// * Each thread must use its own svs_search_results_t and svs_error_h.
-/// * The lock gives no writer priority: under sustained read load, readers may starve
-///   operations that need an exclusive lock.
+/// * Once an exclusive caller acquires the gate, new shared calls wait while earlier
+///   calls finish. Admission order at the gate is unspecified.
 /// * With FINE_GRAIN, counts returned by add_points/delete_points and the index size
 ///   reflect a point in time and may be affected by concurrent updates.
 /// * With FINE_GRAIN, search, add_points and delete_points accept at most one query,
@@ -690,8 +690,8 @@ struct svs_dynamic_index_params {
 ///
 /// @remarks Thread-safety: unless a specific function documents otherwise, handles
 /// (svs_error_h, svs_index_h, svs_index_builder_h, svs_algorithm_h, svs_storage_h,
-/// svs_search_params_h) are not internally synchronized. Do not operate on the same
-/// handle from multiple threads concurrently without external synchronization.
+/// svs_search_params_h, svs_task_h) are not internally synchronized. Do not operate on
+/// the same handle from multiple threads concurrently without external synchronization.
 /// Exception: dynamic indices built or loaded with a svs_sync_kind other than
 /// SVS_SYNC_KIND_NONE are internally synchronized, with the limits listed in
 /// svs_sync_kind.
@@ -702,6 +702,7 @@ typedef struct svs_storage* svs_storage_h;
 typedef struct svs_search_params* svs_search_params_h;
 typedef struct svs_leanvec_training_data* svs_leanvec_training_data_h;
 typedef struct svs_logger* svs_logger_h;
+typedef struct svs_task* svs_task_h;
 
 // Fully defined types; "_t" suffix indicates a fully defined struct
 typedef enum svs_error_code svs_error_code_t;
@@ -1027,6 +1028,64 @@ SVS_API bool svs_search_params_vamana_get_buffer_capacity(
 /// size
 SVS_API bool svs_search_params_vamana_set_buffer_capacity(
     svs_search_params_h params, size_t buffer_capacity, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the number of search iterations ahead for which candidate vectors are
+/// prefetched
+/// @param params The search parameters handle
+/// @param out_prefetch_lookahead Pointer to store the prefetch lookahead; 0 means
+/// prefetching is disabled
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks Search parameters carry prefetch settings if they were obtained with
+/// svs_index_get_search_params or the settings were set with
+/// svs_search_params_set_prefetch. A search given @p params uses these settings, even on
+/// an index other than the one they were read from; a search given parameters without
+/// them uses the searched index's own. A search with an ID filter always uses the
+/// searched index's own settings, because filtered search runs through the index's batch
+/// iterator, which takes no search parameters. An index estimates its settings from its
+/// stored vectors when it is built, and restores the saved settings when it is loaded. A
+/// converted index keeps the source's settings unless the estimate for the new storage
+/// differs from the source's, in which case it re-estimates them.
+/// @error SVS_ERROR_INVALID_ARGUMENT if params or out_prefetch_lookahead is NULL, if
+/// params is not Vamana search parameters, or if params carries no prefetch settings
+SVS_API bool svs_search_params_get_prefetch_lookahead(
+    svs_search_params_h params,
+    size_t* out_prefetch_lookahead,
+    svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the prefetch step, which controls how quickly prefetching ramps up to the
+/// lookahead at the start of a search
+/// @param params The search parameters handle
+/// @param out_prefetch_step Pointer to store the prefetch step
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks See svs_search_params_get_prefetch_lookahead.
+/// @error SVS_ERROR_INVALID_ARGUMENT if params or out_prefetch_step is NULL, if params
+/// is not Vamana search parameters, or if params carries no prefetch settings
+SVS_API bool svs_search_params_get_prefetch_step(
+    svs_search_params_h params, size_t* out_prefetch_step, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Set the prefetch settings that a search given these parameters uses
+/// @param params The search parameters handle
+/// @param prefetch_lookahead The number of search iterations ahead for which candidate
+/// vectors are prefetched; 0 disables prefetching
+/// @param prefetch_step How quickly prefetching ramps up to the lookahead at the start of
+/// a search; 0 disables prefetching
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks Both settings are set together because an index estimates them jointly from
+/// its stored vectors. See svs_search_params_get_prefetch_lookahead for how a search
+/// uses them.
+/// @error SVS_ERROR_INVALID_ARGUMENT if params is NULL or is not Vamana search
+/// parameters, the only algorithm whose search uses these settings
+SVS_API bool svs_search_params_set_prefetch(
+    svs_search_params_h params,
+    size_t prefetch_lookahead,
+    size_t prefetch_step,
+    svs_error_h out_err /*=NULL*/
 );
 
 /// @brief Create a simple storage configuration
@@ -1716,6 +1775,45 @@ SVS_API bool svs_index_dynamic_delete_points(
     svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Start deletion of points from a dynamic index,
+/// returns a task that finalizes the deletion.
+/// Points aren't returnable by search after this operation.
+/// @param index The dynamic index handle
+/// @param ids Pointer to the vector IDs to delete (size_t array)
+/// @param num_ids The number of vector IDs to delete
+/// @param out_deleted_count Optional pointer to store the number of successfully deleted
+/// vectors
+/// @param out_err An optional error handle to capture errors
+/// @return A handle to the follow-up deletion task or NULL if creation failed. Pass it to
+/// svs_task_complete() or svs_task_drop()
+/// @error SVS_ERROR_NOT_IMPLEMENTED if @p index doesn't use SVS_SYNC_KIND_FINE_GRAIN or
+/// @p num_ids is greater than 1
+SVS_API svs_task_h svs_task_create_points_deletion(
+    svs_index_h index,
+    const size_t* ids,
+    size_t num_ids,
+    size_t* out_deleted_count /*=NULL*/,
+    svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Complete a multi-stage task being started by one of the following calls:
+/// svs_task_create_points_deletion()
+/// @param task The task handle
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks Stages run in order. On success the task handle is freed. If a stage fails,
+/// the earlier stages stay done and the handle stays valid at the failed stage: complete
+/// it again to resume from there, or free it with svs_task_drop().
+SVS_API bool svs_task_complete(
+    svs_task_h task, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Free a task handle
+/// @param task The task handle to free
+/// @remarks Dropping a task that was not completed does not roll back its finished
+/// stages: for svs_task_create_points_deletion(), the points stay deleted.
+SVS_API void svs_task_drop(svs_task_h task);
+
 /// @brief Check if a dynamic index has a specific ID
 /// @param index The dynamic index handle
 /// @param id The vector ID to check for
@@ -1813,6 +1911,22 @@ SVS_API bool svs_index_get_num_threads(
 SVS_API bool svs_index_set_num_threads(
     svs_index_h index, size_t num_threads, svs_error_h out_err /*=NULL*/
 );
+
+/// @brief Get the search window size, search buffer capacity and prefetch settings the
+/// index currently uses by default
+/// @param index The index handle
+/// @param out_err An optional error handle to capture errors
+/// @return A new search parameters handle, to be freed with svs_search_params_free, or
+/// NULL on failure
+/// @remarks Unlike parameters from svs_search_params_create_vamana, the returned handle
+/// carries the index's prefetch settings; see svs_search_params_get_prefetch_lookahead.
+/// Other search settings of the index are not carried, so a search with the handle uses
+/// the searched index's own.
+/// @error On failure, if out_err is provided, it will contain:
+/// - SVS_ERROR_INVALID_ARGUMENT if index is NULL
+/// - SVS_ERROR_RUNTIME for other runtime failures
+SVS_API svs_search_params_h
+svs_index_get_search_params(svs_index_h index, svs_error_h out_err /*=NULL*/);
 
 /// @brief Get the total memory usage of the index in bytes
 /// @param index The index handle

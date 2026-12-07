@@ -314,6 +314,13 @@ class BatchIteratorBase {
             );
         });
 
+        if constexpr (Index::needs_id_translation) {
+            // A search continuing from the previous batch can run out of candidates.
+            extensions::check_and_supplement_search_buffer(
+                *parent_, scratchspace_.buffer, lib::as_const_span(query_), cancel
+            );
+        }
+
         ++iteration_;
         restart_search_ = false;
         {

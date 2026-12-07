@@ -25,6 +25,7 @@
 #include "logger.hpp"
 #include "storage.hpp"
 #include "stream.hpp"
+#include "task.hpp"
 #include "threadpool.hpp"
 #include "types_support.hpp"
 
@@ -68,6 +69,10 @@ struct svs_storage {
 
 struct svs_leanvec_training_data {
     std::shared_ptr<const svs::c_runtime::LeanVecTrainingData> impl;
+};
+
+struct svs_task {
+    std::shared_ptr<svs::c_runtime::Task> impl;
 };
 
 extern "C" uint32_t svs_get_version() { return SVS_C_API_VERSION; }
@@ -407,6 +412,72 @@ extern "C" bool svs_search_params_vamana_get_buffer_capacity(
             auto vamana_params =
                 std::static_pointer_cast<AlgorithmVamana::SearchParams>(params->impl);
             *out_buffer_capacity = vamana_params->buffer_config.get_total_capacity();
+            return true;
+        },
+        out_err
+    );
+}
+
+namespace {
+svs::index::vamana::GreedySearchPrefetchParameters
+get_search_params_prefetch(svs_search_params_h params) {
+    using namespace svs::c_runtime;
+    EXPECT_VAMANA_SEARCH_PARAMS(params);
+    const auto& prefetch =
+        std::static_pointer_cast<AlgorithmVamana::SearchParams>(params->impl)->prefetch;
+    INVALID_ARGUMENT_IF(
+        !prefetch.has_value(),
+        "Search parameters carry no prefetch settings; get them from an index with "
+        "svs_index_get_search_params or set them with svs_search_params_set_prefetch"
+    );
+    return *prefetch;
+}
+} // namespace
+
+extern "C" bool svs_search_params_get_prefetch_lookahead(
+    svs_search_params_h params, size_t* out_prefetch_lookahead, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(out_prefetch_lookahead);
+            *out_prefetch_lookahead = get_search_params_prefetch(params).lookahead;
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_search_params_get_prefetch_step(
+    svs_search_params_h params, size_t* out_prefetch_step, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(out_prefetch_step);
+            *out_prefetch_step = get_search_params_prefetch(params).step;
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_search_params_set_prefetch(
+    svs_search_params_h params,
+    size_t prefetch_lookahead,
+    size_t prefetch_step,
+    svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            // Only Vamana search uses a lookahead and step; accepting them for another
+            // algorithm would silently ignore them.
+            EXPECT_VAMANA_SEARCH_PARAMS(params);
+            auto vamana_params =
+                std::static_pointer_cast<AlgorithmVamana::SearchParams>(params->impl);
+            vamana_params->prefetch = svs::index::vamana::GreedySearchPrefetchParameters{
+                prefetch_lookahead, prefetch_step};
             return true;
         },
         out_err
@@ -1762,6 +1833,56 @@ extern "C" bool svs_index_dynamic_delete_points(
     );
 }
 
+extern "C" svs_task_h svs_task_create_points_deletion(
+    svs_index_h index,
+    const size_t* ids,
+    size_t num_ids,
+    size_t* out_deleted_count,
+    svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            EXPECT_ARG_NOT_NULL(ids);
+            EXPECT_ARG_GT_THAN(num_ids, 0);
+            auto dynamic_index_ptr = std::dynamic_pointer_cast<DynamicIndex>(index->impl);
+            INVALID_ARGUMENT_IF(
+                dynamic_index_ptr == nullptr, "Index does not support dynamic updates"
+            );
+            auto task = std::make_unique<ConsolidateTask>(dynamic_index_ptr);
+            auto& response = task->get_response();
+            auto output = std::make_unique<svs_task>(svs_task{std::move(task)});
+
+            auto deleted_count =
+                dynamic_index_ptr->delete_points(std::span(ids, num_ids), response);
+            if (out_deleted_count) {
+                *out_deleted_count = deleted_count;
+            }
+
+            return output.release();
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_task_complete(svs_task_h task, svs_error_h out_err) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(task);
+            while (!task->impl->is_empty()) {
+                task->impl = task->impl->execute();
+            }
+            delete task;
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" void svs_task_drop(svs_task_h task) { delete task; }
+
 extern "C" bool svs_index_dynamic_has_id(
     svs_index_h index, size_t id, bool* out_has_id, svs_error_h out_err
 ) {
@@ -1924,6 +2045,25 @@ svs_index_set_num_threads(svs_index_h index, size_t num_threads, svs_error_h out
         },
         out_err,
         false
+    );
+}
+
+extern "C" svs_search_params_h
+svs_index_get_search_params(svs_index_h index, svs_error_h out_err) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            auto& index_ptr = index->impl;
+            INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
+            auto params = std::make_shared<AlgorithmVamana::SearchParams>(
+                index_ptr->get_search_parameters()
+            );
+            auto result = new svs_search_params;
+            result->impl = std::move(params);
+            return result;
+        },
+        out_err
     );
 }
 
