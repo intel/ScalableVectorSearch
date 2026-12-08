@@ -18,6 +18,9 @@
 
 #include "svs_runtime_utils.h"
 #include "vamana_index_impl.h"
+#ifdef SVS_RUNTIME_ENABLE_PQ
+#include "vamana_pq_index_impl.h"
+#endif
 
 namespace svs {
 namespace runtime {
@@ -124,7 +127,14 @@ VamanaIndex::~VamanaIndex() = default;
 Status VamanaIndex::check_storage_kind(StorageKind storage_kind) noexcept {
     bool supported = false;
     auto status = runtime_error_wrapper([&] {
-        supported = storage::is_supported_storage_kind(storage_kind);
+#ifdef SVS_RUNTIME_ENABLE_PQ
+        constexpr bool pq_enabled = true;
+#else
+        constexpr bool pq_enabled = false;
+#endif
+        supported = storage::is_pq_storage(storage_kind)
+                        ? pq_enabled
+                        : storage::is_supported_storage_kind(storage_kind);
     });
     if (!status.ok()) {
         return status;
@@ -151,6 +161,26 @@ Status VamanaIndex::build(
     return runtime_error_wrapper([&] {
         auto impl = std::make_unique<Impl>(
             dim, metric, storage_kind, params, default_search_params
+        );
+        *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
+    });
+}
+
+Status VamanaIndex::build(
+    VamanaIndex** index,
+    size_t dim,
+    MetricType metric,
+    StorageKind storage_kind,
+    ThreadPoolInterface& pool,
+    const VamanaIndex::BuildParams& params,
+    const VamanaIndex::SearchParams& default_search_params
+) noexcept {
+    using Impl = VamanaIndexImpl;
+    *index = nullptr;
+
+    return runtime_error_wrapper([&] {
+        auto impl = std::make_unique<Impl>(
+            dim, metric, storage_kind, params, default_search_params, pool
         );
         *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
     });
@@ -275,5 +305,105 @@ Status VamanaIndexLeanVec::
     );
 }
 #endif // SVS_RUNTIME_HAVE_LVQ_LEANVEC
+#ifdef SVS_RUNTIME_ENABLE_PQ
+Status VamanaIndexPQ::build(
+    VamanaIndex** index,
+    size_t dim,
+    MetricType metric,
+    const PQParameters& pq_params,
+    const VamanaIndex::BuildParams& params,
+    const VamanaIndex::SearchParams& default_search_params
+) noexcept {
+    using Impl = VamanaIndexPQImpl;
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        auto impl =
+            std::make_unique<Impl>(dim, metric, pq_params, params, default_search_params);
+        *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
+    });
+}
+
+Status VamanaIndexPQ::build(
+    VamanaIndex** index,
+    size_t dim,
+    MetricType metric,
+    const PQParameters& pq_params,
+    ThreadPoolInterface& pool,
+    const VamanaIndex::BuildParams& params,
+    const VamanaIndex::SearchParams& default_search_params
+) noexcept {
+    using Impl = VamanaIndexPQImpl;
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        auto impl = std::make_unique<Impl>(
+            dim, metric, pq_params, params, default_search_params, pool
+        );
+        *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
+    });
+}
+
+Status VamanaIndexPQ::load(
+    VamanaIndex** index, std::istream& in, MetricType metric, PQTableType table_type
+) noexcept {
+    using Impl = VamanaIndexPQImpl;
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        *index = new VamanaIndexManagerBase<Impl>{Impl::load(in, metric, table_type)};
+    });
+}
+
+Status VamanaIndexPQ::map_to_memory(
+    VamanaIndex** index,
+    void* data,
+    size_t size,
+    MetricType metric,
+    PQTableType table_type,
+    size_t* read_bytes
+) noexcept {
+    using Impl = VamanaIndexPQImpl;
+    *index = nullptr;
+    return runtime_error_wrapper([&] {
+        auto sp = std::span(reinterpret_cast<char*>(data), size);
+        auto impl = Impl::map_to_stream(
+            std::make_unique<svs::io::ispanstream>(sp), metric, table_type
+        );
+        if (read_bytes) {
+            *read_bytes = static_cast<size_t>(impl->get_mapped_stream()->tellg());
+        }
+        *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
+    });
+}
+#else  // SVS_RUNTIME_ENABLE_PQ
+Status VamanaIndexPQ::
+    build(VamanaIndex**, size_t, MetricType, const PQParameters&, const VamanaIndex::BuildParams&, const VamanaIndex::SearchParams&) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+
+Status VamanaIndexPQ::
+    build(VamanaIndex**, size_t, MetricType, const PQParameters&, ThreadPoolInterface&, const VamanaIndex::BuildParams&, const VamanaIndex::SearchParams&) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+
+Status VamanaIndexPQ::load(VamanaIndex**, std::istream&, MetricType, PQTableType) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+
+Status VamanaIndexPQ::
+    map_to_memory(VamanaIndex**, void*, size_t, MetricType, PQTableType, size_t*) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+#endif // SVS_RUNTIME_ENABLE_PQ
 } // namespace runtime
 } // namespace svs

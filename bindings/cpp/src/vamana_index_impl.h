@@ -70,6 +70,20 @@ class VamanaIndexImpl {
         }
     }
 
+    // As above, but the graph build that the first `add()` triggers runs on `pool`. `pool`
+    // is borrowed until that `add()` returns; searches run on a runtime-owned pool.
+    VamanaIndexImpl(
+        size_t dim,
+        MetricType metric,
+        StorageKind storage_kind,
+        const VamanaIndex::BuildParams& build_params,
+        const VamanaIndex::SearchParams& default_search_params,
+        ThreadPoolInterface& pool
+    )
+        : VamanaIndexImpl{dim, metric, storage_kind, build_params, default_search_params} {
+        injected_pool_ = &pool;
+    }
+
     virtual ~VamanaIndexImpl() = default;
 
     size_t size() const { return impl_ ? get_impl()->size() : 0; }
@@ -99,6 +113,10 @@ class VamanaIndexImpl {
 
     void add(const data::ConstSimpleDataView<float>& data) {
         if (!impl_) {
+            // A failed build must drop the borrowed pool too: a retried add() would
+            // otherwise run on it after the caller destroyed it.
+            auto drop_pool =
+                svs::lib::make_scope_guard([this]() noexcept { injected_pool_ = nullptr; });
             return init_impl(data);
         }
 
@@ -416,9 +434,9 @@ class VamanaIndexImpl {
         MetricType metric,
         const index::vamana::VamanaBuildParameters& parameters,
         const svs::data::ConstSimpleDataView<float>& data,
+        svs::threads::ThreadPoolHandle threadpool,
         StorageArgs&&... storage_args
     ) {
-        auto threadpool = default_threadpool();
         using storage_alloc_t = typename Tag::allocator_type;
         auto allocator = storage::make_allocator<storage_alloc_t>();
 
@@ -450,11 +468,13 @@ class VamanaIndexImpl {
                     std::forward<Tag>(tag),
                     this->metric_type_,
                     this->vamana_build_parameters(),
-                    data
+                    data,
+                    this->make_build_threadpool()
                 );
             },
             data
         ));
+        release_build_threadpool();
         get_impl()->set_search_parameters(make_search_parameters(&default_search_params_));
     }
 
@@ -564,6 +584,24 @@ class VamanaIndexImpl {
     VamanaIndex::SearchParams default_search_params_;
     std::unique_ptr<svs::Vamana> impl_;
     std::unique_ptr<std::istream> mapped_stream_;
+    // Borrowed from the caller; non-null only until the graph build that uses it is done.
+    ThreadPoolInterface* injected_pool_ = nullptr;
+
+    svs::threads::ThreadPoolHandle make_build_threadpool() const {
+        if (injected_pool_ != nullptr) {
+            return svs::threads::ThreadPoolHandle(InjectedThreadPool(*injected_pool_));
+        }
+        return default_threadpool();
+    }
+
+    // `Vamana::build` keeps its build pool for searches; left on the borrowed pool, every
+    // later search would run on the caller's pool, a use-after-free once it is destroyed.
+    void release_build_threadpool() {
+        if (injected_pool_ != nullptr) {
+            get_impl()->set_threadpool(default_threadpool());
+            injected_pool_ = nullptr;
+        }
+    }
 };
 
 #ifdef SVS_RUNTIME_HAVE_LVQ_LEANVEC
@@ -643,12 +681,14 @@ struct VamanaIndexLeanVecImpl : public VamanaIndexImpl {
                     this->metric_type_,
                     this->vamana_build_parameters(),
                     data,
+                    this->make_build_threadpool(),
                     leanvec_dims_,
                     leanvec_matrices_
                 );
             },
             data
         ));
+        release_build_threadpool();
         impl_->set_search_parameters(make_search_parameters(&default_search_params_));
     }
 

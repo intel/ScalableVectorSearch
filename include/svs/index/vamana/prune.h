@@ -22,6 +22,9 @@
 #include "svs/lib/neighbor.h"
 #include "svs/lib/type_traits.h"
 
+#include <chrono>
+#include <concepts>
+#include <cstdint>
 #include <functional>
 #include <type_traits>
 
@@ -202,6 +205,15 @@ void heuristic_prune_neighbors(
     size_t poolsize = pool.size();
     std::vector<float> pruned(poolsize, type_traits::tombstone_v<float, decltype(cmp)>);
 
+    // False for distances without lower_bound, so the skip below compiles away, as
+    // greedy_search.h's does. Also requires smaller-is-better: the bound-vs-ratio
+    // inequality below only holds under that ordering.
+    constexpr bool has_lower_bound = distance::HasTwoArgLowerBound<
+                                         Dist,
+                                         data::const_value_type_t<Data>,
+                                         data::const_value_type_t<Data>> &&
+                                     std::same_as<decltype(cmp), std::less<>>;
+
     float current_alpha = 1.0f;
     while (result.size() < max_result_size && !cmp(alpha, current_alpha)) {
         size_t start = 0;
@@ -224,9 +236,42 @@ void heuristic_prune_neighbors(
                 }
 
                 const auto& candidate = pool[t];
-                auto djk = distance::compute(
-                    distance_function, query, accessor(dataset, candidate.id())
-                );
+                const auto& candidate_datum = accessor(dataset, candidate.id());
+                if constexpr (has_lower_bound) {
+#ifdef SVS_GEM_QEMD_COUNT
+                    // Measurement only: always falls through to the real solve below,
+                    // so the graph this build produces is unchanged.
+                    distance_function.count_prune_candidate(
+                        query, candidate_datum, pruned[t], candidate.distance()
+                    );
+#else
+                    // djk >= bound, so candidate.distance()/bound upper-bounds the ratio
+                    // this pair could raise pruned[t] to; if that can't exceed it, skip.
+                    float bound = distance_function.lower_bound(query, candidate_datum);
+                    if (bound > 0.0F) {
+                        float ratio_ub = candidate.distance() / bound;
+                        if (!cmp(pruned[t], ratio_ub)) {
+                            continue;
+                        }
+                    }
+#endif
+                }
+
+#if defined(SVS_GEM_QEMD_COUNT)
+                auto solve_t0 = std::chrono::steady_clock::now();
+#endif
+                auto djk = distance::compute(distance_function, query, candidate_datum);
+#if defined(SVS_GEM_QEMD_COUNT)
+                // Bound-cost-vs-solve-cost comparison (AR 2 step 1); only meaningful for
+                // the distance count_prune_candidate above was already called on.
+                if constexpr (has_lower_bound) {
+                    auto solve_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - solve_t0
+                    )
+                                        .count();
+                    Dist::record_prune_solve_ns(static_cast<uint64_t>(solve_ns));
+                }
+#endif
                 pruned[t] = std::max(pruned[t], candidate.distance() / djk, cmp);
             }
             ++start;
