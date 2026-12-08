@@ -884,9 +884,89 @@ void check_filtered_topk(
     }
 }
 
+// Searches with caller-supplied search parameters (nullptr = defaults) and a filter that
+// admits ids in [min_id, max_id). Rows must be full when at least k ids pass. For FP32
+// storage the rows are also checked against the brute-force filtered nearest neighbors
+// (recall threshold) and for nearest-first order.
+template <typename Index>
+void check_filtered_topk_params(
+    Index* index,
+    svs::runtime::v0::MetricType metric,
+    svs::runtime::v0::StorageKind storage_kind,
+    const svs::runtime::v0::VamanaIndex::SearchParams* search_params,
+    size_t k,
+    size_t min_id,
+    size_t max_id
+) {
+    const auto& test_data = get_test_data();
+    const size_t nq = 8;
+    const size_t expected_pass = max_id - min_id;
+    CATCH_REQUIRE(expected_pass >= k);
+    test_utils::IDFilterRange filter(min_id, max_id);
+
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> result_labels(nq * k);
+    auto status = index->search(
+        nq,
+        test_data.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        search_params,
+        &filter
+    );
+    CATCH_REQUIRE(status.ok());
+
+    // Larger is nearer for both metrics (negated squared L2, or inner product).
+    auto score = [&](const float* q, size_t id) {
+        const float* x = test_data.data() + id * test_d;
+        float acc = 0;
+        for (size_t d = 0; d < test_d; ++d) {
+            acc += (metric == svs::runtime::v0::MetricType::L2)
+                       ? -(q[d] - x[d]) * (q[d] - x[d])
+                       : q[d] * x[d];
+        }
+        return acc;
+    };
+
+    size_t hits = 0;
+    for (size_t i = 0; i < nq; ++i) {
+        const float* q = test_data.data() + i * test_d;
+        for (size_t j = 0; j < k; ++j) {
+            const size_t label = result_labels[i * k + j];
+            CATCH_REQUIRE(svs::runtime::v0::is_specified(label));
+            CATCH_REQUIRE(label >= min_id);
+            CATCH_REQUIRE(label < max_id);
+        }
+        if (storage_kind != svs::runtime::v0::StorageKind::FP32) {
+            continue;
+        }
+        // Nearest first.
+        for (size_t j = 1; j < k; ++j) {
+            CATCH_REQUIRE(
+                score(q, result_labels[i * k + j - 1]) >= score(q, result_labels[i * k + j])
+            );
+        }
+        // Brute-force filtered top-k.
+        std::vector<size_t> ids(expected_pass);
+        std::iota(ids.begin(), ids.end(), min_id);
+        std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [&](size_t a, size_t b) {
+            return score(q, a) > score(q, b);
+        });
+        for (size_t j = 0; j < k; ++j) {
+            hits += std::count(ids.begin(), ids.begin() + k, result_labels[i * k + j]);
+        }
+    }
+    if (storage_kind == svs::runtime::v0::StorageKind::FP32) {
+        CATCH_REQUIRE(hits >= static_cast<size_t>(0.9 * nq * k));
+    }
+}
+
 template <typename BuildFunc>
 void run_filtered_topk_dynamic(
-    BuildFunc build_func, svs::runtime::v0::StorageKind storage_kind
+    BuildFunc build_func,
+    svs::runtime::v0::MetricType metric,
+    svs::runtime::v0::StorageKind storage_kind
 ) {
     const auto& test_data = get_test_data();
     svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
@@ -906,6 +986,16 @@ void run_filtered_topk_dynamic(
     CATCH_SECTION("MoreThanKPassing") { check_filtered_topk(index, 20, 80, 60); }
     CATCH_SECTION("FewerThanKPassing") { check_filtered_topk(index, 0, 3, 3); }
     CATCH_SECTION("NonePassing") { check_filtered_topk(index, 0, 0, 0); }
+    CATCH_SECTION("SmallWindowLargerCapacity") {
+        // window < k <= capacity: rows must still be full.
+        svs::runtime::v0::VamanaIndex::SearchParams sp;
+        sp.search_window_size = 10;
+        sp.search_buffer_capacity = 50;
+        check_filtered_topk_params(index, metric, storage_kind, &sp, 30, 20, 80);
+    }
+    CATCH_SECTION("DefaultSearchParameters") {
+        check_filtered_topk_params(index, metric, storage_kind, nullptr, 10, 20, 80);
+    }
     CATCH_SECTION("DeletedLabelsWithFilter") {
         std::vector<size_t> removed(10);
         std::iota(removed.begin(), removed.end(), 0);
@@ -920,7 +1010,9 @@ void run_filtered_topk_dynamic(
 
 template <typename BuildFunc>
 void run_filtered_topk_static(
-    BuildFunc build_func, svs::runtime::v0::StorageKind storage_kind
+    BuildFunc build_func,
+    svs::runtime::v0::MetricType metric,
+    svs::runtime::v0::StorageKind storage_kind
 ) {
     const auto& test_data = get_test_data();
     svs::runtime::v0::VamanaIndex* index = nullptr;
@@ -938,6 +1030,16 @@ void run_filtered_topk_static(
     CATCH_SECTION("MoreThanKPassing") { check_filtered_topk(index, 20, 80, 60); }
     CATCH_SECTION("FewerThanKPassing") { check_filtered_topk(index, 0, 3, 3); }
     CATCH_SECTION("NonePassing") { check_filtered_topk(index, 0, 0, 0); }
+    CATCH_SECTION("SmallWindowLargerCapacity") {
+        // window < k <= capacity: rows must still be full.
+        svs::runtime::v0::VamanaIndex::SearchParams sp;
+        sp.search_window_size = 10;
+        sp.search_buffer_capacity = 50;
+        check_filtered_topk_params(index, metric, storage_kind, &sp, 30, 20, 80);
+    }
+    CATCH_SECTION("DefaultSearchParameters") {
+        check_filtered_topk_params(index, metric, storage_kind, nullptr, 10, 20, 80);
+    }
 
     svs::runtime::v0::VamanaIndex::destroy(index);
 }
@@ -967,7 +1069,7 @@ CATCH_TEST_CASE("FilteredTopKDynamic", "[runtime][filtered_search]") {
             index, test_d, metric, storage_kind, build_params, {}, dynamic_index_params
         );
     };
-    run_filtered_topk_dynamic(build_func, storage_kind);
+    run_filtered_topk_dynamic(build_func, metric, storage_kind);
 }
 
 CATCH_TEST_CASE("FilteredTopKStatic", "[runtime][filtered_search][static_vamana]") {
@@ -984,7 +1086,7 @@ CATCH_TEST_CASE("FilteredTopKStatic", "[runtime][filtered_search][static_vamana]
         }
         return VamanaIndex::build(index, test_d, metric, storage_kind, build_params);
     };
-    run_filtered_topk_static(build_func, storage_kind);
+    run_filtered_topk_static(build_func, metric, storage_kind);
 }
 
 CATCH_TEST_CASE("RangeSearchFunctional", "[runtime]") {

@@ -45,8 +45,11 @@ struct VamanaSearchParameters {
     // Default unspecified means never give up (treated as 0).
     // When filter_stop <= 0 (including unspecified), filtered search is applied inside
     // the graph search and returns the neighbors found, which may be fewer than k
-    // (missing entries are {SIZE_MAX, +inf}). When filter_stop > 0, the batch iterator
-    // is used so the early exit can be evaluated.
+    // (missing entries are {SIZE_MAX, +inf}). A row can be short even when k or more
+    // ids pass the filter, because the search is approximate. The filter is called
+    // from search threads and must not throw: an exception thrown by it aborts the
+    // process. When filter_stop > 0, the batch iterator is used so the early exit can
+    // be evaluated.
     float filter_stop = Unspecify<float>();
     // Enable pre-search filter sampling to estimate hit rate before graph traversal.
     // Uses a random sample of IDs to set initial batch size and trigger early exit.

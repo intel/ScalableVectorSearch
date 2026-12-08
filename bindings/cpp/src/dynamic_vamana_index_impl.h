@@ -144,11 +144,12 @@ class DynamicVamanaIndexImpl {
         // Filter applied inside the graph search (no batch iterator). Not used when
         // filter_stop > 0, which needs the iterator's early exit.
         if (filter_stop <= 0.0f) {
-            impl_->filtered_search(
-                result, queries, sp, std::function<bool(size_t)>([filter](size_t id) {
-                    return filter->is_member(id);
-                })
-            );
+            // Keep the iterator path's effective window: at least k results are
+            // looked for even when the requested window is smaller than k.
+            if (sp.buffer_config_.get_search_window_size() < k) {
+                sp.buffer_config({k, std::max(k, sp.buffer_config_.get_total_capacity())});
+            }
+            impl_->filtered_search(result, queries, sp, std::cref(*filter));
             normalize_filtered_padding(result, queries.size(), k);
             return;
         }
