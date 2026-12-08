@@ -114,9 +114,13 @@ class GraphConsolidator {
 
     ///
     /// Add all neighbors and neighbor-of-deleted-neighbors to the set `all_candidates`.
+    /// When a deleted neighbor leads only to ineligible vertices (or `src`), read their
+    /// neighbors too, level by level, until a level gives an eligible vertex. This keeps
+    /// a route out of `src`, e.g. for a deleted entry point.
     ///
     /// @param all_candidates In-out parameter. After this function call, `all_candidates`
     ///        will contain the full set of neighbor candidate indices.
+    /// @param src The vertex being processed.
     /// @param neighbors The current neighbors of the vertex being processed.
     /// @param is_deleted Callable functor returning `true` of a vertex is deleted.
     /// @param eligible Callable functor returning `true` if a vertex may get a new edge.
@@ -124,6 +128,7 @@ class GraphConsolidator {
     template <typename Neighbors, typename Deleted, typename Eligible>
     void populate_candidates(
         set_type& all_candidates,
+        size_t src,
         const Neighbors& neighbors,
         const Deleted& is_deleted,
         const Eligible& eligible
@@ -131,26 +136,43 @@ class GraphConsolidator {
         all_candidates.clear();
         for (auto dst : neighbors) {
             if (is_deleted(dst)) {
-                // SeqLock retry: a concurrent consolidate may be writing dst's
-                // neighbors if dst is not deleted in the other consolidate's view.
-                for (;;) {
-                    auto maybe_seq = graph_.seq_counters()[dst].read_begin();
-                    if (!maybe_seq) {
-                        svs::detail::pause();
-                        continue;
-                    }
-                    const auto& others = graph_.get_node(dst);
-                    // A new neighbor must be eligible: another consolidation may
-                    // already have collected the in-neighbors of a Deleted one.
-                    for (auto other : others) {
-                        if (eligible(other)) {
-                            all_candidates.insert(other);
+                std::vector<I> walk{};
+                tsl::robin_set<I> visited{};
+                bool found = false;
+                size_t next = 0;
+                size_t level_end = 0;
+                for (I node = dst;;) {
+                    // SeqLock retry: a concurrent consolidate may be writing node's
+                    // neighbors if node is not deleted in the other consolidate's view.
+                    for (;;) {
+                        auto maybe_seq = graph_.seq_counters()[node].read_begin();
+                        if (!maybe_seq) {
+                            svs::detail::pause();
+                            continue;
                         }
+                        const auto& others = graph_.get_node(node);
+                        // A new neighbor must be eligible: another consolidation may
+                        // already have collected the in-neighbors of a Deleted one.
+                        for (auto other : others) {
+                            if (eligible(other)) {
+                                all_candidates.insert(other);
+                                found = found || other != src;
+                            } else if (other != src && visited.insert(other).second) {
+                                walk.push_back(other);
+                            }
+                        }
+                        if (graph_.seq_counters()[node].read_validate(*maybe_seq)) {
+                            break;
+                        }
+                        svs::detail::pause();
                     }
-                    if (graph_.seq_counters()[dst].read_validate(*maybe_seq)) {
-                        break;
+                    if (next == level_end) {
+                        if (found || next == walk.size()) {
+                            break;
+                        }
+                        level_end = walk.size();
                     }
-                    svs::detail::pause();
+                    node = walk[next++];
                 }
             } else {
                 all_candidates.insert(dst);
@@ -212,7 +234,7 @@ class GraphConsolidator {
             }
 
             // Other nodes still use seqlock validation in populate_candidates().
-            populate_candidates(all_candidates, neighbors, is_deleted, eligible);
+            populate_candidates(all_candidates, src, neighbors, is_deleted, eligible);
             filter_candidates(
                 valid_candidates,
                 all_candidates,
