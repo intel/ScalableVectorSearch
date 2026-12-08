@@ -136,7 +136,7 @@ class GraphConsolidator {
         set_type& all_candidates,
         walk_type& walk,
         set_type& visited,
-        size_t src,
+        I src,
         const Neighbors& neighbors,
         const Deleted& is_deleted,
         const Eligible& eligible
@@ -231,7 +231,7 @@ class GraphConsolidator {
         auto&& general_distance = build_adaptor.general_distance();
 
         for (auto i : local_ids) {
-            size_t src = global_ids[i];
+            I src = global_ids[i];
 
             if (is_deleted(src)) {
                 continue;
@@ -284,12 +284,12 @@ class GraphConsolidator {
     /// the driver every non-deleted node from both.
     ///
     template <typename DeletedSet, typename Deleted>
-    std::vector<size_t>
+    std::vector<I>
     gather_work_set(const DeletedSet& deleted_ids, const Deleted& is_deleted) const {
         auto* reverse_edges = graph_.reverse_edges();
         assert(reverse_edges != nullptr);
 
-        tsl::robin_set<size_t> work{};
+        tsl::robin_set<I> work{};
         for (auto d : deleted_ids) {
             if (!is_deleted(d)) {
                 continue;
@@ -303,7 +303,7 @@ class GraphConsolidator {
             reverse_edges->collect(lib::narrow_cast<I>(d), work, is_deleted);
             reverse_edges->reset_node(lib::narrow_cast<I>(d));
         }
-        return std::vector<size_t>(work.begin(), work.end());
+        return std::vector<I>(work.begin(), work.end());
     }
 
     ///
@@ -311,9 +311,7 @@ class GraphConsolidator {
     ///
     template <typename Deleted, typename Eligible>
     void run_driver(
-        const std::vector<size_t>& work_ids,
-        const Deleted& is_deleted,
-        const Eligible& eligible
+        const std::vector<I>& work_ids, const Deleted& is_deleted, const Eligible& eligible
     ) {
         const size_t num_work = work_ids.size();
         const size_t update_batch_size = std::min(params_.update_batch_size, num_work);
@@ -324,8 +322,7 @@ class GraphConsolidator {
         size_t start = 0;
         while (start < num_work) {
             size_t stop = std::min(num_work, start + update_batch_size);
-            auto global_ids =
-                std::span<const size_t>(work_ids).subspan(start, stop - start);
+            auto global_ids = std::span<const I>(work_ids).subspan(start, stop - start);
             threads::UnitRange<size_t> local_range{0, global_ids.size()};
 
             threads::parallel_for(
@@ -373,9 +370,9 @@ class GraphConsolidator {
         const size_t update_batch_size = std::min(params_.update_batch_size, num_nodes);
         const size_t thread_batch_size = 500;
 
-        size_t start = 0;
+        I start = 0;
         while (start < num_nodes) {
-            size_t stop = std::min(num_nodes, start + update_batch_size);
+            I stop = lib::narrow_cast<I>(std::min(num_nodes, start + update_batch_size));
 
             // Generate updates.
             threads::UnitRange global_ids{start, stop};
