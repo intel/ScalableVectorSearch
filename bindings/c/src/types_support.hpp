@@ -19,17 +19,26 @@
 
 #include <svs/core/data/simple.h>
 #include <svs/core/distance.h>
+#include <svs/core/query_result.h>
 #include <svs/lib/datatype.h>
 #include <svs/lib/misc.h>
 #include <svs/lib/preprocessor.h>
+#include <svs/lib/type_traits.h>
 
 #include <cassert>
+#include <functional>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
 
 namespace svs {
 namespace c_runtime {
+
+/// ID marking an empty result slot (padding, a cancelled search, an erased ID), for all
+/// index types.
+inline constexpr size_t invalid_id =
+    svs::type_traits::sentinel_v<svs::Neighbor<size_t>, std::less<>>.id();
 
 // Zero values select the defaults; non-zero values are rounded down to a power of two.
 inline svs::data::BlockingParameters

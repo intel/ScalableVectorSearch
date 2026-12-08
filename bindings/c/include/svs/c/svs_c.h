@@ -55,6 +55,10 @@ enum svs_error_code {
     SVS_ERROR_UNSUPPORTED_HW = 6,
     SVS_ERROR_RUNTIME = 7,
     SVS_ERROR_INVALID_OPERATION = 8,
+    /// A search was stopped early and returned partial results: either by the cancel
+    /// interface set with svs_search_params_set_cancel(), or because the filter hit rate
+    /// fell below the filter's filter_rate. The error message tells them apart.
+    SVS_ERROR_CANCELLED = 9,
     SVS_ERROR_UNKNOWN = 1000
 };
 
@@ -352,6 +356,43 @@ struct svs_id_filter_interface_ops {
 ///  function pointers in @p ops when they are called.
 struct svs_id_filter_interface {
     struct svs_id_filter_interface_ops* ops;
+    void* self;
+};
+
+/// @brief Operations table for a custom search cancellation interface
+/// @remarks The user must ensure that the cancellation implementation is thread-safe and
+/// that the provided function pointers remain valid for the lifetime of the cancellation
+/// interface.
+/// @var svs_cancel_interface_ops::version
+///   Version of the cancellation interface.
+/// @var svs_cancel_interface_ops::struct_size
+///   Size of the structure, used for versioning and compatibility checks.
+/// @var svs_cancel_interface_ops::is_cancelled
+///   Function pointer to check if the search should be stopped. It must not throw or
+///   longjmp out of the library, and must not call back into the SVS C API.
+struct svs_cancel_interface_ops {
+    uint32_t version;
+    size_t struct_size;
+    bool (*is_cancelled)(void* self);
+};
+
+/// @brief Macro to create a user-defined cancellation interface operations structure
+/// @param is_cancelled_func Function pointer to check if the search should be stopped
+#define SVS_INIT_CANCEL_OPS(is_cancelled_func)                  \
+    {                                                           \
+        .version = SVS_C_API_VERSION,                           \
+        .struct_size = sizeof(struct svs_cancel_interface_ops), \
+        .is_cancelled = &is_cancelled_func                      \
+    }
+
+/// @brief Structure representing a custom search cancellation interface
+/// @var svs_cancel_interface::ops
+///   Function pointers for the cancellation operations.
+/// @var svs_cancel_interface::self
+///  Pointer to the user-defined cancellation state. This pointer is passed to the
+///  function pointers in @p ops when they are called.
+struct svs_cancel_interface {
+    struct svs_cancel_interface_ops* ops;
     void* self;
 };
 
@@ -690,6 +731,10 @@ typedef struct svs_id_filter_interface_ops svs_id_filter_ops_t;
 typedef struct svs_id_filter_interface svs_id_filter_t;
 typedef struct svs_id_filter_interface* svs_id_filter_i;
 
+typedef struct svs_cancel_interface_ops svs_cancel_ops_t;
+typedef struct svs_cancel_interface svs_cancel_t;
+typedef struct svs_cancel_interface* svs_cancel_i;
+
 typedef struct svs_stream_interface_ops svs_stream_ops_t;
 typedef struct svs_stream_interface svs_stream_t;
 typedef struct svs_stream_interface* svs_stream_i;
@@ -934,6 +979,31 @@ SVS_API svs_search_params_h svs_search_params_create_vamana(
 /// @brief Free the search parameters handle
 /// @param params The search parameters handle to free
 SVS_API void svs_search_params_free(svs_search_params_h params);
+
+/// @brief Set a cancel interface that lets the caller interrupt searches that use @p params
+/// @details Used by svs_index_search_topk() (also filtered). The interface is polled once
+/// at call start, once per visited node, and per query and per batch for filtered search.
+/// It may be called concurrently from several threads, so it must be thread-safe and
+/// cheap. After it returns true, other threads may still call it a few more times before
+/// they stop. The search then returns false with SVS_ERROR_CANCELLED and @c out_results
+/// holds, per query, the neighbors found so far (possibly fewer than k). Queries that had
+/// not started when the cancel fired may return their graph entry points, which are not
+/// search results. If the interface already returns true when the call starts (and the
+/// call is otherwise valid), no search is run and @c out_results holds no results. The
+/// call is reported cancelled only if the interface returned true during the call.
+/// @note @p params must not be modified (including by another call to this function)
+/// while a search using it is running; handles are not internally synchronized.
+/// @param params The search parameters handle
+/// @param cancel The cancel interface, or NULL to remove a previously set one. The
+/// operations table is copied; @c cancel->self is not, and it must stay valid for every
+/// search that uses @p params while the interface is set
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p params is NULL, or @p cancel is not NULL and
+/// has a NULL or unsupported operations table or a NULL @c is_cancelled
+SVS_API bool svs_search_params_set_cancel(
+    svs_search_params_h params, svs_cancel_i cancel /*=NULL*/, svs_error_h out_err /*=NULL*/
+);
 
 /// @brief Get the search window size of Vamana search parameters
 /// @param params The Vamana search parameters handle
@@ -1585,9 +1655,10 @@ SVS_API bool svs_index_get_size(
 /// returned. Results are written into @p out_results in CSR layout (see
 /// svs_search_results); library-owned buffers are reused across calls when their
 /// capacity suffices. If ID filter is provided with `filter_rate > 0.0` then the
-/// function will account for the actual filter hit rate during the search. If the
-/// actual observed filter hit rate is less than the provided `filter_rate` value, the
-/// function returns an empty result set.
+/// search stops early when the observed filter hit rate falls below `filter_rate`; it
+/// returns the hits found so far (possibly fewer than @p k) in @p out_results and
+/// reports SVS_ERROR_CANCELLED with the message "Search stopped: filter hit rate below
+/// filter_rate" (a cancel interface stop has the message "Search cancelled by callback").
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
@@ -1602,6 +1673,11 @@ SVS_API bool svs_index_get_size(
 /// @return true on success, false on failure
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a dynamic index with
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
+/// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
+/// @p out_results then holds partial results (see svs_search_params_set_cancel())
+/// @error SVS_ERROR_CANCELLED also if a filtered search with `filter_rate > 0.0` stopped
+/// because the hit rate fell below `filter_rate`; @p out_results holds the hits found so
+/// far. If both happen, the cancel interface message is reported.
 SVS_API bool svs_index_search_topk(
     svs_index_h index,
     const float* queries,
