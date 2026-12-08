@@ -139,17 +139,30 @@ class VamanaIndexImpl {
         }
 
         // Selective search with IDSelector
-        auto old_sp = get_impl()->get_search_parameters();
-        auto sp_restore = svs::lib::make_scope_guard([&]() noexcept {
-            get_impl()->set_search_parameters(old_sp);
-        });
-        get_impl()->set_search_parameters(sp);
         float filter_stop = 0.0f;
         bool filter_estimate_batch = true;
         if (params) {
             set_if_specified(filter_stop, params->filter_stop);
             set_if_specified(filter_estimate_batch, params->filter_estimate_batch);
         }
+
+        // Filter applied inside the graph search (no batch iterator). Not used when
+        // filter_stop > 0, which needs the iterator's early exit.
+        if (filter_stop <= 0.0f) {
+            get_impl()->filtered_search(
+                result, queries, sp, std::function<bool(size_t)>([filter](size_t id) {
+                    return filter->is_member(id);
+                })
+            );
+            normalize_filtered_padding(result, queries.size(), k);
+            return;
+        }
+
+        auto old_sp = get_impl()->get_search_parameters();
+        auto sp_restore = svs::lib::make_scope_guard([&]() noexcept {
+            get_impl()->set_search_parameters(old_sp);
+        });
+        get_impl()->set_search_parameters(sp);
         const auto max_batch_size = get_impl()->size();
 
         // Pre-search filter sampling: estimate hit rate before graph traversal.

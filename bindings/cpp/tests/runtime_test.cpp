@@ -21,9 +21,13 @@
 #include "svs/runtime/vamana_index.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -825,6 +829,162 @@ CATCH_TEST_CASE("FilterStopEarlyExit", "[runtime][filtered_search]") {
     }
 
     svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+namespace {
+// Searches `index` with an id range filter and checks the in-graph filtered search
+// contract: every specified label is inside [min_id, max_id) and not in `removed`,
+// each row returns min(k, expected_pass) entries, and unfilled entries are
+// {SIZE_MAX, +inf}.
+template <typename Index>
+void check_filtered_topk(
+    Index* index,
+    size_t min_id,
+    size_t max_id,
+    size_t expected_pass,
+    const std::vector<size_t>& removed = {}
+) {
+    const auto& test_data = get_test_data();
+    const size_t nq = 8;
+    const size_t k = 10;
+    const float* xq = test_data.data();
+    test_utils::IDFilterRange filter(min_id, max_id);
+
+    // Exhaustive search window (test_n points) so every passing id is reachable.
+    svs::runtime::v0::VamanaIndex::SearchParams search_params;
+    search_params.search_window_size = test_n;
+
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> result_labels(nq * k);
+    auto status = index->search(
+        nq, xq, k, distances.data(), result_labels.data(), &search_params, &filter
+    );
+    CATCH_REQUIRE(status.ok());
+
+    for (size_t i = 0; i < nq; ++i) {
+        size_t found = 0;
+        for (size_t j = 0; j < k; ++j) {
+            const size_t label = result_labels[i * k + j];
+            const float dist = distances[i * k + j];
+            if (svs::runtime::v0::is_specified(label)) {
+                CATCH_REQUIRE(label >= min_id);
+                CATCH_REQUIRE(label < max_id);
+                CATCH_REQUIRE(
+                    std::find(removed.begin(), removed.end(), label) == removed.end()
+                );
+                CATCH_REQUIRE(std::isfinite(dist));
+                ++found;
+            } else {
+                CATCH_REQUIRE(label == std::numeric_limits<size_t>::max());
+                CATCH_REQUIRE(std::isinf(dist));
+                CATCH_REQUIRE(dist > 0);
+            }
+        }
+        CATCH_REQUIRE(found == std::min(k, expected_pass));
+    }
+}
+
+template <typename BuildFunc>
+void run_filtered_topk_dynamic(
+    BuildFunc build_func, svs::runtime::v0::StorageKind storage_kind
+) {
+    const auto& test_data = get_test_data();
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    auto status = build_func(&index);
+    if (!svs::runtime::v0::DynamicVamanaIndex::check_storage_kind(storage_kind).ok()) {
+        CATCH_REQUIRE(!status.ok());
+        return;
+    }
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), test_data.data());
+    CATCH_REQUIRE(status.ok());
+
+    CATCH_SECTION("MoreThanKPassing") { check_filtered_topk(index, 20, 80, 60); }
+    CATCH_SECTION("FewerThanKPassing") { check_filtered_topk(index, 0, 3, 3); }
+    CATCH_SECTION("NonePassing") { check_filtered_topk(index, 0, 0, 0); }
+    CATCH_SECTION("DeletedLabelsWithFilter") {
+        std::vector<size_t> removed(10);
+        std::iota(removed.begin(), removed.end(), 0);
+        status = index->remove(removed.size(), removed.data());
+        CATCH_REQUIRE(status.ok());
+        // Filter admits ids [0, 15): only [10, 15) are still present.
+        check_filtered_topk(index, 0, 15, 5, removed);
+    }
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+template <typename BuildFunc>
+void run_filtered_topk_static(
+    BuildFunc build_func, svs::runtime::v0::StorageKind storage_kind
+) {
+    const auto& test_data = get_test_data();
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    auto status = build_func(&index);
+    if (!svs::runtime::v0::VamanaIndex::check_storage_kind(storage_kind).ok()) {
+        CATCH_REQUIRE(!status.ok());
+        return;
+    }
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(status.ok());
+
+    CATCH_SECTION("MoreThanKPassing") { check_filtered_topk(index, 20, 80, 60); }
+    CATCH_SECTION("FewerThanKPassing") { check_filtered_topk(index, 0, 3, 3); }
+    CATCH_SECTION("NonePassing") { check_filtered_topk(index, 0, 0, 0); }
+
+    svs::runtime::v0::VamanaIndex::destroy(index);
+}
+} // namespace
+
+CATCH_TEST_CASE("FilteredTopKDynamic", "[runtime][filtered_search]") {
+    using namespace svs::runtime::v0;
+    const auto metric = GENERATE(MetricType::L2, MetricType::INNER_PRODUCT);
+    const auto storage_kind =
+        GENERATE(StorageKind::FP32, StorageKind::LVQ4x8, StorageKind::LeanVec4x8);
+    auto build_func = [&](DynamicVamanaIndex** index) {
+        VamanaIndex::BuildParams build_params{64};
+        VamanaIndex::DynamicIndexParams dynamic_index_params{18};
+        if (storage_kind == StorageKind::LeanVec4x8) {
+            return DynamicVamanaIndexLeanVec::build(
+                index,
+                test_d,
+                metric,
+                storage_kind,
+                32,
+                build_params,
+                {},
+                dynamic_index_params
+            );
+        }
+        return DynamicVamanaIndex::build(
+            index, test_d, metric, storage_kind, build_params, {}, dynamic_index_params
+        );
+    };
+    run_filtered_topk_dynamic(build_func, storage_kind);
+}
+
+CATCH_TEST_CASE("FilteredTopKStatic", "[runtime][filtered_search][static_vamana]") {
+    using namespace svs::runtime::v0;
+    const auto metric = GENERATE(MetricType::L2, MetricType::INNER_PRODUCT);
+    const auto storage_kind =
+        GENERATE(StorageKind::FP32, StorageKind::LVQ4x8, StorageKind::LeanVec4x8);
+    auto build_func = [&](VamanaIndex** index) {
+        VamanaIndex::BuildParams build_params{64};
+        if (storage_kind == StorageKind::LeanVec4x8) {
+            return VamanaIndexLeanVec::build(
+                index, test_d, metric, storage_kind, 32, build_params
+            );
+        }
+        return VamanaIndex::build(index, test_d, metric, storage_kind, build_params);
+    };
+    run_filtered_topk_static(build_func, storage_kind);
 }
 
 CATCH_TEST_CASE("RangeSearchFunctional", "[runtime]") {
