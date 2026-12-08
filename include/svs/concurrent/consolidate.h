@@ -60,11 +60,14 @@ template <std::integral I> struct ConsolidateThreadLocal {
     // Type Aliases
     using set_type = tsl::robin_set<I, std::hash<I>, std::equal_to<I>, allocator_type<I>>;
     using neighbor_vector_type = std::vector<Neighbor<I>, allocator_type<Neighbor<I>>>;
+    using walk_type = std::vector<I, allocator_type<I>>;
 
     // Members
     set_type all_candidates{};
     neighbor_vector_type valid_candidates{};
     std::vector<I, allocator_type<I>> final_candidates{};
+    walk_type walk{};
+    set_type visited{};
 };
 
 template <
@@ -84,6 +87,7 @@ class GraphConsolidator {
 
     using set_type = typename scratch_type::set_type;
     using neighbor_vector_type = typename scratch_type::neighbor_vector_type;
+    using walk_type = typename scratch_type::walk_type;
 
     // Members
   private:
@@ -120,6 +124,8 @@ class GraphConsolidator {
     ///
     /// @param all_candidates In-out parameter. After this function call, `all_candidates`
     ///        will contain the full set of neighbor candidate indices.
+    /// @param walk Scratch: the vertices the walk visits, in level order.
+    /// @param visited Scratch: the same vertices as `walk`, for lookup.
     /// @param src The vertex being processed.
     /// @param neighbors The current neighbors of the vertex being processed.
     /// @param is_deleted Callable functor returning `true` of a vertex is deleted.
@@ -128,6 +134,8 @@ class GraphConsolidator {
     template <typename Neighbors, typename Deleted, typename Eligible>
     void populate_candidates(
         set_type& all_candidates,
+        walk_type& walk,
+        set_type& visited,
         size_t src,
         const Neighbors& neighbors,
         const Deleted& is_deleted,
@@ -136,8 +144,11 @@ class GraphConsolidator {
         all_candidates.clear();
         for (auto dst : neighbors) {
             if (is_deleted(dst)) {
-                std::vector<I> walk{};
-                tsl::robin_set<I> visited{};
+                // Erase only the last walk's vertices: clear() walks every bucket.
+                for (auto v : walk) {
+                    visited.erase(v);
+                }
+                walk.clear();
                 bool found = false;
                 size_t next = 0;
                 size_t level_end = 0;
@@ -212,7 +223,7 @@ class GraphConsolidator {
         const Deleted& is_deleted,
         const Eligible& eligible
     ) const {
-        auto& [all_candidates, valid_candidates, final_candidates] = tls;
+        auto& [all_candidates, valid_candidates, final_candidates, walk, visited] = tls;
 
         auto build_adaptor = extensions::build_adaptor(data_, distance_);
 
@@ -234,7 +245,9 @@ class GraphConsolidator {
             }
 
             // Other nodes still use seqlock validation in populate_candidates().
-            populate_candidates(all_candidates, src, neighbors, is_deleted, eligible);
+            populate_candidates(
+                all_candidates, walk, visited, src, neighbors, is_deleted, eligible
+            );
             filter_candidates(
                 valid_candidates,
                 all_candidates,
