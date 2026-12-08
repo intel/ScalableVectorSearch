@@ -29,8 +29,10 @@
 #include <svs/quantization/pq/pq.h>
 
 #include <chrono>
+#include <cstdint>
 #include <istream>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace svs {
@@ -165,6 +167,24 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
         return std::make_unique<VamanaIndexPQImpl>(std::move(impl), metric, std::move(in));
     }
 
+  public:
+    // Set by `init_impl` on a successful `build()`; 0 until then (see the runtime API
+    // doc comment on `VamanaIndexPQ::get_codebook_id`).
+    std::uint64_t codebook_id() const { return codebook_id_; }
+
+    // A copy of the codebook `init_impl` built or loaded, kept outside the type-erased
+    // `svs::Vamana` so `VamanaIndexPQ::build_table` can build a per-query lookup table
+    // without a generic extension point into the hidden dataset. Only set after `build()`
+    // (see `codebook_id`); throws if asked for before then.
+    const svs::quantization::pq::Codebooks& codebooks() const {
+        if (!codebooks_.has_value()) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "PQ codebooks are only available after build() in this process"};
+        }
+        return *codebooks_;
+    }
+
   protected:
     // The graph is built on the float view, not on PQ codes: a build on codes pays a lookup
     // table per distance (20-30x slower) and loses the quality measured on float graphs.
@@ -174,8 +194,24 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
             auto [graph, entry_point, parameters] =
                 build_float_graph(data, distance, threadpool);
 
-            auto dataset = svs::quantization::pq::PQDataset<>::compress(
-                data, pq_params_.subspace_width, num_centroids_, threadpool
+            auto dataset =
+                pq_params_.codebook_path.empty()
+                    ? svs::quantization::pq::PQDataset<>::compress(
+                          data, pq_params_.subspace_width, num_centroids_, threadpool
+                      )
+                    : svs::quantization::pq::PQDataset<>::compress_with_codebook(
+                          data,
+                          svs::quantization::pq::Codebooks::load_raw(
+                              pq_params_.codebook_path
+                          ),
+                          threadpool
+                      );
+            codebooks_ = dataset.get_codebooks();
+            codebook_id_ = codebooks_->codebook_id();
+            svs::logging::info(
+                "svs-pq-codebook {} id={}",
+                pq_params_.codebook_path.empty() ? "trained" : "loaded",
+                codebook_id_
             );
             dataset.set_table_type(pq_storage::to_pq_table_type(pq_params_.table_type));
 
@@ -265,6 +301,8 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
 
     PQParameters pq_params_;
     size_t num_centroids_ = svs::quantization::pq::max_centroids_per_subspace;
+    std::uint64_t codebook_id_ = 0;
+    std::optional<svs::quantization::pq::Codebooks> codebooks_;
 };
 
 } // namespace runtime

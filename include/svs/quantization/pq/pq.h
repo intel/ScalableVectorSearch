@@ -35,6 +35,8 @@
 // stl
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
 #include <vector>
@@ -449,6 +451,22 @@ inline TableType resolve_auto_table_type(size_t num_subspaces, size_t num_centro
     );
 }
 
+// FNV-1a over the codebook's shape and raw centroid bytes: a cheap, dependency-free
+// content hash, not a cryptographic one. Two codebooks with the same shape and centroid
+// values (e.g. the same file loaded twice, or a round trip through save/load) always get
+// the same id, which is what the cross-segment identity check in `AsymmetricDistance`
+// relies on.
+inline std::uint64_t fnv1a_64(const void* data, size_t n, std::uint64_t seed) {
+    constexpr std::uint64_t prime = 1099511628211ULL;
+    auto bytes = static_cast<const unsigned char*>(data);
+    std::uint64_t h = seed;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= bytes[i];
+        h *= prime;
+    }
+    return h;
+}
+
 } // namespace detail
 
 /// @brief Parameters controlling per-subspace k-means training.
@@ -485,6 +503,74 @@ class Codebooks {
                 num_subspaces_,
                 num_centroids_
             );
+        }
+        codebook_id_ = compute_id();
+    }
+
+    /// @brief Content hash of the shape plus the centroid values: the same centroids,
+    /// loaded or trained, always get the same id, which is what a cross-segment or
+    /// loaded-vs-expected identity check compares. Not cryptographic.
+    std::uint64_t codebook_id() const { return codebook_id_; }
+
+    /// @brief Read centroids written by `save_raw`: a flat header
+    /// (`num_subspaces`, `num_centroids`, `subspace_width`, each a little-endian
+    /// `uint64_t`) followed by `num_subspaces * num_centroids * subspace_width` raw
+    /// `float` values, row-major as `centroid(subspace, code)`. This is the format a
+    /// pretrained codebook (e.g. `scripts/train_shared_pq.py`) is loaded from; it has no
+    /// version tag, so a caller matches the writer by convention, not by reading one.
+    static Codebooks load_raw(const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            throw ANNEXCEPTION(
+                "Cannot open PQ codebook file '{}' for reading!", path.string()
+            );
+        }
+        std::uint64_t num_subspaces = 0, num_centroids = 0, subspace_width = 0;
+        in.read(reinterpret_cast<char*>(&num_subspaces), sizeof(num_subspaces));
+        in.read(reinterpret_cast<char*>(&num_centroids), sizeof(num_centroids));
+        in.read(reinterpret_cast<char*>(&subspace_width), sizeof(subspace_width));
+        if (!in) {
+            throw ANNEXCEPTION(
+                "PQ codebook file '{}' is too short for its header!", path.string()
+            );
+        }
+        data::SimpleData<float> centroids{num_subspaces * num_centroids, subspace_width};
+        std::vector<float> row(subspace_width);
+        for (size_t i = 0, imax = centroids.size(); i < imax; ++i) {
+            in.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float));
+            if (!in) {
+                throw ANNEXCEPTION(
+                    "PQ codebook file '{}' ended after {} of {} centroid rows!",
+                    path.string(),
+                    i,
+                    imax
+                );
+            }
+            centroids.set_datum(i, row);
+        }
+        return Codebooks{std::move(centroids), num_subspaces, num_centroids};
+    }
+
+    /// @brief Write the format `load_raw` reads back.
+    void save_raw(const std::filesystem::path& path) const {
+        std::ofstream out(path, std::ios::binary);
+        if (!out) {
+            throw ANNEXCEPTION(
+                "Cannot open PQ codebook file '{}' for writing!", path.string()
+            );
+        }
+        std::uint64_t ns = num_subspaces_, nc = num_centroids_, w = subspace_width();
+        out.write(reinterpret_cast<const char*>(&ns), sizeof(ns));
+        out.write(reinterpret_cast<const char*>(&nc), sizeof(nc));
+        out.write(reinterpret_cast<const char*>(&w), sizeof(w));
+        for (size_t i = 0, imax = centroids_.size(); i < imax; ++i) {
+            auto row = centroids_.get_datum(i);
+            out.write(
+                reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float)
+            );
+        }
+        if (!out) {
+            throw ANNEXCEPTION("Failed writing PQ codebook file '{}'!", path.string());
         }
     }
 
@@ -568,10 +654,39 @@ class Codebooks {
     }
 
   private:
+    // Hashes the shape first so two codebooks that differ only in `num_subspaces` /
+    // `num_centroids` (e.g. a truncated file) never collide on the same id by accident.
+    std::uint64_t compute_id() const {
+        std::uint64_t h = detail::fnv1a_64(&num_subspaces_, sizeof(num_subspaces_), 0);
+        h = detail::fnv1a_64(&num_centroids_, sizeof(num_centroids_), h);
+        for (size_t i = 0, imax = centroids_.size(); i < imax; ++i) {
+            auto row = centroids_.get_datum(i);
+            h = detail::fnv1a_64(row.data(), row.size() * sizeof(float), h);
+        }
+        return h;
+    }
+
     data::SimpleData<float> centroids_;
     size_t num_subspaces_ = 0;
     size_t num_centroids_ = 0;
+    std::uint64_t codebook_id_ = 0;
 };
+
+/// @brief Throws if `codebooks`' content id does not match `expected` (skipped when
+/// `expected` is 0, meaning "no id to check against"). Used at search time so a stale or
+/// swapped PQ codebook file fails loudly instead of silently scoring against the wrong
+/// lookup table.
+inline void check_codebook_id(const Codebooks& codebooks, std::uint64_t expected) {
+    if (expected != 0 && codebooks.codebook_id() != expected) {
+        throw ANNEXCEPTION(
+            "PQ codebook id mismatch: loaded codebook has id {}, expected {}. The "
+            "codebook file changed, or a different file was loaded, since the index was "
+            "built.",
+            codebooks.codebook_id(),
+            expected
+        );
+    }
+}
 
 namespace detail {
 
@@ -1008,12 +1123,20 @@ class PQDataset {
     ) {
         auto codebooks =
             train_codebooks(data, subspace_width, num_centroids, threadpool, params);
-        auto codes_generic = pq::encode(data, codebooks, threadpool);
-        data_type codes{codes_generic.size(), codes_generic.dimensions(), allocator};
-        for (size_t i = 0, imax = codes_generic.size(); i < imax; ++i) {
-            codes.set_datum(i, codes_generic.get_datum(i));
-        }
-        return PQDataset{std::move(codes), std::move(codebooks)};
+        return encode_with(data, std::move(codebooks), threadpool, allocator);
+    }
+
+    /// @brief Same as `compress`, but encodes `data` against a codebook trained
+    /// elsewhere (e.g. loaded by `Codebooks::load_raw`) instead of training a fresh one.
+    /// `codebooks.dimensions()` must equal `data.dimensions()`; `encode` enforces that.
+    template <data::ImmutableMemoryDataset Dataset, threads::ThreadPool Pool>
+    static PQDataset compress_with_codebook(
+        const Dataset& data,
+        Codebooks codebooks,
+        Pool& threadpool,
+        const allocator_type& allocator = {}
+    ) {
+        return encode_with(data, std::move(codebooks), threadpool, allocator);
     }
 
     static constexpr lib::Version save_version = pq_dataset_save_version;
@@ -1063,6 +1186,23 @@ class PQDataset {
     void prefetch(size_t i) const { codes_.prefetch(i); }
 
   private:
+    // Shared tail of `compress` and `compress_with_codebook`: both end by encoding
+    // `data` against whichever codebook they got (freshly trained or loaded).
+    template <data::ImmutableMemoryDataset Dataset, threads::ThreadPool Pool>
+    static PQDataset encode_with(
+        const Dataset& data,
+        Codebooks codebooks,
+        Pool& threadpool,
+        const allocator_type& allocator
+    ) {
+        auto codes_generic = pq::encode(data, codebooks, threadpool);
+        data_type codes{codes_generic.size(), codes_generic.dimensions(), allocator};
+        for (size_t i = 0, imax = codes_generic.size(); i < imax; ++i) {
+            codes.set_datum(i, codes_generic.get_datum(i));
+        }
+        return PQDataset{std::move(codes), std::move(codebooks)};
+    }
+
     Codebooks codebooks_;
     data_type codes_;
     TableType table_type_ = TableType::Auto;

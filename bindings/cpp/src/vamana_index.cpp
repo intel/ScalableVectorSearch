@@ -20,6 +20,8 @@
 #include "vamana_index_impl.h"
 #ifdef SVS_RUNTIME_ENABLE_PQ
 #include "vamana_pq_index_impl.h"
+#include <fmt/format.h>
+#include <span>
 #endif
 
 namespace svs {
@@ -373,6 +375,56 @@ Status VamanaIndexPQ::map_to_memory(
         *index = new VamanaIndexManagerBase<Impl>{std::move(impl)};
     });
 }
+
+namespace {
+// `runtime_error_wrapper` discards whatever its callable returns and reports success
+// unless the callable throws; every validation below must throw `StatusException`
+// instead of returning a `Status`, or a caller's invalid argument would be reported as
+// `Status_Ok`.
+template <typename Impl = VamanaIndexPQImpl>
+VamanaIndexManagerBase<Impl>& as_pq_manager(VamanaIndex* index) {
+    auto* mgr = dynamic_cast<VamanaIndexManagerBase<Impl>*>(index);
+    if (mgr == nullptr) {
+        throw StatusException{
+            ErrorCode::INVALID_ARGUMENT, "index was not built by VamanaIndexPQ"};
+    }
+    return *mgr;
+}
+} // namespace
+
+Status VamanaIndexPQ::get_codebook_id(VamanaIndex* index, uint64_t* id) noexcept {
+    return runtime_error_wrapper([&] { *id = as_pq_manager(index).impl_->codebook_id(); });
+}
+
+Status VamanaIndexPQ::build_table(
+    VamanaIndex* index,
+    const float* query,
+    size_t query_dim,
+    uint64_t expected_codebook_id,
+    std::vector<float>* table
+) noexcept {
+    return runtime_error_wrapper([&] {
+        const auto& codebooks = as_pq_manager(index).impl_->codebooks();
+        if (query_dim != codebooks.dimensions()) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                fmt::format(
+                    "query_dim {} does not match the index dimensionality {}",
+                    query_dim,
+                    codebooks.dimensions()
+                )};
+        }
+        svs::quantization::pq::check_codebook_id(codebooks, expected_codebook_id);
+        pq_storage::dispatch_distance(
+            as_pq_manager(index).impl_->metric_type(),
+            [&](auto distance) {
+                codebooks.build_table(
+                    distance, std::span<const float>(query, query_dim), *table
+                );
+            }
+        );
+    });
+}
 #else  // SVS_RUNTIME_ENABLE_PQ
 Status VamanaIndexPQ::
     build(VamanaIndex**, size_t, MetricType, const PQParameters&, const VamanaIndex::BuildParams&, const VamanaIndex::SearchParams&) noexcept {
@@ -399,6 +451,21 @@ Status VamanaIndexPQ::load(VamanaIndex**, std::istream&, MetricType, PQTableType
 
 Status VamanaIndexPQ::
     map_to_memory(VamanaIndex**, void*, size_t, MetricType, PQTableType, size_t*) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+
+Status VamanaIndexPQ::get_codebook_id(VamanaIndex*, uint64_t*) noexcept {
+    return Status(
+        ErrorCode::NOT_IMPLEMENTED,
+        "VamanaIndexPQ is not supported in this build configuration."
+    );
+}
+
+Status VamanaIndexPQ::
+    build_table(VamanaIndex*, const float*, size_t, uint64_t, std::vector<float>*) noexcept {
     return Status(
         ErrorCode::NOT_IMPLEMENTED,
         "VamanaIndexPQ is not supported in this build configuration."

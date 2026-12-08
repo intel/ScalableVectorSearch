@@ -18,6 +18,9 @@
 #include "svs/runtime/dynamic_vamana_index.h"
 #include "svs/runtime/vamana_index.h"
 
+#include "svs/lib/threads.h"
+#include "svs/quantization/pq/pq.h"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -26,6 +29,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <regex>
@@ -376,4 +380,72 @@ CATCH_TEST_CASE("PQ Vamana searches after the injected pool is gone", "[runtime]
 
     std::vector<float> queries(data.begin(), data.begin() + 8 * pq_d);
     search(*index, queries, 50);
+}
+
+CATCH_TEST_CASE(
+    "PQ Vamana codebook_path loads a pretrained codebook and skips training",
+    "[runtime][pq]"
+) {
+    namespace pq = svs::quantization::pq;
+    auto data = make_clustered_data(pq_n, pq_d, 14);
+    svs::data::SimpleData<float> dataset{pq_n, pq_d};
+    for (size_t i = 0; i < pq_n; ++i) {
+        dataset.set_datum(i, std::span<const float>(data.data() + i * pq_d, pq_d));
+    }
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto pretrained = pq::train_codebooks(dataset, 4, 256, threadpool);
+
+    auto dir = std::filesystem::temp_directory_path() /
+               ("svs_pq_codebook_test_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto path = dir / "codebook.bin";
+    pretrained.save_raw(path);
+
+    rt::PQParameters pq_params;
+    pq_params.subspace_width = 4;
+    pq_params.codebook_path = path.string();
+    rt::VamanaIndex* raw = nullptr;
+    auto status = rt::VamanaIndexPQ::build(&raw, pq_d, rt::MetricType::L2, pq_params);
+    CATCH_REQUIRE(status.ok());
+    IndexPtr index{raw};
+
+    StderrCapture capture;
+    CATCH_REQUIRE(index->add(pq_n, data.data()).ok());
+    auto log = capture.stop();
+    CATCH_REQUIRE(log.find("svs-pq-codebook loaded") != std::string::npos);
+    CATCH_REQUIRE(log.find("svs-pq-codebook trained") == std::string::npos);
+
+    uint64_t id = 0;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(raw, &id).ok());
+    CATCH_REQUIRE(id == pretrained.codebook_id());
+    CATCH_REQUIRE(id != 0);
+
+    std::filesystem::remove_all(dir);
+}
+
+CATCH_TEST_CASE("PQ Vamana build_table matches the codebook's own table", "[runtime][pq]") {
+    namespace pq = svs::quantization::pq;
+    auto data = make_clustered_data(pq_n, pq_d, 15);
+    auto queries = make_clustered_data(1, pq_d, 16);
+    auto index = build_pq(data, rt::PQTableType::FP32, rt::MetricType::L2);
+
+    uint64_t id = 0;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(index.get(), &id).ok());
+    CATCH_REQUIRE(id != 0);
+
+    std::vector<float> table;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::build_table(
+                      index.get(), queries.data(), pq_d, /*expected=*/0, &table
+    )
+                      .ok());
+    CATCH_REQUIRE(table.size() == (pq_d / 4) * 256);
+
+    // A matching expected id is accepted; a wrong one fails loudly instead of silently
+    // building the table anyway.
+    CATCH_REQUIRE(
+        rt::VamanaIndexPQ::build_table(index.get(), queries.data(), pq_d, id, &table).ok()
+    );
+    auto mismatch =
+        rt::VamanaIndexPQ::build_table(index.get(), queries.data(), pq_d, id + 1, &table);
+    CATCH_REQUIRE(!mismatch.ok());
 }
