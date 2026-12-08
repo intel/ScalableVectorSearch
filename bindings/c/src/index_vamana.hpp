@@ -45,7 +45,8 @@ struct IndexVamana : public Index {
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter,
-        const lib::DefaultPredicate& cancel
+        const lib::DefaultPredicate& cancel,
+        std::atomic<bool>* hit_rate_stopped
     ) override;
 
     void save(const std::filesystem::path& directory) override {
@@ -99,7 +100,8 @@ struct DynamicIndexVamana : public DynamicIndex {
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter,
-        const lib::DefaultPredicate& cancel
+        const lib::DefaultPredicate& cancel,
+        std::atomic<bool>* hit_rate_stopped
     ) override;
 
     void save(const std::filesystem::path& directory) override;
@@ -183,7 +185,8 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter,
-        const lib::DefaultPredicate& cancel
+        const lib::DefaultPredicate& cancel,
+        std::atomic<bool>* hit_rate_stopped
     ) override;
 
     size_t add_points(

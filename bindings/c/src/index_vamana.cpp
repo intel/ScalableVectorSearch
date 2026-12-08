@@ -99,7 +99,8 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
     const IDFilterInterface* id_filter,
-    const lib::DefaultPredicate& cancel
+    const lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped
 ) {
     auto vamana_search_params =
         std::static_pointer_cast<AlgorithmVamana::SearchParams>(search_params);
@@ -130,7 +131,14 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
         std::max(num_neighbors, params.buffer_config_.get_search_window_size());
 
     auto found_neighbors_per_query = filtered_topk_search(
-        index, results, queries, batch_hint, id_filter, sample_generator, cancel
+        index,
+        results,
+        queries,
+        batch_hint,
+        id_filter,
+        sample_generator,
+        cancel,
+        hit_rate_stopped
     );
     return {std::move(results), std::move(found_neighbors_per_query)};
 }
@@ -166,7 +174,8 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
     const IDFilterInterface* id_filter,
-    const lib::DefaultPredicate& cancel
+    const lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped
 ) {
     auto lock = read_lock();
     auto vamana_search_params =
@@ -220,7 +229,14 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
         std::max(num_neighbors, params.buffer_config_.get_search_window_size());
 
     auto found_neighbors_per_query = filtered_topk_search(
-        index, results, queries, batch_hint, id_filter, sample_generator, cancel
+        index,
+        results,
+        queries,
+        batch_hint,
+        id_filter,
+        sample_generator,
+        cancel,
+        hit_rate_stopped
     );
     return {std::move(results), std::move(found_neighbors_per_query)};
 }
@@ -330,7 +346,8 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
     const IDFilterInterface* id_filter,
-    const lib::DefaultPredicate& cancel
+    const lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped
 ) {
     assert(sync_kind == SVS_SYNC_KIND_FINE_GRAIN);
     if (queries.size() > 1) {
@@ -339,7 +356,7 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::
         );
     }
     return DynamicIndexVamana::search(
-        queries, num_neighbors, search_params, id_filter, cancel
+        queries, num_neighbors, search_params, id_filter, cancel, hit_rate_stopped
     );
 }
 

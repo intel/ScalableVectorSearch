@@ -55,8 +55,9 @@ enum svs_error_code {
     SVS_ERROR_UNSUPPORTED_HW = 6,
     SVS_ERROR_RUNTIME = 7,
     SVS_ERROR_INVALID_OPERATION = 8,
-    /// A search was stopped by the cancel interface set with
-    /// svs_search_params_set_cancel().
+    /// A search was stopped early and returned partial results: either by the cancel
+    /// interface set with svs_search_params_set_cancel(), or because the filter hit rate
+    /// fell below the filter's filter_rate. The error message tells them apart.
     SVS_ERROR_CANCELLED = 9,
     SVS_ERROR_UNKNOWN = 1000
 };
@@ -1654,8 +1655,10 @@ SVS_API bool svs_index_get_size(
 /// returned. Results are written into @p out_results in CSR layout (see
 /// svs_search_results); library-owned buffers are reused across calls when their
 /// capacity suffices. If ID filter is provided with `filter_rate > 0.0` then the
-/// search stops early when the observed filter hit rate falls below `filter_rate` and
-/// returns the hits found so far (possibly fewer than @p k).
+/// search stops early when the observed filter hit rate falls below `filter_rate`; it
+/// returns the hits found so far (possibly fewer than @p k) in @p out_results and
+/// reports SVS_ERROR_CANCELLED with the message "Search stopped: filter hit rate below
+/// filter_rate" (a cancel interface stop has the message "Search cancelled by callback").
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
@@ -1672,6 +1675,9 @@ SVS_API bool svs_index_get_size(
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
 /// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
 /// @p out_results then holds partial results (see svs_search_params_set_cancel())
+/// @error SVS_ERROR_CANCELLED also if a filtered search with `filter_rate > 0.0` stopped
+/// because the hit rate fell below `filter_rate`; @p out_results holds the hits found so
+/// far. If both happen, the cancel interface message is reported.
 SVS_API bool svs_index_search_topk(
     svs_index_h index,
     const float* queries,

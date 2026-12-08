@@ -25,6 +25,7 @@
 #include <svs/lib/threads.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -154,6 +155,9 @@ inline void set_empty_result(svs::QueryResult<size_t>& result) {
 // returns a vector containing the number of neighbors found for each query.
 // Once `cancel` returns true the search stops. Each row then holds the neighbors accepted
 // so far (the returned count), followed by padding; queries that never started have 0.
+// If `hit_rate_stopped` is not null it is set to true when any query stopped because the
+// observed filter hit rate fell below the filter's filter_rate (including the pre-search
+// sampling exit). It is only ever set, never cleared.
 template <typename IndexType>
 std::vector<size_t> filtered_topk_search(
     IndexType& index,
@@ -162,7 +166,8 @@ std::vector<size_t> filtered_topk_search(
     size_t initial_batch_hint,
     const IDFilterInterface* id_filter,
     const std::function<size_t()>& sample_generator,
-    const svs::lib::DefaultPredicate& cancel
+    const svs::lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped = nullptr
 ) {
     // Minimum number of samples to estimate the filter hit rate. This is a trade-off
     // between accuracy and performance. A larger sample size gives a more accurate
@@ -188,6 +193,9 @@ std::vector<size_t> filtered_topk_search(
     if (initial_batch_size == 0) {
         // If the batch size is 0, it means that the filter rate is too low than
         // expected and we should not even start the search
+        if (hit_rate_stopped != nullptr) {
+            hit_rate_stopped->store(true, std::memory_order_relaxed);
+        }
         set_empty_result(results);
         return found_neighbors_per_query;
     }
@@ -224,9 +232,16 @@ std::vector<size_t> filtered_topk_search(
                     }
                 }
                 // On cancel or when the hit rate is too low, stop and keep the hits found.
-                if (found < num_neighbors &&
-                    (cancel() || !hit_rate_sufficient(total_checked, found, filter_rate))) {
-                    break;
+                if (found < num_neighbors) {
+                    if (cancel()) {
+                        break;
+                    }
+                    if (!hit_rate_sufficient(total_checked, found, filter_rate)) {
+                        if (hit_rate_stopped != nullptr) {
+                            hit_rate_stopped->store(true, std::memory_order_relaxed);
+                        }
+                        break;
+                    }
                 }
             } while (found < num_neighbors && !iterator.done());
 

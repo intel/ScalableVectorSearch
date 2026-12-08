@@ -1761,7 +1761,7 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(index != nullptr);
     svs_search_params_h params = svs_search_params_create_vamana(100, error);
 
-    auto run = [&](bool with_rate, svs_search_results_t* results) {
+    auto run = [&](bool with_rate, svs_search_results_t* results) -> bool {
         svs_id_filter_interface_ops ops =
             with_rate ? svs_id_filter_interface_ops(
                             SVS_INIT_ID_FILTER_OPS(filter_in_set, filter_rate_40)
@@ -1770,21 +1770,28 @@ CATCH_TEST_CASE(
                             SVS_INIT_ID_FILTER_OPS(filter_in_set, filter_rate_none)
                         );
         svs_id_filter_interface filter = SVS_MAKE_INTERFACE(&accepted, ops);
-        CATCH_REQUIRE(svs_index_search_topk(
+        return svs_index_search_topk(
             index, query.data(), 1, K, results, params, &filter, error
-        ));
+        );
     };
 
     // Without a filter_rate the search keeps going until it has K hits.
     svs_search_results_t full = SVS_INIT_SEARCH_RESULTS();
-    run(false, &full);
+    CATCH_REQUIRE(run(false, &full));
     CATCH_REQUIRE(full.total_results == K);
     svs_search_results_free(&full);
 
     // With filter_rate 0.4 the in-loop hit-rate check stops early: the hits found so far
-    // (the near IDs of the first batch) are returned, fewer than K.
+    // (the near IDs of the first batch) are returned, fewer than K, and the call reports
+    // SVS_ERROR_CANCELLED with a message that differs from a callback cancel.
     svs_search_results_t partial = SVS_INIT_SEARCH_RESULTS();
-    run(true, &partial);
+    CATCH_REQUIRE_FALSE(run(true, &partial));
+    CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+    CATCH_REQUIRE(
+        std::string(svs_error_get_message(error)) ==
+        "Search stopped: filter hit rate below filter_rate"
+    );
+    CATCH_REQUIRE(partial.offsets[1] == partial.total_results);
     CATCH_REQUIRE(partial.total_results > 0);
     CATCH_REQUIRE(partial.total_results < K);
     for (size_t i = 0; i < partial.total_results; ++i) {
@@ -1888,6 +1895,9 @@ CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]
         svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
         CATCH_REQUIRE_FALSE(search(&results));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(
+            std::string(svs_error_get_message(error)) == "Search cancelled by callback"
+        );
         CATCH_REQUIRE(results.total_results == 0);
         svs_search_results_free(&results);
 

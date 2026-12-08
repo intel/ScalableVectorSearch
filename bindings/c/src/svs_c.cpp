@@ -1675,12 +1675,15 @@ extern "C" bool svs_index_search_topk(
                 };
             }
 
+            // Set when a filtered search stops because the hit rate fell below filter_rate.
+            std::atomic<bool> hit_rate_stopped{false};
             auto [search_results, found_neighbors_per_query] = index_ptr->search(
                 queries_view,
                 k,
                 search_params == nullptr ? nullptr : search_params->impl,
                 id_filter == nullptr ? nullptr : &id_filter_adapter,
-                cancel
+                cancel,
+                &hit_rate_stopped
             );
 
             out_results->num_queries = num_queries;
@@ -1703,6 +1706,14 @@ extern "C" bool svs_index_search_topk(
 
             if (fired.load(std::memory_order_relaxed)) {
                 SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+                return false;
+            }
+            if (hit_rate_stopped.load(std::memory_order_relaxed)) {
+                SET_ERROR(
+                    out_err,
+                    SVS_ERROR_CANCELLED,
+                    "Search stopped: filter hit rate below filter_rate"
+                );
                 return false;
             }
             return true;

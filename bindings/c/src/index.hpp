@@ -27,6 +27,7 @@
 #include <svs/index/vamana/index.h>
 #include <svs/lib/misc.h>
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -51,7 +52,8 @@ struct Index {
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter = nullptr,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>()),
+        std::atomic<bool>* hit_rate_stopped = nullptr
     ) = 0;
     virtual void save(const std::filesystem::path& directory) = 0;
     virtual void save(std::ostream& stream) = 0;
