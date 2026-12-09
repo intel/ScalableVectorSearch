@@ -262,6 +262,20 @@ if (SVS_TEST_CONCURRENT_FULL_SIZE)
 endif()
 
 #####
+##### Exception-safety tests for the concurrent index
+#####
+
+# These tests replace the global `operator new` to fail chosen allocations. The
+# replacement applies to the whole executable, so they cannot be part of `tests`.
+add_executable(concurrent_exceptions ${TEST_DIR}/svs/concurrent/exceptions.cpp)
+target_link_libraries(concurrent_exceptions PRIVATE svs::svs Catch2::Catch2WithMain)
+target_link_libraries(
+  concurrent_exceptions PRIVATE svs_compile_options svs_x86_options_base
+)
+target_include_directories(concurrent_exceptions PRIVATE ${PROJECT_SOURCE_DIR})
+catch_discover_tests(concurrent_exceptions ADD_TAGS_AS_LABELS SKIP_IS_FAILURE)
+
+#####
 ##### ThreadSanitizer targets for the concurrent index
 #####
 

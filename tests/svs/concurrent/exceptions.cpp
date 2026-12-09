@@ -1,0 +1,531 @@
+/*
+ * Copyright 2026 Intel Corporation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Exception safety of ``svs::index::vamana::concurrent::MutableVamanaIndex``.
+//
+// This file replaces the global ``operator new`` so that a test can fail a chosen heap
+// allocation. That is why it is built as its own executable.
+
+// header under test
+#include "svs/concurrent/dynamic_index.h"
+
+#include "svs/core/data.h"
+#include "svs/core/distance.h"
+#include "svs/lib/memory.h"
+
+// catch2
+#include "catch2/catch_test_macros.hpp"
+
+// tests
+#include "tests/utils/concurrent_index.h"
+
+// stl
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <new>
+#include <numeric>
+#include <random>
+#include <span>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+/////
+///// Heap failure injection
+/////
+
+namespace {
+
+// Trivial thread-locals need no dynamic initialization, so `operator new` can use them.
+thread_local size_t allocations_until_failure = 0;
+thread_local bool allocation_failed = false;
+
+// Small blocks are filled with 0xFF, so a row that is read before it is written holds
+// out-of-range IDs, not zeros. Large blocks are left alone to stay cheap.
+constexpr size_t kPatternBytes = size_t{1} << 16;
+
+void* counted_allocate(size_t size, size_t alignment) {
+    if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
+        allocation_failed = true;
+        throw std::bad_alloc();
+    }
+    const size_t bytes = std::max<size_t>(size, 1);
+    void* ptr = nullptr;
+    if (alignment <= alignof(std::max_align_t)) {
+        ptr = std::malloc(bytes);
+    } else if (posix_memalign(&ptr, alignment, bytes) != 0) {
+        ptr = nullptr;
+    }
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    if (bytes <= kPatternBytes) {
+        std::memset(ptr, 0xFF, bytes);
+    }
+    return ptr;
+}
+
+// While it lives, the n-th heap allocation on this thread throws `std::bad_alloc`.
+class FailNthAllocation {
+  public:
+    explicit FailNthAllocation(size_t n) {
+        allocation_failed = false;
+        allocations_until_failure = n;
+    }
+    FailNthAllocation(const FailNthAllocation&) = delete;
+    FailNthAllocation& operator=(const FailNthAllocation&) = delete;
+    ~FailNthAllocation() { allocations_until_failure = 0; }
+
+    bool failed() const { return allocation_failed; }
+};
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    return counted_allocate(size, alignof(std::max_align_t));
+}
+void* operator new[](std::size_t size) {
+    return counted_allocate(size, alignof(std::max_align_t));
+}
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    return counted_allocate(size, static_cast<size_t>(alignment));
+}
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+    return counted_allocate(size, static_cast<size_t>(alignment));
+}
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
+    std::free(ptr);
+}
+
+/////
+///// Thread pools
+/////
+
+namespace {
+
+// Runs every job on the calling thread, then rethrows the first exception, as Valkey's
+// pool does. With one thread, every run makes the same allocations in the same order.
+class CallingThreadPool {
+  public:
+    explicit CallingThreadPool(size_t size)
+        : size_{size} {}
+
+    size_t size() const { return size_; }
+
+    void parallel_for(std::function<void(size_t)> f, size_t n) {
+        std::exception_ptr first{};
+        for (size_t i = 0; i < n; ++i) {
+            try {
+                f(i);
+            } catch (...) {
+                if (!first) {
+                    first = std::current_exception();
+                }
+            }
+        }
+        if (first) {
+            std::rethrow_exception(first);
+        }
+    }
+
+  private:
+    size_t size_;
+};
+
+struct InjectedFailure : std::exception {
+    const char* what() const noexcept override { return "injected failure"; }
+};
+
+// A `CallingThreadPool` whose chosen call, counted from 1, throws instead of running its
+// jobs.
+class FailingPool {
+  public:
+    FailingPool(size_t size, size_t failing_call)
+        : pool_{size}
+        , calls_left_{failing_call} {}
+
+    size_t size() const { return pool_.size(); }
+
+    void parallel_for(std::function<void(size_t)> f, size_t n) {
+        if (calls_left_ != 0 && --calls_left_ == 0) {
+            throw InjectedFailure{};
+        }
+        pool_.parallel_for(std::move(f), n);
+    }
+
+  private:
+    CallingThreadPool pool_;
+    size_t calls_left_;
+};
+
+/////
+///// Index under test
+/////
+
+namespace cc = svs::index::vamana::concurrent;
+namespace ccg = svs::index::vamana::concurrent::graphs;
+
+constexpr size_t kDim = 16;
+constexpr size_t kMaxDegree = 16;
+constexpr size_t kPoolSize = 2;
+constexpr size_t kNumNeighbors = 5;
+// An add allocates far fewer times. Reaching this means the sweep never ends.
+constexpr size_t kMaxAllocations = 100'000;
+
+using Idx = uint32_t;
+using Distance = svs::distance::DistanceL2;
+// `lib::Allocator` takes the data and graph blocks from `operator new`, so the injected
+// failures reach them too.
+using Data = cc::SegmentedBlockedData<float, svs::Dynamic, svs::lib::Allocator<float>>;
+using Graph = ccg::SimpleBlockedGraph<Idx, svs::lib::Allocator<Idx>>;
+using Index = cc::MutableVamanaIndex<Graph, Data, Distance>;
+using Points = svs::data::SimpleData<float>;
+
+// 64 rows per block. The `SegmentedVector` buckets end after 1, 3, 7, ..., 63 elements, so
+// growing an index of 60 or 63 points allocates.
+const auto kBlocking = svs::data::BlockingParameters{
+    .blocksize_bytes = svs::data::BlockingParameters::default_blocksize_bytes,
+    .blocksize_elements = svs::lib::PowerOfTwo(6)};
+
+Points random_points(size_t n, uint32_t seed) {
+    auto rng = std::mt19937{seed};
+    auto value = std::normal_distribution<float>{0.0f, 1.0f};
+    auto points = Points(n, kDim);
+    for (size_t i = 0; i < n; ++i) {
+        for (auto& x : points.get_datum(i)) {
+            x = value(rng);
+        }
+    }
+    return points;
+}
+
+Points slice(const Points& points, size_t first, size_t count) {
+    auto out = Points(count, kDim);
+    for (size_t i = 0; i < count; ++i) {
+        out.set_datum(i, points.get_datum(first + i));
+    }
+    return out;
+}
+
+// An index over `base` with the IDs 0, 1, ...
+std::unique_ptr<Index> build(const Points& base) {
+    const size_t n = base.size();
+    auto data = Data(n, kDim, Data::allocator_type{kBlocking});
+    for (size_t i = 0; i < n; ++i) {
+        data.set_datum(i, base.get_datum(i));
+    }
+    auto ids = std::vector<size_t>(n);
+    std::iota(ids.begin(), ids.end(), size_t{0});
+    auto parameters = svs::index::vamana::VamanaBuildParameters{
+        1.2f, kMaxDegree, 2 * kMaxDegree, 64, kMaxDegree, true};
+    return std::make_unique<Index>(
+        parameters,
+        Graph(n, kMaxDegree, Graph::allocator_type{kBlocking}),
+        std::move(data),
+        Distance{},
+        ids,
+        CallingThreadPool{kPoolSize}
+    );
+}
+
+svs::QueryResult<size_t> search(Index& index, const Points& queries) {
+    auto sp = index.get_search_parameters();
+    sp.buffer_config_ = svs::index::vamana::SearchBufferConfig{2 * kNumNeighbors};
+    auto results = svs::QueryResult<size_t>(queries.size(), kNumNeighbors);
+    index.search(results.view(), queries, sp);
+    return results;
+}
+
+bool returns(const svs::QueryResult<size_t>& results, size_t query, size_t id) {
+    for (size_t j = 0; j < results.n_neighbors(); ++j) {
+        if (results.index(query, j) == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The index must look as if `add_points(points, ids)` was never called.
+void check_unchanged(
+    Index& index, const Points& points, std::span<const size_t> ids, size_t size_before
+) {
+    CATCH_REQUIRE(index.size() == size_before);
+    for (auto id : ids) {
+        CATCH_REQUIRE_FALSE(index.has_id(id));
+    }
+    const auto status = index.status_snapshot();
+    CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
+    CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(true));
+    svs_test::check_exact_reverse_edges(index);
+
+    const auto results = search(index, points);
+    for (size_t q = 0; q < ids.size(); ++q) {
+        CATCH_REQUIRE_FALSE(returns(results, q, ids[q]));
+    }
+    // A slot left Pending would make this wait forever.
+    CATCH_REQUIRE(index.delete_entries(ids) == 0);
+}
+
+// The same IDs can be added again, and the index stays usable.
+void check_recovery(
+    Index& index, const Points& points, std::span<const size_t> ids, size_t size_before
+) {
+    index.add_points(points, ids);
+    CATCH_REQUIRE(index.size() == size_before + ids.size());
+    const auto results = search(index, points);
+    for (size_t q = 0; q < ids.size(); ++q) {
+        CATCH_REQUIRE(index.has_id(ids[q]));
+        CATCH_REQUIRE(returns(results, q, ids[q]));
+    }
+
+    index.consolidate();
+    index.compact();
+    CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(false));
+    svs_test::check_exact_reverse_edges(index);
+
+    std::stringstream stream;
+    index.save(stream);
+    auto deserializer = svs::lib::detail::Deserializer::build(stream);
+    CATCH_REQUIRE(deserializer.is_native());
+    auto loaded = cc::auto_dynamic_assemble(
+        stream,
+        [&]() -> Graph { return Graph::load(stream); },
+        [&]() -> Data { return svs::lib::load_from_stream<Data>(stream); },
+        Distance{},
+        CallingThreadPool{kPoolSize}
+    );
+    CATCH_REQUIRE(loaded.size() == index.size());
+    for (auto id : ids) {
+        CATCH_REQUIRE(loaded.has_id(id));
+    }
+}
+
+// Fails the n-th heap allocation of `add_points(points, ids)` for n = 1, 2, ..., each time
+// on a fresh index from `setup`, until the add makes fewer than n allocations.
+template <typename Setup>
+void sweep_allocation_failures(
+    const Setup& setup, const Points& points, const std::vector<size_t>& ids
+) {
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_INFO("failing heap allocation " << n);
+        auto index = setup();
+        const size_t size_before = index->size();
+        bool threw = false;
+        bool failed = false;
+        {
+            auto failure = FailNthAllocation(n);
+            try {
+                index->add_points(points, ids);
+            } catch (const std::bad_alloc&) { threw = true; }
+            failed = failure.failed();
+        }
+        if (threw) {
+            check_unchanged(*index, points, ids, size_before);
+            check_recovery(*index, points, ids, size_before);
+            continue;
+        }
+        // Either the add handled the failure itself, or it never reached allocation n.
+        CATCH_REQUIRE(index->size() == size_before + ids.size());
+        if (!failed) {
+            return;
+        }
+    }
+    CATCH_FAIL("add_points did not stop failing");
+}
+
+} // namespace
+
+CATCH_TEST_CASE("Concurrent index add_points heap failures", "[concurrent][exceptions]") {
+    const auto base = random_points(63, 1);
+    const auto extra = random_points(8, 2);
+
+    CATCH_SECTION("One new point") {
+        // The graph grows inside its first block, while the `SegmentedVector`s need a new
+        // bucket.
+        sweep_allocation_failures(
+            [&] { return build(base); }, slice(extra, 0, 1), std::vector<size_t>{63}
+        );
+    }
+
+    CATCH_SECTION("A batch that crosses a block") {
+        const auto start = slice(base, 0, 60);
+        auto ids = std::vector<size_t>(8);
+        std::iota(ids.begin(), ids.end(), size_t{60});
+        sweep_allocation_failures([&] { return build(start); }, extra, ids);
+    }
+
+    CATCH_SECTION("A batch into an empty index") {
+        // The first slot becomes the entry point before the others are built.
+        const auto empty = Points(0, kDim);
+        const auto ids = std::vector<size_t>{0, 1, 2, 3};
+        sweep_allocation_failures([&] { return build(empty); }, slice(extra, 0, 4), ids);
+    }
+
+    CATCH_SECTION("A soft-deleted ID") {
+        auto setup = [&] {
+            auto index = build(base);
+            index->delete_entries(std::vector<size_t>{5});
+            return index;
+        };
+        sweep_allocation_failures(setup, slice(base, 5, 1), std::vector<size_t>{5});
+    }
+}
+
+CATCH_TEST_CASE(
+    "Concurrent index add_points repeated ID in a batch", "[concurrent][exceptions]"
+) {
+    // No ID is live, so the slots are reserved before the commit rejects the batch.
+    auto index = build(random_points(63, 1));
+    const auto one = random_points(1, 2);
+    auto points = Points(2, kDim);
+    points.set_datum(0, one.get_datum(0));
+    points.set_datum(1, one.get_datum(0));
+    const auto ids = std::vector<size_t>{63, 63};
+
+    CATCH_REQUIRE_THROWS_AS(index->add_points(points, ids), svs::ANNException);
+    check_unchanged(*index, points, ids, 63);
+    check_recovery(*index, one, std::vector<size_t>{63}, 63);
+}
+
+CATCH_TEST_CASE("Concurrent index add_points pool failures", "[concurrent][exceptions]") {
+    const auto base = random_points(63, 1);
+    const auto points = random_points(1, 2);
+    const auto ids = std::vector<size_t>{63};
+    // Fail each `parallel_for` call of the add in turn, until the add makes fewer calls.
+    for (size_t call = 1;; ++call) {
+        CATCH_INFO("failing parallel_for call " << call);
+        auto index = build(base);
+        index->set_threadpool(FailingPool{kPoolSize, call});
+        try {
+            index->add_points(points, ids);
+        } catch (const InjectedFailure&) {
+            // A Pending slot would make a later delete of the ID wait forever.
+            const auto status = index->status_snapshot();
+            CATCH_REQUIRE(
+                std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0
+            );
+            continue;
+        }
+        break;
+    }
+}
+
+CATCH_TEST_CASE(
+    "Concurrent index add_points failures during other writes", "[concurrent][exceptions]"
+) {
+    constexpr size_t kInitial = 200;
+    constexpr size_t kAdders = 2;
+    constexpr size_t kAddsPerAdder = 50;
+    const auto base = random_points(kInitial, 1);
+    const auto extra = random_points(kAdders * kAddsPerAdder, 2);
+    auto index = build(base);
+
+    std::atomic<size_t> adders_running{kAdders};
+    std::atomic<size_t> unexpected{0};
+    auto failed = std::vector<std::vector<size_t>>(kAdders);
+
+    auto adder = [&](size_t a) {
+        auto rng = std::mt19937{static_cast<uint32_t>(a)};
+        // Some adds fail early, some late, and some not at all.
+        auto when = std::uniform_int_distribution<size_t>{1, 500};
+        for (size_t i = 0; i < kAddsPerAdder; ++i) {
+            const size_t k = a * kAddsPerAdder + i;
+            const auto points = slice(extra, k, 1);
+            const auto ids = std::vector<size_t>{kInitial + k};
+            const size_t n = when(rng);
+            try {
+                auto failure = FailNthAllocation(n);
+                index->add_points(points, ids);
+            } catch (const std::bad_alloc&) { failed[a].push_back(k); } catch (...) {
+                unexpected.fetch_add(1);
+            }
+        }
+        adders_running.fetch_sub(1);
+    };
+    auto remover = [&] {
+        try {
+            for (size_t id = 0; id < kInitial && adders_running.load() != 0; id += 3) {
+                index->delete_entries(std::vector<size_t>{id});
+                index->consolidate();
+            }
+        } catch (...) { unexpected.fetch_add(1); }
+    };
+    auto searcher = [&] {
+        const auto queries = slice(base, 0, 4);
+        try {
+            while (adders_running.load() != 0) {
+                search(*index, queries);
+            }
+        } catch (...) { unexpected.fetch_add(1); }
+    };
+
+    auto threads = std::vector<std::thread>{};
+    for (size_t a = 0; a < kAdders; ++a) {
+        threads.emplace_back(adder, a);
+    }
+    threads.emplace_back(remover);
+    threads.emplace_back(searcher);
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    CATCH_REQUIRE(unexpected.load() == 0);
+
+    auto failed_ids = std::vector<size_t>{};
+    for (const auto& ks : failed) {
+        for (auto k : ks) {
+            failed_ids.push_back(kInitial + k);
+        }
+    }
+    CATCH_REQUIRE(!failed_ids.empty());
+    auto failed_points = Points(failed_ids.size(), kDim);
+    for (size_t j = 0; j < failed_ids.size(); ++j) {
+        failed_points.set_datum(j, extra.get_datum(failed_ids[j] - kInitial));
+    }
+
+    // A failed add leaves no trace, even with other writes around it. Consolidation can
+    // leave edges from Deleted slots into freed ones, so only the sizes are checked here.
+    for (auto id : failed_ids) {
+        CATCH_REQUIRE_FALSE(index->has_id(id));
+    }
+    const auto status = index->status_snapshot();
+    CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
+    CATCH_REQUIRE_NOTHROW(index->debug_check_size());
+    svs_test::check_exact_reverse_edges(*index);
+
+    // The failed IDs can be added again.
+    index->add_points(failed_points, failed_ids);
+    for (size_t k = 0; k < kAdders * kAddsPerAdder; ++k) {
+        CATCH_REQUIRE(index->has_id(kInitial + k));
+    }
+    index->consolidate();
+    index->compact();
+    CATCH_REQUIRE_NOTHROW(index->debug_check_invariants(false));
+    svs_test::check_exact_reverse_edges(*index);
+}
