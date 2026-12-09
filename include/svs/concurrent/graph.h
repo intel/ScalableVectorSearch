@@ -555,14 +555,30 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
             };
 
             bool rejected = false;
-            for (Idx k = 0; k < elements_to_copy; ++k) {
-                Idx dst = new_neighbors[k];
-                if (in_old(dst))
-                    continue;
+            Idx next = 0;
+            std::vector<Idx> kept{};
+            try {
+                for (; next < elements_to_copy; ++next) {
+                    Idx dst = new_neighbors[next];
+                    if (in_old(dst))
+                        continue;
 
-                reverse_edges_->record(i, dst);
-                // The check must come after record(): see replace_node().
-                rejected = rejected || !eligible(dst);
+                    reverse_edges_->record(i, dst);
+                    // The check must come after record(): see replace_node().
+                    rejected = rejected || !eligible(dst);
+                }
+                if (rejected) {
+                    // Allocate before the removes below: after this, nothing here throws.
+                    kept.reserve(elements_to_copy);
+                }
+            } catch (...) {
+                // A throw publishes nothing, so drop what this call recorded.
+                for (Idx k = 0; k < next; ++k) {
+                    if (!in_old(new_neighbors[k])) {
+                        reverse_edges_->remove(i, new_neighbors[k]);
+                    }
+                }
+                throw;
             }
 
             for (Idx j = 0; j < old_size; ++j) {
@@ -575,7 +591,6 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
             if (rejected) {
                 // Rare race: publish the list without the rejected new neighbors, whose
                 // reverse edges were recorded above.
-                std::vector<Idx> kept{};
                 for (Idx k = 0; k < elements_to_copy; ++k) {
                     Idx dst = new_neighbors[k];
                     if (in_old(dst) || eligible(dst)) {
