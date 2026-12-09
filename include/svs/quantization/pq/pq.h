@@ -34,7 +34,9 @@
 
 // stl
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -451,11 +453,8 @@ inline TableType resolve_auto_table_type(size_t num_subspaces, size_t num_centro
     );
 }
 
-// FNV-1a over the codebook's shape and raw centroid bytes: a cheap, dependency-free
-// content hash, not a cryptographic one. Two codebooks with the same shape and centroid
-// values (e.g. the same file loaded twice, or a round trip through save/load) always get
-// the same id, which is what the cross-segment identity check in `AsymmetricDistance`
-// relies on.
+// FNV-1a: a cheap content hash, not a cryptographic one. Changing it changes the id of
+// every existing codebook, so ids recorded in configs and saved indexes stop matching.
 inline std::uint64_t fnv1a_64(const void* data, size_t n, std::uint64_t seed) {
     constexpr std::uint64_t prime = 1099511628211ULL;
     auto bytes = static_cast<const unsigned char*>(data);
@@ -512,12 +511,22 @@ class Codebooks {
     /// loaded-vs-expected identity check compares. Not cryptographic.
     std::uint64_t codebook_id() const { return codebook_id_; }
 
-    /// @brief Read centroids written by `save_raw`: a flat header
-    /// (`num_subspaces`, `num_centroids`, `subspace_width`, each a little-endian
-    /// `uint64_t`) followed by `num_subspaces * num_centroids * subspace_width` raw
-    /// `float` values, row-major as `centroid(subspace, code)`. This is the format a
-    /// pretrained codebook (e.g. `scripts/train_shared_pq.py`) is loaded from; it has no
-    /// version tag, so a caller matches the writer by convention, not by reading one.
+    /// @brief Magic number that opens a `save_raw` file: the bytes "SVSPQCB" and a NUL.
+    static constexpr std::array<char, 8> raw_magic = {
+        'S', 'V', 'S', 'P', 'Q', 'C', 'B', '\0'};
+    /// @brief Version of the `save_raw` layout that follows the magic number.
+    static constexpr std::uint64_t raw_version = 1;
+
+    /// @brief Read centroids written by `save_raw`.
+    ///
+    /// Layout, all integers little-endian `uint64_t`: `raw_magic`, `raw_version`,
+    /// `num_subspaces`, `num_centroids`, `subspace_width`, then
+    /// `num_subspaces * num_centroids * subspace_width` `float` values, row-major as
+    /// `centroid(subspace, code)`. A file that does not start with `raw_magic` is read
+    /// as the unversioned layout written before the magic existed: the same three shape
+    /// integers and the floats, nothing in front. The header is validated
+    /// (`num_centroids` in [1, 256], nonzero sizes, no overflow) and the file size must
+    /// equal the header's size exactly, before anything is allocated.
     static Codebooks load_raw(const std::filesystem::path& path) {
         std::ifstream in(path, std::ios::binary);
         if (!in) {
@@ -525,16 +534,87 @@ class Codebooks {
                 "Cannot open PQ codebook file '{}' for reading!", path.string()
             );
         }
-        std::uint64_t num_subspaces = 0, num_centroids = 0, subspace_width = 0;
-        in.read(reinterpret_cast<char*>(&num_subspaces), sizeof(num_subspaces));
-        in.read(reinterpret_cast<char*>(&num_centroids), sizeof(num_centroids));
-        in.read(reinterpret_cast<char*>(&subspace_width), sizeof(subspace_width));
+        const auto file_size = static_cast<std::uint64_t>(std::filesystem::file_size(path));
+        auto read_u64 = [&](std::uint64_t& value) {
+            in.read(reinterpret_cast<char*>(&value), sizeof(value));
+            if (!in) {
+                throw ANNEXCEPTION(
+                    "PQ codebook file '{}' is too short for its header!", path.string()
+                );
+            }
+        };
+
+        std::array<char, 8> magic{};
+        in.read(magic.data(), magic.size());
         if (!in) {
             throw ANNEXCEPTION(
                 "PQ codebook file '{}' is too short for its header!", path.string()
             );
         }
-        data::SimpleData<float> centroids{num_subspaces * num_centroids, subspace_width};
+        std::uint64_t header_bytes = 3 * sizeof(std::uint64_t);
+        std::uint64_t num_subspaces = 0, num_centroids = 0, subspace_width = 0;
+        if (magic == raw_magic) {
+            std::uint64_t version = 0;
+            read_u64(version);
+            if (version != raw_version) {
+                throw ANNEXCEPTION(
+                    "PQ codebook file '{}' has version {}, this build reads version {}!",
+                    path.string(),
+                    version,
+                    raw_version
+                );
+            }
+            header_bytes += magic.size() + sizeof(version);
+            read_u64(num_subspaces);
+        } else {
+            std::memcpy(&num_subspaces, magic.data(), sizeof(num_subspaces));
+        }
+        read_u64(num_centroids);
+        read_u64(subspace_width);
+
+        if (num_subspaces == 0 || subspace_width == 0 || num_centroids == 0 ||
+            num_centroids > max_centroids_per_subspace) {
+            throw ANNEXCEPTION(
+                "PQ codebook file '{}' has an invalid header: num_subspaces {}, "
+                "num_centroids {} (must be in [1, {}]), subspace_width {}!",
+                path.string(),
+                num_subspaces,
+                num_centroids,
+                max_centroids_per_subspace,
+                subspace_width
+            );
+        }
+        // num_centroids <= 256, so only the products with the two unbounded values can
+        // overflow.
+        constexpr auto u64_max = std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t rows = num_subspaces * num_centroids;
+        if (num_subspaces > u64_max / num_centroids || subspace_width > u64_max / rows ||
+            rows * subspace_width > (u64_max - header_bytes) / sizeof(float)) {
+            throw ANNEXCEPTION(
+                "PQ codebook file '{}' has a header whose size overflows: "
+                "num_subspaces {}, num_centroids {}, subspace_width {}!",
+                path.string(),
+                num_subspaces,
+                num_centroids,
+                subspace_width
+            );
+        }
+        const std::uint64_t expected_size =
+            header_bytes + rows * subspace_width * sizeof(float);
+        if (file_size != expected_size) {
+            throw ANNEXCEPTION(
+                "PQ codebook file '{}' is {} bytes, its header (num_subspaces {}, "
+                "num_centroids {}, subspace_width {}) needs exactly {}!",
+                path.string(),
+                file_size,
+                num_subspaces,
+                num_centroids,
+                subspace_width,
+                expected_size
+            );
+        }
+
+        data::SimpleData<float> centroids{rows, subspace_width};
         std::vector<float> row(subspace_width);
         for (size_t i = 0, imax = centroids.size(); i < imax; ++i) {
             in.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float));
@@ -559,7 +639,10 @@ class Codebooks {
                 "Cannot open PQ codebook file '{}' for writing!", path.string()
             );
         }
+        std::uint64_t version = raw_version;
         std::uint64_t ns = num_subspaces_, nc = num_centroids_, w = subspace_width();
+        out.write(raw_magic.data(), raw_magic.size());
+        out.write(reinterpret_cast<const char*>(&version), sizeof(version));
         out.write(reinterpret_cast<const char*>(&ns), sizeof(ns));
         out.write(reinterpret_cast<const char*>(&nc), sizeof(nc));
         out.write(reinterpret_cast<const char*>(&w), sizeof(w));
@@ -673,15 +756,13 @@ class Codebooks {
 };
 
 /// @brief Throws if `codebooks`' content id does not match `expected` (skipped when
-/// `expected` is 0, meaning "no id to check against"). Used at search time so a stale or
-/// swapped PQ codebook file fails loudly instead of silently scoring against the wrong
-/// lookup table.
+/// `expected` is 0, meaning "no id to check against"), so a stale or swapped PQ codebook
+/// file fails loudly instead of silently encoding or scoring against the wrong centroids.
 inline void check_codebook_id(const Codebooks& codebooks, std::uint64_t expected) {
     if (expected != 0 && codebooks.codebook_id() != expected) {
         throw ANNEXCEPTION(
-            "PQ codebook id mismatch: loaded codebook has id {}, expected {}. The "
-            "codebook file changed, or a different file was loaded, since the index was "
-            "built.",
+            "PQ codebook id mismatch: the codebook has id {}, expected {}. The codebook "
+            "file changed, or a different file was loaded.",
             codebooks.codebook_id(),
             expected
         );

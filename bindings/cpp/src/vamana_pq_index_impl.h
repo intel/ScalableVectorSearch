@@ -28,6 +28,8 @@
 #include <svs/orchestrators/vamana.h>
 #include <svs/quantization/pq/pq.h>
 
+#include <fmt/format.h>
+
 #include <chrono>
 #include <cstdint>
 #include <istream>
@@ -68,30 +70,41 @@ template <typename F> auto dispatch_distance(MetricType metric, F&& f) {
 
 // `PQDataset` leaves the table type out of its save format on purpose. The type-erased
 // `svs::Vamana` hides the dataset after assembly, so the loader is the last place to set
-// it.
+// it, and to copy out the codebook (into `*codebooks_out`, which must outlive the load).
 template <typename Alloc>
 class TableTypedPQDataset : public pq::PQDataset<svs::Dynamic, Alloc> {
     using base_type = pq::PQDataset<svs::Dynamic, Alloc>;
 
   public:
-    TableTypedPQDataset(base_type base, pq::TableType table_type)
+    TableTypedPQDataset(
+        base_type base,
+        pq::TableType table_type,
+        std::optional<pq::Codebooks>* codebooks_out
+    )
         : base_type{std::move(base)} {
         this->set_table_type(table_type);
+        if (codebooks_out != nullptr) {
+            *codebooks_out = this->get_codebooks();
+        }
     }
 
     static TableTypedPQDataset load(
-        const lib::LoadTable& table, pq::TableType table_type, const Alloc& allocator = {}
+        const lib::LoadTable& table,
+        pq::TableType table_type,
+        std::optional<pq::Codebooks>* codebooks_out,
+        const Alloc& allocator = {}
     ) {
-        return {base_type::load(table, allocator), table_type};
+        return {base_type::load(table, allocator), table_type, codebooks_out};
     }
 
     static TableTypedPQDataset load(
         const lib::ContextFreeLoadTable& table,
         std::istream& is,
         pq::TableType table_type,
+        std::optional<pq::Codebooks>* codebooks_out,
         const Alloc& allocator = {}
     ) {
-        return {base_type::load(table, is, allocator), table_type};
+        return {base_type::load(table, is, allocator), table_type, codebooks_out};
     }
 };
 
@@ -120,6 +133,11 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
             throw StatusException{
                 ErrorCode::INVALID_ARGUMENT, "PQ num_centroids must be in [1, 256]"};
         }
+        if (pq_params_.expected_codebook_id != 0 && pq_params_.codebook_path.empty()) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "PQ expected_codebook_id is set but codebook_path is empty"};
+        }
         dim_ = dim;
         build_params_ = build_params;
         default_search_params_ = default_search_params;
@@ -142,16 +160,19 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
     VamanaIndexPQImpl(
         std::unique_ptr<svs::Vamana> impl,
         MetricType metric,
+        svs::quantization::pq::Codebooks codebooks,
         std::unique_ptr<std::istream> mapped_stream = nullptr
     )
-        : VamanaIndexImpl{
-              std::move(impl), metric, StorageKind::PQ, std::move(mapped_stream)} {}
+        : VamanaIndexImpl{std::move(impl), metric, StorageKind::PQ, std::move(mapped_stream)}
+        , codebooks_{std::move(codebooks)} {}
 
     static std::unique_ptr<VamanaIndexPQImpl>
     load(std::istream& stream, MetricType metric, PQTableType table_type) {
         using Alloc = svs::lib::Allocator<svs::quantization::pq::code_type>;
+        std::optional<svs::quantization::pq::Codebooks> codebooks;
+        auto impl = assemble<Alloc>(stream, metric, table_type, &codebooks);
         return std::make_unique<VamanaIndexPQImpl>(
-            assemble<Alloc>(stream, metric, table_type), metric
+            std::move(impl), metric, loaded_codebooks(std::move(codebooks))
         );
     }
 
@@ -163,24 +184,27 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
             throw StatusException{
                 ErrorCode::INVALID_ARGUMENT, "Provided stream is not a memory stream"};
         }
-        auto impl = assemble<Alloc>(*in, metric, table_type, Alloc{*in});
-        return std::make_unique<VamanaIndexPQImpl>(std::move(impl), metric, std::move(in));
+        std::optional<svs::quantization::pq::Codebooks> codebooks;
+        auto impl = assemble<Alloc>(*in, metric, table_type, &codebooks, Alloc{*in});
+        return std::make_unique<VamanaIndexPQImpl>(
+            std::move(impl), metric, loaded_codebooks(std::move(codebooks)), std::move(in)
+        );
     }
 
   public:
-    // Set by `init_impl` on a successful `build()`; 0 until then (see the runtime API
-    // doc comment on `VamanaIndexPQ::get_codebook_id`).
-    std::uint64_t codebook_id() const { return codebook_id_; }
+    // 0 until `build()` has run or the index was loaded (see the runtime API doc comment
+    // on `VamanaIndexPQ::get_codebook_id`).
+    std::uint64_t codebook_id() const {
+        return codebooks_.has_value() ? codebooks_->codebook_id() : 0;
+    }
 
-    // A copy of the codebook `init_impl` built or loaded, kept outside the type-erased
-    // `svs::Vamana` so `VamanaIndexPQ::build_table` can build a per-query lookup table
-    // without a generic extension point into the hidden dataset. Only set after `build()`
-    // (see `codebook_id`); throws if asked for before then.
+    // A copy of the index's codebook, kept outside the type-erased `svs::Vamana` so
+    // `VamanaIndexPQ::build_table` needs no extension point into the hidden dataset.
     const svs::quantization::pq::Codebooks& codebooks() const {
         if (!codebooks_.has_value()) {
             throw StatusException{
                 ErrorCode::INVALID_ARGUMENT,
-                "PQ codebooks are only available after build() in this process"};
+                "PQ codebooks are only available after build() or load()"};
         }
         return *codebooks_;
     }
@@ -189,29 +213,32 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
     // The graph is built on the float view, not on PQ codes: a build on codes pays a lookup
     // table per distance (20-30x slower) and loses the quality measured on float graphs.
     void init_impl(const data::ConstSimpleDataView<float>& data) override {
+        // Loaded before the graph build, so a bad file fails in milliseconds, not minutes.
+        std::optional<svs::quantization::pq::Codebooks> pretrained;
+        if (!pq_params_.codebook_path.empty()) {
+            pretrained = load_pretrained_codebooks(data.dimensions());
+        }
         auto threadpool = make_build_threadpool();
         impl_ = pq_storage::dispatch_distance(metric_type_, [&](auto distance) {
             auto [graph, entry_point, parameters] =
                 build_float_graph(data, distance, threadpool);
 
+            using Dataset = svs::quantization::pq::PQDataset<>;
             auto dataset =
-                pq_params_.codebook_path.empty()
-                    ? svs::quantization::pq::PQDataset<>::compress(
-                          data, pq_params_.subspace_width, num_centroids_, threadpool
+                pretrained.has_value()
+                    ? Dataset::compress_with_codebook(
+                          data, std::move(*pretrained), threadpool
                       )
-                    : svs::quantization::pq::PQDataset<>::compress_with_codebook(
-                          data,
-                          svs::quantization::pq::Codebooks::load_raw(
-                              pq_params_.codebook_path
-                          ),
-                          threadpool
+                    : Dataset::compress(
+                          data, pq_params_.subspace_width, num_centroids_, threadpool
                       );
             codebooks_ = dataset.get_codebooks();
-            codebook_id_ = codebooks_->codebook_id();
+            // The Milvus smoke greps this line; a changed format hides its loaded/trained
+            // check.
             svs::logging::info(
                 "svs-pq-codebook {} id={}",
                 pq_params_.codebook_path.empty() ? "trained" : "loaded",
-                codebook_id_
+                codebooks_->codebook_id()
             );
             dataset.set_table_type(pq_storage::to_pq_table_type(pq_params_.table_type));
 
@@ -234,6 +261,43 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
 
   private:
     using PQGraph = svs::Vamana::default_graph_type<svs::quantization::pq::PQDataset<>>;
+
+    static svs::quantization::pq::Codebooks
+    loaded_codebooks(std::optional<svs::quantization::pq::Codebooks> codebooks) {
+        if (!codebooks.has_value()) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR, "PQ index loaded without its codebook"};
+        }
+        return std::move(*codebooks);
+    }
+
+    // The file must match the index's own PQ parameters: replacing them silently would
+    // build an index whose shape differs from what the caller configured and persisted.
+    svs::quantization::pq::Codebooks load_pretrained_codebooks(size_t data_dims) const {
+        namespace pq = svs::quantization::pq;
+        auto codebooks = pq::Codebooks::load_raw(pq_params_.codebook_path);
+        if (codebooks.subspace_width() != pq_params_.subspace_width ||
+            codebooks.num_centroids() != num_centroids_ ||
+            codebooks.dimensions() != data_dims || data_dims != dim_) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                fmt::format(
+                    "PQ codebook file '{}' has subspace_width {}, num_centroids {}, {} "
+                    "dimensions; the index has subspace_width {}, num_centroids {}, {} "
+                    "dimensions and the data {}",
+                    pq_params_.codebook_path,
+                    codebooks.subspace_width(),
+                    codebooks.num_centroids(),
+                    codebooks.dimensions(),
+                    pq_params_.subspace_width,
+                    num_centroids_,
+                    dim_,
+                    data_dims
+                )};
+        }
+        pq::check_codebook_id(codebooks, pq_params_.expected_codebook_id);
+        return codebooks;
+    }
 
     struct FloatGraph {
         PQGraph graph;
@@ -301,7 +365,6 @@ class VamanaIndexPQImpl : public VamanaIndexImpl {
 
     PQParameters pq_params_;
     size_t num_centroids_ = svs::quantization::pq::max_centroids_per_subspace;
-    std::uint64_t codebook_id_ = 0;
     std::optional<svs::quantization::pq::Codebooks> codebooks_;
 };
 

@@ -38,8 +38,12 @@
 // stl
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace pq = svs::quantization::pq;
@@ -442,6 +446,76 @@ CATCH_TEST_CASE(
     auto other_data = random_dataset(n, dims, 0xf1de2);
     auto other = pq::train_codebooks(other_data, subspace_width, num_centroids, threadpool);
     CATCH_REQUIRE(other.codebook_id() != codebooks.codebook_id());
+}
+
+namespace {
+
+void write_bytes(const std::filesystem::path& path, const std::string& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+std::string read_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+template <typename... Ts> std::string u64_bytes(Ts... values) {
+    std::string out;
+    for (std::uint64_t v : {static_cast<std::uint64_t>(values)...}) {
+        out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    }
+    return out;
+}
+
+} // namespace
+
+CATCH_TEST_CASE("PQ Codebook load_raw Validates The File", "[quantization][pq]") {
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(random_dataset(300, 24, 0xbad), 8, 16, threadpool);
+    svs_test::prepare_temp_directory();
+    auto good = svs_test::temp_directory() / "good.bin";
+    auto bad = svs_test::temp_directory() / "bad.bin";
+    codebooks.save_raw(good);
+    const std::string bytes = read_bytes(good);
+    const auto& raw_magic = pq::Codebooks::raw_magic;
+    const std::string magic(raw_magic.data(), raw_magic.size());
+    // magic, version, three shape integers, then 3 x 16 x 8 floats.
+    CATCH_REQUIRE(bytes.size() == 5 * 8 + 3 * 16 * 8 * sizeof(float));
+    CATCH_REQUIRE(bytes.substr(0, 8) == magic);
+
+    CATCH_SECTION("the unversioned layout without a magic number still loads") {
+        write_bytes(bad, bytes.substr(16));
+        auto legacy = pq::Codebooks::load_raw(bad);
+        CATCH_REQUIRE(legacy.codebook_id() == codebooks.codebook_id());
+    }
+    CATCH_SECTION("a truncated file fails") {
+        write_bytes(bad, bytes.substr(0, bytes.size() - 1));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        write_bytes(bad, bytes.substr(0, 20));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+    }
+    CATCH_SECTION("trailing bytes fail") {
+        write_bytes(bad, bytes + std::string(4, '\0'));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+    }
+    CATCH_SECTION("a garbage header fails before allocating") {
+        // Random bytes: read as the unversioned layout, the shape cannot match the size.
+        write_bytes(bad, "\x13\x37\xbe\xef garbage, not a codebook at all");
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // A shape whose byte count overflows 64 bits.
+        write_bytes(bad, magic + u64_bytes(1, 1ULL << 62, 256, 1ULL << 40));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // More centroids than a one-byte code can address.
+        write_bytes(bad, magic + u64_bytes(1, 3, 257, 8) + bytes.substr(40));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // Zero sizes.
+        write_bytes(bad, magic + u64_bytes(1, 0, 16, 8));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // An unknown version.
+        write_bytes(bad, magic + u64_bytes(2, 3, 16, 8) + bytes.substr(40));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+    }
 }
 
 CATCH_TEST_CASE("PQ Dataset Compress With Codebook Skips Training", "[quantization][pq]") {

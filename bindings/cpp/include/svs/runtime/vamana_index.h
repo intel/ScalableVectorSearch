@@ -200,6 +200,10 @@ struct PQParameters {
     /// format). Empty (default): train from the data passed to the first `add()` call, as
     /// before.
     std::string codebook_path;
+    /// Content id (`quantization::pq::Codebooks::codebook_id`) the file at
+    /// `codebook_path` must have; the build fails before the graph build on a mismatch.
+    /// 0 (default): not checked.
+    uint64_t expected_codebook_id = 0;
 };
 
 // Static Vamana over product-quantized codes (StorageKind::PQ). Requires a runtime built
@@ -247,9 +251,9 @@ struct SVS_RUNTIME_API VamanaIndexPQ : public VamanaIndex {
     /// `PQParameters::codebook_path`. A caller that shares a per-query PQ lookup table
     /// across segments (one process, several PQ indexes built from the same codebook
     /// path) uses this to key the shared table and to catch a segment built from a
-    /// different codebook file before it scores against the wrong table. Only valid
-    /// after a successful `build()`; a loaded-from-disk index (`load()`/`map_to_memory()`)
-    /// has not run `build()` and returns 0.
+    /// different codebook file before it scores against the wrong table. A loaded index
+    /// (`load()`/`map_to_memory()`) reports the id of the codebook stored in its file,
+    /// the same id as after the `build()` that wrote it.
     static Status get_codebook_id(VamanaIndex* index, uint64_t* id) noexcept;
 
     /// Builds the per-query PQ asymmetric-distance lookup table for `index`'s codebook
