@@ -260,8 +260,16 @@ template <bool Concurrent> class IDTranslatorBase {
         auto i = lib::narrow<internal_id_type>(internal_id);
         // Storing the reserved ID would leave `e` mapped while slot `i` reads as unmapped.
         check_external_not_reserved(&e, &e + 1);
-        external_to_internal_[e] = i;
         store_external(i, e);
+        try {
+            // Can throw if out-of-memeory at rehashing
+            external_to_internal_[e] = i;
+        } catch (...) {
+            // Undo changes.
+            // Can't throw: existing slot is reused
+            store_external(i, invalid_external_id);
+            throw;
+        }
     }
 
     ///
@@ -321,7 +329,19 @@ template <bool Concurrent> class IDTranslatorBase {
             if (found != external_to_internal_.end()) {
                 store_external(found->second, invalid_external_id);
             }
-            insert_translation(*e, *i);
+            try {
+                insert_translation(*e, *i);
+            } catch (...) {
+                external_to_internal_.erase(*e);
+                auto ui = int_begin;
+                for (auto ue = ext_begin; ue != e; ++ue, ++ui) {
+                    store_external(
+                        lib::narrow_cast<internal_id_type>(*ui), invalid_external_id
+                    );
+                    external_to_internal_.erase(*ue);
+                }
+                throw;
+            }
         }
     }
 

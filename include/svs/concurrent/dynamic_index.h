@@ -1104,6 +1104,10 @@ class MutableVamanaIndex {
     /// the memory is scanned from the beginning to locate and fill these empty entries with
     /// new points.
     ///
+    /// If this call throws, none of the points is added. Its slots may stay Deleted until
+    /// a full consolidation or a compaction; a slot that became the entry point stays
+    /// until `compact()`.
+    ///
     /// @param points Dataset of points to add.
     /// @param external_ids The external IDs of the corresponding points. Must be a
     ///     container implementing forward iteration.
@@ -1157,6 +1161,17 @@ class MutableVamanaIndex {
         // slots freed by consolidation back into reach of the append path.
         size_t first_empty_before = first_empty_->load(std::memory_order_acquire);
 
+        // Until the commit, a throw releases the reserved slots back to Empty.
+        auto release_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            for (auto s : slots) {
+                std::atomic_ref<SlotMetadata>(status_[s])
+                    .store(SlotMetadata::Empty, std::memory_order_release);
+            }
+            if (!slots.empty()) {
+                detail::atomic_min(*first_reusable_, slots.front());
+            }
+        });
+
         if (reuse_empty) {
             size_t s = first_reusable_->load(std::memory_order_acquire);
             for (; s < first_empty_before && slots.size() < num_points; ++s) {
@@ -1191,9 +1206,16 @@ class MutableVamanaIndex {
                 size_t needed = num_points - slots.size();
                 size_t current_size = data_.size();
                 size_t new_size = current_size + needed;
-                data_.resize(new_size);
-                graph_.unsafe_resize(new_size);
-                status_.resize(new_size, SlotMetadata::Empty);
+                try {
+                    data_.resize(new_size);
+                    graph_.unsafe_resize(new_size);
+                    status_.resize(new_size, SlotMetadata::Empty);
+                } catch (...) {
+                    // Shrink what grew: the new rows have no edges and no readers yet.
+                    graph_.unsafe_resize(current_size);
+                    data_.resize(current_size);
+                    throw;
+                }
                 for (size_t i = current_size; i < new_size; ++i) {
                     std::atomic_ref<SlotMetadata>(status_[i])
                         .store(SlotMetadata::Pending, std::memory_order_release);
@@ -1212,7 +1234,7 @@ class MutableVamanaIndex {
         //
         // replace_stale_and_insert throws if any external id already
         // maps to a live slot.
-        try {
+        {
             std::lock_guard lock{*translator_mutex_};
             translator_
                 .replace_stale_and_insert(external_ids, slots, [this](auto internal) {
@@ -1221,17 +1243,17 @@ class MutableVamanaIndex {
                            )
                                .load(std::memory_order_acquire) == SlotMetadata::Deleted;
                 });
-        } catch (...) {
-            // Release the reserved slots back to Empty.
-            for (auto s : slots) {
-                std::atomic_ref<SlotMetadata>(status_[s])
-                    .store(SlotMetadata::Empty, std::memory_order_release);
-            }
-            if (!slots.empty()) {
-                detail::atomic_min(*first_reusable_, slots.front());
-            }
-            throw;
         }
+        release_slots.dismiss();
+
+        // Once mapped, a failed slot stays Deleted until a consolidation reclaims it.
+        auto fail_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            for (auto s : slots) {
+                auto node_lock = graph_.lock_node(lib::narrow_cast<Idx>(s));
+                std::atomic_ref<SlotMetadata>(status_[s])
+                    .store(SlotMetadata::Deleted, std::memory_order_release);
+            }
+        });
 
         // Phase 3: Lock-free data copy and adjacency clearing.
         // Slots are Pending: invisible to search (ValidBuilder filters),
@@ -1308,6 +1330,7 @@ class MutableVamanaIndex {
                 lib::as_const_span(pending_candidates)};
             builder.construct(alpha_, seed, build_slots, logging::Level::Trace, logger_);
         }
+        fail_slots.dismiss();
 
         // Mark added entries as valid.
         for (const auto& i : slots) {
@@ -1365,7 +1388,9 @@ class MutableVamanaIndex {
             if (is_deleted(internal)) {
                 continue; // Already soft-deleted, translator entry not yet consolidated.
             }
-            delete_entry(internal);
+            if (!delete_entry(internal)) {
+                continue; // Its add failed, or a concurrent delete won.
+            }
             ++deleted;
             if (response != nullptr) {
                 response->internal_ids.push_back(internal);
@@ -1377,7 +1402,8 @@ class MutableVamanaIndex {
         return deleted;
     }
 
-    void delete_entry(size_t i) {
+    /// Return true if this call changed the slot from Valid to Deleted.
+    bool delete_entry(size_t i) {
         auto& meta = getindex(status_, i);
         auto ref = std::atomic_ref<SlotMetadata>(meta);
         // Wait without the node lock: the Pending insertion needs it to finish.
@@ -1395,7 +1421,9 @@ class MutableVamanaIndex {
                 std::memory_order_relaxed
             )) {
             num_valid_->fetch_sub(1, std::memory_order_acq_rel);
+            return true;
         }
+        return false;
     }
 
     bool is_deleted(size_t i) const {
