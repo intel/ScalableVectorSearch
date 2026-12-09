@@ -200,9 +200,9 @@ CATCH_TEST_CASE("Testing Allocator", "[allocators]") {
 
             CATCH_STATIC_REQUIRE(std::is_same_v<decltype(ptr), svs::Float16*>);
         }
-        CATCH_SECTION("deallocate never throws on a failed unmap") {
-            // deallocate() runs from destructors, where an exception terminates the
-            // process; an untracked pointer used to throw from there.
+        CATCH_SECTION("deallocate on an untracked pointer does not throw") {
+            using GenericAlloc = svs::detail::GenericHugepageAllocator;
+            static_assert(noexcept(GenericAlloc::deallocate(nullptr)));
             void* untracked = reinterpret_cast<void*>(0x1000);
             CATCH_REQUIRE_NOTHROW(
                 svs::detail::GenericHugepageAllocator::deallocate(untracked)

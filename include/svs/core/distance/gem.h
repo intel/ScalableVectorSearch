@@ -75,11 +75,8 @@ inline Ground parse_ground(std::string_view s) {
 
 /// Owns a dense K x K matrix of pairwise centroid distances, row-major. Built either by
 /// loading a precomputed file or in-process from centroids (see from_centroids()).
-/// Backed by the hugepage allocator (`svs::HugepageAllocator`, used the same way by
-/// `svs::data::VectorSetData` and `svs::graphs::SimpleGraph`): random lookups into a
-/// K=16384 table (1 GiB) are TLB/cache-miss bound, and hugepages shrink the TLB footprint.
-/// `GenericHugepageAllocator::deallocate` only logs and leaks on a failed munmap now, so
-/// it no longer throws from this struct's destructor.
+/// Backed by `svs::HugepageAllocator`: random lookups into a K=16384 table (1 GiB) are
+/// TLB/cache-miss bound, and hugepages shrink the TLB footprint.
 struct CentroidTable {
     size_t K;
     svs::data::SimpleData<float, svs::Dynamic, svs::HugepageAllocator<float>> data;

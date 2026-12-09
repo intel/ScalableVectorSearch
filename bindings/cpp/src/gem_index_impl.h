@@ -188,10 +188,7 @@ inline ConfigHeader read_header(std::istream& in) {
 template <typename Precision> class GemIndexImpl {
   public:
     using IdSets = svs::data::VectorSetData<uint32_t>;
-    // svs::HugepageAllocator: the graph is pointer-chased (neighbor-list traversal) on
-    // every search and every build step, at a size (AR 1's "Hugepages" table) where TLB
-    // misses matter. GenericHugepageAllocator::deallocate no longer throws on a failed
-    // munmap, so a mapping failure logs and leaks instead of aborting the process.
+    // The graph is pointer-chased, so hugepages cut TLB misses.
     using Graph = svs::graphs::SimpleGraph<uint32_t, svs::HugepageAllocator<uint32_t>>;
     using Dist = svs::distance::QChamferExactQuery;
     using VIndex = svs::index::vamana::VamanaIndex<Graph, IdSets, Dist>;

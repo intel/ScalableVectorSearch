@@ -170,30 +170,33 @@ class GenericHugepageAllocator {
         return ptr;
     }
 
-    // Never throws: this runs from destructors, where an exception terminates the
-    // process. A failed munmap (e.g. ENOMEM against vm.max_map_count) leaks this
-    // mapping instead, which a host surviving the call can tolerate.
-    static void deallocate(void* ptr) {
-        std::lock_guard lock{mutex_};
-        auto itr = ptr_to_size_.find(ptr);
-        if (itr == ptr_to_size_.end()) {
-            svs::logging::log(
-                svs::logging::Level::Error,
-                "GenericHugepageAllocator::deallocate: no recorded size for pointer {}",
-                ptr
-            );
-            return;
+    // Runs from destructors, where an exception terminates the process; a failed munmap
+    // (ENOMEM against vm.max_map_count) leaks the mapping instead.
+    static void deallocate(void* ptr) noexcept {
+        size_t sz = 0;
+        {
+            std::lock_guard lock{mutex_};
+            auto itr = ptr_to_size_.find(ptr);
+            if (itr == ptr_to_size_.end()) {
+                svs::logging::log(
+                    svs::logging::Level::Error,
+                    "GenericHugepageAllocator::deallocate: no recorded size for pointer {}",
+                    ptr
+                );
+                return;
+            }
+            sz = itr->second;
+            ptr_to_size_.erase(itr);
         }
-        size_t sz = itr->second;
-        ptr_to_size_.erase(itr);
         if (!hugepage_unmap(ptr, sz)) {
+            int err = errno;
             svs::logging::log(
                 svs::logging::Level::Error,
                 "GenericHugepageAllocator::deallocate: munmap failed for size {} "
                 "(errno {}: {})",
                 sz,
-                errno,
-                std::strerror(errno)
+                err,
+                std::strerror(err)
             );
         }
     }
