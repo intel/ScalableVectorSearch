@@ -1080,8 +1080,8 @@ CATCH_TEST_CASE(
         svs_search_params_h search_params = svs_search_params_create_vamana(50, error);
         CATCH_REQUIRE(search_params != nullptr);
 
-        // The accepted checks cover the sample of IDs taken before the search, so the
-        // search starts, and then sees the hit rate fall below the filter_rate estimate.
+        // The filter accepts the first checks of the search, which then sees the hit rate
+        // fall below the filter_rate estimate.
         std::atomic<size_t> filter_checks{0};
         svs_id_filter_interface_ops first_ops =
             SVS_INIT_ID_FILTER_OPS(filter_first_checks, filter_rate_half);

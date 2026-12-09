@@ -24,10 +24,7 @@
 #include <svs/orchestrators/dynamic_vamana.h>
 #include <svs/orchestrators/vamana.h>
 
-#include <atomic>
 #include <filesystem>
-#include <functional>
-#include <limits>
 #include <memory>
 #include <ostream>
 #include <span>
@@ -90,14 +87,12 @@ struct IndexVamana : public Index {
     }
 
     size_t size() const override { return index.size(); }
+
+    std::vector<size_t> get_all_ids() const override;
 };
 
 struct DynamicIndexVamana : public DynamicIndex {
     svs::DynamicVamana index;
-    // Bounds of the IDs ever added, used to sample IDs for filtered search. Atomic since
-    // ConcurrentIndexVamana adds points under a shared lock.
-    std::atomic<size_t> min_id = std::numeric_limits<size_t>::max();
-    std::atomic<size_t> max_id = std::numeric_limits<size_t>::min();
     DynamicIndexVamana(
         const IndexBuilder& builder,
         svs::DynamicVamana&& index,
@@ -187,10 +182,9 @@ struct DynamicIndexVamana : public DynamicIndex {
         return index.size();
     }
 
+    std::vector<size_t> get_all_ids() const override;
+
   protected:
-    // Samples live IDs from the tracked ID range for filter hit-rate estimation.
-    std::function<size_t()> make_sample_generator() const;
-    void track_id_range(std::span<const size_t> ids);
     size_t delete_points_unlocked(std::span<const size_t> ids);
     void compact_unlocked(size_t batchsize);
 };
