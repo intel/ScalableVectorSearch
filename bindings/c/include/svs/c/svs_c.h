@@ -984,12 +984,13 @@ SVS_API svs_search_params_h svs_search_params_create_vamana(
 SVS_API void svs_search_params_free(svs_search_params_h params);
 
 /// @brief Set a cancel interface that lets the caller interrupt searches that use @p params
-/// @details Used by svs_index_search_topk() (also filtered). The interface is polled once
-/// at call start, before each query and once per visited node.
-/// It may be called concurrently from several threads, so it must be thread-safe and
+/// @details Used by svs_index_search_topk() and svs_index_search_range() (also filtered).
+/// The interface is polled once at call start, before each query and once per visited
+/// node. It may be called concurrently from several threads, so it must be thread-safe and
 /// cheap. After it returns true, other threads may still call it a few more times before
 /// they stop. The search then returns false with SVS_ERROR_CANCELLED and @c out_results
-/// holds, per query, the neighbors found so far (possibly fewer than k). Queries that had
+/// holds, per query, the neighbors found so far: possibly fewer than k for TopK search,
+/// and the in-radius neighbors found so far, sorted, for range search. Queries that had
 /// not started when the cancel fired return no results. If the interface already returns
 /// true when the call starts (and the call is otherwise valid), no search is run and
 /// @c out_results holds no results. The call is reported cancelled only if the interface
@@ -1741,10 +1742,13 @@ SVS_API bool svs_index_search_topk(
 /// @error SVS_ERROR_INVALID_ARGUMENT if @p radius is not greater than 0
 /// @error SVS_ERROR_INVALID_ARGUMENT if caller-owned buffers in @p out_results are too
 /// small for the results; @p out_results is left unchanged
-/// @error SVS_ERROR_FILTER_TOO_STRICT if the observed hit rate of @p id_filter is less
-/// than its `filter_rate`; @p out_results holds the neighbors found so far
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a dynamic index with
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
+/// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
+/// @p out_results then holds partial results (see svs_search_params_set_cancel())
+/// @error SVS_ERROR_FILTER_TOO_STRICT if the observed hit rate of @p id_filter is less
+/// than its `filter_rate`; @p out_results holds the neighbors found so far. If both
+/// happen, SVS_ERROR_CANCELLED is reported.
 SVS_API bool svs_index_search_range(
     svs_index_h index,
     const float* queries,

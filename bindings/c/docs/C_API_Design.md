@@ -569,6 +569,31 @@ used. The result count is not known in advance, so caller-owned buffers
 `SVS_ERROR_INVALID_ARGUMENT` and leave the results unchanged; with `max_results` set,
 `num_queries * max_results` results always suffice.
 
+**Cancelling a search.** A cancel interface set on the search parameters with
+`svs_search_params_set_cancel()` lets the caller stop `svs_index_search_topk()` and
+`svs_index_search_range()`; that function documents when the interface is polled.
+
+```c
+static bool my_is_cancelled(void* self) { return atomic_load((atomic_bool*)self); }
+
+static svs_cancel_ops_t my_cancel_ops = SVS_INIT_CANCEL_OPS(my_is_cancelled);
+svs_cancel_t cancel = SVS_MAKE_INTERFACE(&stop_flag, my_cancel_ops);
+svs_search_params_set_cancel(params, &cancel, err);
+```
+
+A search cut short fails, and its results are valid:
+
+| Cut short by | Error code | Rows |
+|---|---|---|
+| the cancel interface, during the search | `SVS_ERROR_CANCELLED` | neighbors found so far |
+| the cancel interface, already set at call start | `SVS_ERROR_CANCELLED` | empty, nothing searched |
+| the filter hit rate, during the search | `SVS_ERROR_FILTER_TOO_STRICT` | neighbors found so far |
+| the filter hit rate, in the pre-search sample | `SVS_ERROR_FILTER_TOO_STRICT` | empty, nothing searched |
+
+If both stop a search, `SVS_ERROR_CANCELLED` is reported. An invalid call reports its own
+error, even when the cancel interface already returns true. The filter hit rate is
+described in [ID Filter](#8-id-filter-optional).
+
 ### 8. ID Filter (optional)
 
 A caller-supplied ID filter can be passed to `svs_index_search_topk()` or

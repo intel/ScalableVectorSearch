@@ -1569,6 +1569,53 @@ extern "C" bool svs_index_get_size(
     );
 }
 
+namespace {
+// The cancel interface of `search_params` as a search predicate. The first `true` is
+// latched so every search thread stops, and so the call can report it.
+class SearchCancel {
+  public:
+    explicit SearchCancel(svs_search_params_h search_params) {
+        if (search_params == nullptr || search_params->impl->cancel_fn == nullptr) {
+            return;
+        }
+        predicate_ = [this,
+                      fn = search_params->impl->cancel_fn,
+                      self = search_params->impl->cancel_self]() {
+            if (fired_.load(std::memory_order_relaxed)) {
+                return true;
+            }
+            if (fn(self)) {
+                fired_.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        };
+    }
+    // The predicate points back at this object.
+    SearchCancel(const SearchCancel&) = delete;
+    SearchCancel& operator=(const SearchCancel&) = delete;
+
+    const svs::lib::DefaultPredicate& predicate() const { return predicate_; }
+
+    // Reports how the search ended: a fired interface wins over the status it returned.
+    bool report(svs_error_code_t status, svs_error_h out_err) const {
+        if (fired_.load(std::memory_order_relaxed)) {
+            SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+            return false;
+        }
+        if (status == SVS_ERROR_FILTER_TOO_STRICT) {
+            SET_ERROR(out_err, status, "Search stopped: filter hit rate below filter_rate");
+            return false;
+        }
+        return true;
+    }
+
+  private:
+    std::atomic<bool> fired_{false};
+    svs::lib::DefaultPredicate predicate_ = svs::lib::Returns(svs::lib::Const<false>());
+};
+} // namespace
+
 extern "C" bool svs_index_search_topk(
     svs_index_h index,
     const float* queries,
@@ -1599,51 +1646,17 @@ extern "C" bool svs_index_search_topk(
             );
 
             IDFilterAdapter id_filter_adapter(id_filter);
+            SearchCancel cancel(search_params);
 
-            // Latch the first `true` so every thread stops and we can report it below.
-            std::atomic<bool> fired{false};
-            svs::lib::DefaultPredicate cancel = svs::lib::Returns(svs::lib::Const<false>());
-            if (search_params != nullptr && search_params->impl->cancel_fn != nullptr) {
-                cancel = [&,
-                          fn = search_params->impl->cancel_fn,
-                          self = search_params->impl->cancel_self]() {
-                    if (fired.load(std::memory_order_relaxed)) {
-                        return true;
-                    }
-                    if (fn(self)) {
-                        fired.store(true, std::memory_order_relaxed);
-                        return true;
-                    }
-                    return false;
-                };
-            }
-
-            // Set when a filtered search stops because the hit rate fell below filter_rate.
-            std::atomic<bool> hit_rate_stopped{false};
-            auto [search_results, found_neighbors_per_query] = index_ptr->search(
+            const auto status = index_ptr->search(
+                results,
                 queries_view,
                 k,
                 search_params == nullptr ? nullptr : search_params->impl,
                 id_filter == nullptr ? nullptr : &id_filter_adapter,
-                cancel,
-                &hit_rate_stopped
+                cancel.predicate()
             );
-
-            results.assign(search_results, found_neighbors_per_query);
-
-            if (fired.load(std::memory_order_relaxed)) {
-                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
-                return false;
-            }
-            if (hit_rate_stopped.load(std::memory_order_relaxed)) {
-                SET_ERROR(
-                    out_err,
-                    SVS_ERROR_FILTER_TOO_STRICT,
-                    "Search stopped: filter hit rate below filter_rate"
-                );
-                return false;
-            }
-            return true;
+            return cancel.report(status, out_err);
         },
         out_err
     );
@@ -1681,6 +1694,7 @@ extern "C" bool svs_index_search_range(
             );
 
             IDFilterAdapter id_filter_adapter(id_filter);
+            SearchCancel cancel(search_params);
 
             const auto status = index_ptr->search_range(
                 results,
@@ -1688,15 +1702,10 @@ extern "C" bool svs_index_search_range(
                 radius,
                 max_results,
                 search_params == nullptr ? nullptr : search_params->impl,
-                id_filter == nullptr ? nullptr : &id_filter_adapter
+                id_filter == nullptr ? nullptr : &id_filter_adapter,
+                cancel.predicate()
             );
-            if (status == SVS_ERROR_FILTER_TOO_STRICT) {
-                SET_ERROR(
-                    out_err, status, "Search stopped: filter hit rate below filter_rate"
-                );
-                return false;
-            }
-            return true;
+            return cancel.report(status, out_err);
         },
         out_err
     );

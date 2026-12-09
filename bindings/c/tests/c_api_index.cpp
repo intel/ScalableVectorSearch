@@ -27,6 +27,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <set>
@@ -1928,20 +1930,16 @@ CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]
     svs_id_filter_interface odd_filter = SVS_MAKE_INTERFACE(nullptr, odd_ops);
     svs_cancel_ops_t cancel_ops = SVS_INIT_CANCEL_OPS(cancel_after_polls);
 
-    // Runs the cancel checks on `index`; `live(id)` says whether `id` may be returned.
-    auto check = [&](svs_index_h index, svs_id_filter_i filter, auto live) {
-        auto search = [&](svs_search_results_t* results) {
-            return svs_index_search_topk(
-                index, queries.data(), NUM_QUERIES, K, results, params, filter, error
-            );
-        };
-        auto set_cancel = [&](CancelState* state) {
-            svs_cancel_t cancel = SVS_MAKE_INTERFACE(state, cancel_ops);
-            CATCH_REQUIRE(
-                svs_search_params_set_cancel(params, state ? &cancel : nullptr, error)
-            );
-        };
+    auto set_cancel = [&](CancelState* state) {
+        svs_cancel_t cancel = SVS_MAKE_INTERFACE(state, cancel_ops);
+        CATCH_REQUIRE(svs_search_params_set_cancel(params, state ? &cancel : nullptr, error)
+        );
+    };
 
+    // Runs the cancel checks on one search: `search(results)` runs it, its rows hold at
+    // most `max_row` neighbors closer than `radius`, and `live(id)` says whether `id` may
+    // be returned.
+    auto check_search = [&](auto search, size_t max_row, float radius, auto live) {
         svs_search_results_t expected = SVS_INIT_SEARCH_RESULTS();
         CATCH_REQUIRE(search(&expected));
         CATCH_REQUIRE(expected.total_results > 0);
@@ -1984,15 +1982,56 @@ CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]
         CATCH_REQUIRE(results.total_results > 0);
         CATCH_REQUIRE(results.offsets[NUM_QUERIES] == results.total_results);
         for (size_t q = 0; q < NUM_QUERIES; ++q) {
-            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] <= K);
+            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] <= max_row);
         }
         for (size_t i = 0; i < results.total_results; ++i) {
             CATCH_REQUIRE(results.indices[i] != INVALID_ID);
             CATCH_REQUIRE(live(results.indices[i]));
+            CATCH_REQUIRE(results.distances[i] < radius);
         }
         svs_search_results_free(&results);
         svs_search_results_free(&expected);
         set_cancel(nullptr);
+    };
+
+    // Runs the cancel checks on `index` for TopK and range search.
+    auto check = [&](svs_index_h index, svs_id_filter_i filter, auto live) {
+        auto topk = [&](svs_search_results_t* results) {
+            return svs_index_search_topk(
+                index, queries.data(), NUM_QUERIES, K, results, params, filter, error
+            );
+        };
+        check_search(topk, K, std::numeric_limits<float>::infinity(), live);
+
+        // A radius that holds the TopK neighbors of every query, so no row is empty.
+        svs_search_results_t nearest = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(topk(&nearest));
+        const float farthest =
+            *std::max_element(nearest.distances, nearest.distances + nearest.total_results);
+        const float radius = farthest * 1.01f;
+        svs_search_results_free(&nearest);
+        auto range = [&](svs_search_results_t* results) {
+            const bool ok = svs_index_search_range(
+                index,
+                queries.data(),
+                NUM_QUERIES,
+                radius,
+                2 * K,
+                results,
+                params,
+                filter,
+                error
+            );
+            // A cancelled range search keeps its rows sorted.
+            for (size_t q = 0; q < NUM_QUERIES; ++q) {
+                CATCH_REQUIRE(std::is_sorted(
+                    results->distances + results->offsets[q],
+                    results->distances + results->offsets[q + 1]
+                ));
+            }
+            return ok;
+        };
+        check_search(range, 2 * K, radius, live);
     };
 
     CATCH_SECTION("Static index") {
@@ -2067,11 +2106,16 @@ CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]
         svs_cancel_t cancel = SVS_MAKE_INTERFACE(&always, cancel_ops);
         CATCH_REQUIRE(svs_search_params_set_cancel(params, &cancel, error));
 
+        const float radius = 1.0f;
         // More than one query is not supported: NOT_IMPLEMENTED even though the
         // interface already fires.
         svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
         CATCH_REQUIRE_FALSE(svs_index_search_topk(
             index, queries.data(), NUM_QUERIES, K, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_NOT_IMPLEMENTED);
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
+            index, queries.data(), NUM_QUERIES, radius, 0, &results, params, nullptr, error
         ));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_NOT_IMPLEMENTED);
         svs_search_results_free(&results);
@@ -2083,9 +2127,60 @@ CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]
         ));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
         CATCH_REQUIRE(results.total_results == 0);
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
+            index, queries.data(), 1, radius, 0, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(results.total_results == 0);
         svs_search_results_free(&results);
 
         CATCH_REQUIRE(svs_search_params_set_cancel(params, nullptr, error));
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Cancelled and a too strict filter: CANCELLED is reported") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        // 1% of the IDs pass, against an estimate of 40%: the pre-search sample stops
+        // both searches.
+        size_t threshold = NUM_VECTORS / 100;
+        svs_id_filter_interface_ops strict_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_below_threshold, filter_rate_odd);
+        svs_id_filter_interface strict = SVS_MAKE_INTERFACE(&threshold, strict_ops);
+        auto topk = [&](svs_search_results_t* results) {
+            return svs_index_search_topk(
+                index, queries.data(), NUM_QUERIES, K, results, params, &strict, error
+            );
+        };
+        auto range = [&](svs_search_results_t* results) {
+            return svs_index_search_range(
+                index,
+                queries.data(),
+                NUM_QUERIES,
+                100.0f,
+                0,
+                results,
+                params,
+                &strict,
+                error
+            );
+        };
+        for (auto search :
+             {std::function<bool(svs_search_results_t*)>(topk),
+              std::function<bool(svs_search_results_t*)>(range)}) {
+            svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+            CATCH_REQUIRE_FALSE(search(&results));
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
+
+            CancelState always;
+            always.cancel_after = 0;
+            set_cancel(&always);
+            CATCH_REQUIRE_FALSE(search(&results));
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+            CATCH_REQUIRE(results.total_results == 0);
+            set_cancel(nullptr);
+            svs_search_results_free(&results);
+        }
         svs_index_free(index);
     }
 
