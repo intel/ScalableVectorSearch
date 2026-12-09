@@ -28,11 +28,10 @@
 #include <svs/orchestrators/dynamic_vamana.h>
 #include <svs/orchestrators/vamana.h>
 
-#include <algorithm>
 #include <cassert>
 #include <filesystem>
 #include <memory>
-#include <random>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -77,19 +76,8 @@ svs_error_code_t IndexVamana::search(
         vamana_search_params->apply_to(params);
     }
 
-    std::mt19937 rng(42);
-    std::uniform_int_distribution<size_t> dist(0, index.size() - 1);
-    auto sample_generator = [&]() -> size_t { return dist(rng); };
-
     return filtered_topk_search(
-        index,
-        out_results,
-        queries,
-        num_neighbors,
-        params,
-        id_filter,
-        sample_generator,
-        cancel
+        index, out_results, queries, num_neighbors, params, id_filter, cancel
     );
 }
 
@@ -110,21 +98,15 @@ svs_error_code_t IndexVamana::search_range(
         vamana_search_params->apply_to(params);
     }
 
-    std::mt19937 rng(42);
-    std::uniform_int_distribution<size_t> dist(0, index.size() - 1);
-    auto sample_generator = [&]() -> size_t { return dist(rng); };
-
     return filtered_range_search(
-        index,
-        out_results,
-        queries,
-        radius,
-        max_results,
-        params,
-        id_filter,
-        sample_generator,
-        cancel
+        index, out_results, queries, radius, max_results, params, id_filter, cancel
     );
+}
+
+std::vector<size_t> IndexVamana::get_all_ids() const {
+    auto ids = std::vector<size_t>(index.size());
+    std::iota(ids.begin(), ids.end(), size_t{0});
+    return ids;
 }
 
 void IndexVamana::set_num_threads(size_t num_threads) {
@@ -139,8 +121,6 @@ DynamicIndexVamana::DynamicIndexVamana(
 )
     : DynamicIndex(std::make_unique<IndexBuilder>(builder), sync_kind)
     , index(std::move(index)) {
-    track_id_range(lib::as_span(this->index.all_ids()));
-
     // Apply default search parameters to the index
     auto algorithm_parameters = std::static_pointer_cast<AlgorithmVamana::SearchParams>(
         this->builder->algorithm->get_default_search_params()
@@ -151,34 +131,6 @@ DynamicIndexVamana::DynamicIndexVamana(
     auto params = this->index.get_search_parameters();
     algorithm_parameters->apply_to(params);
     this->index.set_search_parameters(params);
-}
-
-std::function<size_t()> DynamicIndexVamana::make_sample_generator() const {
-    std::mt19937 rng(42);
-    const size_t lo = min_id.load(std::memory_order_relaxed);
-    const size_t hi = std::max(lo, max_id.load(std::memory_order_relaxed));
-    std::uniform_int_distribution<size_t> dist(lo, hi);
-    // DynamicVamana index IDs provided by user and may have any values and gaps, so we
-    // need to sample until we find a valid ID.
-    // The most reliable way would be get all IDs and sample from them, but that may be
-    // expensive for large indexes. So we sample from the range of IDs and check if they
-    // exist in the index. If not, we sample again. We limit the number of attempts to
-    // avoid infinite loops in case of sparse IDs. The maximum number of
-    // attempts is set to the ratio of the ID range to the index size, or at least 4
-    // attempts. This ensures that we have a reasonable chance of finding a valid ID
-    // without excessive sampling.
-    // Note: (index.size() + 1) - to avoid division by zero in case the index is empty.
-    const size_t max_attempts = std::max((hi - lo) / (index.size() + 1), size_t{4});
-
-    return [this, rng, dist, max_attempts]() mutable -> size_t {
-        for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
-            size_t id = dist(rng);
-            if (index.has_id(id)) {
-                return id;
-            }
-        }
-        return invalid_id; // Return an invalid ID if no valid ID is found
-    };
 }
 
 svs_error_code_t DynamicIndexVamana::search(
@@ -199,14 +151,7 @@ svs_error_code_t DynamicIndexVamana::search(
     }
 
     return filtered_topk_search(
-        index,
-        out_results,
-        queries,
-        num_neighbors,
-        params,
-        id_filter,
-        make_sample_generator(),
-        cancel
+        index, out_results, queries, num_neighbors, params, id_filter, cancel
     );
 }
 
@@ -229,23 +174,19 @@ svs_error_code_t DynamicIndexVamana::search_range(
     }
 
     return filtered_range_search(
-        index,
-        out_results,
-        queries,
-        radius,
-        max_results,
-        params,
-        id_filter,
-        make_sample_generator(),
-        cancel
+        index, out_results, queries, radius, max_results, params, id_filter, cancel
     );
+}
+
+std::vector<size_t> DynamicIndexVamana::get_all_ids() const {
+    auto lock = read_lock();
+    return index.all_ids();
 }
 
 size_t DynamicIndexVamana::add_points(
     svs::data::ConstSimpleDataView<float> new_points, std::span<const size_t> ids
 ) {
     auto lock = write_lock();
-    track_id_range(ids);
     auto old_size = index.size();
     index.add_points(new_points, ids);
     // TODO: This is a bit of a hack - we should ideally return the number of points
@@ -256,18 +197,6 @@ size_t DynamicIndexVamana::add_points(
 size_t DynamicIndexVamana::delete_points(std::span<const size_t> ids) {
     auto lock = write_lock();
     return delete_points_unlocked(ids);
-}
-
-void DynamicIndexVamana::track_id_range(std::span<const size_t> ids) {
-    auto [min_it, max_it] = std::minmax_element(ids.begin(), ids.end());
-    if (min_it != ids.end()) {
-        size_t current = min_id.load();
-        while (*min_it < current && !min_id.compare_exchange_weak(current, *min_it)) {}
-    }
-    if (max_it != ids.end()) {
-        size_t current = max_id.load();
-        while (*max_it > current && !max_id.compare_exchange_weak(current, *max_it)) {}
-    }
 }
 
 size_t DynamicIndexVamana::delete_points_unlocked(std::span<const size_t> ids) {
@@ -390,7 +319,6 @@ size_t ConcurrentIndexVamana::add_points(
         );
     }
     auto lock = read_lock();
-    track_id_range(ids);
     // The size may change concurrently, so it cannot measure this call; a failed add
     // throws instead.
     index.add_points(new_points, ids);
