@@ -129,6 +129,15 @@ template <typename A, typename B, HasTwoArgCompute<A, B> F> float compute(F& f, 
     return f.compute(a, b);
 }
 
+// Opt-in pre-filter: a cheap lower bound on compute(f, a, b), used by greedy_search to
+// skip the real distance when a search buffer is already full and can't improve. Only
+// `QEmd` defines `lower_bound`; every other functor keeps greedy_search's hot path
+// unchanged, because callers gate the whole call behind `HasTwoArgLowerBound`.
+template <typename F, typename A, typename B>
+concept HasTwoArgLowerBound = requires(const F& f, A a, B b) {
+                                  { f.lower_bound(a, b) } -> std::convertible_to<float>;
+                              };
+
 // clang-format off
 
 template <typename F, typename A, typename B>

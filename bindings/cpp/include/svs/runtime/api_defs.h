@@ -109,6 +109,10 @@ enum class StorageKind {
     LeanVec8x8,
 };
 
+/// Element precision of a GEM token store (the kept tokens a GemIndex reranks with, or a
+/// GemFlatIndex's primary store): BF16 is the default; INT8 adds one fp32 scale per token.
+enum class GemTokenPrecision { BF16, INT8 };
+
 enum class ErrorCode {
     SUCCESS = 0,
     UNKNOWN_ERROR = 1,

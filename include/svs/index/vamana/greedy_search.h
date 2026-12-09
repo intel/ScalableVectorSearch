@@ -186,6 +186,10 @@ void greedy_search(
         );
 
         ///// Neighbor expansion.
+        // Only `QEmd` defines `lower_bound`; for every other distance this is a
+        // compile-time false, so the skip check below compiles away entirely.
+        constexpr bool has_lower_bound = distance::
+            HasTwoArgLowerBound<Dist, QueryType, typename Dataset::const_value_type>;
         prefetcher();
         for (auto id : neighbors) {
             if (search_buffer.emplace_visited(id)) {
@@ -194,6 +198,25 @@ void greedy_search(
 
             // Run the prefetcher.
             prefetcher();
+
+            if constexpr (has_lower_bound) {
+#ifdef SVS_GEM_QEMD_COUNT
+                // Measurement only (item 3, step 1): logs what an exact and a more
+                // aggressive bound would have skipped, but always falls through to the
+                // real solve below so the graph this build produces is unchanged.
+                distance_function.count_candidate(
+                    query,
+                    accessor(dataset, id),
+                    search_buffer.full(),
+                    search_buffer.full() ? search_buffer.back().distance() : 0.0F
+                );
+#else
+                auto bound = distance_function.lower_bound(query, accessor(dataset, id));
+                if (search_buffer.can_skip(bound)) {
+                    continue;
+                }
+#endif
+            }
 
             // Compute distance and update search buffer.
             auto dist = distance::compute(distance_function, query, accessor(dataset, id));
