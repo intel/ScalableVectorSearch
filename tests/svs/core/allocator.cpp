@@ -200,6 +200,19 @@ CATCH_TEST_CASE("Testing Allocator", "[allocators]") {
 
             CATCH_STATIC_REQUIRE(std::is_same_v<decltype(ptr), svs::Float16*>);
         }
+        CATCH_SECTION("deallocate never throws on a failed unmap") {
+            // deallocate() runs from destructors, where an exception terminates the
+            // process; an untracked pointer used to throw from there.
+            void* untracked = reinterpret_cast<void*>(0x1000);
+            CATCH_REQUIRE_NOTHROW(
+                svs::detail::GenericHugepageAllocator::deallocate(untracked)
+            );
+
+            // A misaligned address fails the underlying munmap(2) with EINVAL;
+            // hugepage_unmap, the primitive deallocate() checks, reports that as false.
+            void* misaligned = reinterpret_cast<void*>(0x1001);
+            CATCH_REQUIRE_FALSE(svs::detail::hugepage_unmap(misaligned, 4096));
+        }
         CATCH_SECTION("Rebind") {
             auto alloc = svs::make_allocator_handle(svs::lib::Allocator<int>());
             svs::lib::rebind_allocator_t<svs::Float16, decltype(alloc)> rebound_alloc{

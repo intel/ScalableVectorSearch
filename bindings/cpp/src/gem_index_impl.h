@@ -188,10 +188,11 @@ inline ConfigHeader read_header(std::istream& in) {
 template <typename Precision> class GemIndexImpl {
   public:
     using IdSets = svs::data::VectorSetData<uint32_t>;
-    // Not svs::HugepageAllocator: this process mmaps many files concurrently (many
-    // segment builds plus a load), and GenericHugepageAllocator::deallocate throws on
-    // munmap failure from inside a destructor, which aborts the process.
-    using Graph = svs::graphs::SimpleGraph<uint32_t, svs::lib::Allocator<uint32_t>>;
+    // svs::HugepageAllocator: the graph is pointer-chased (neighbor-list traversal) on
+    // every search and every build step, at a size (AR 1's "Hugepages" table) where TLB
+    // misses matter. GenericHugepageAllocator::deallocate no longer throws on a failed
+    // munmap, so a mapping failure logs and leaks instead of aborting the process.
+    using Graph = svs::graphs::SimpleGraph<uint32_t, svs::HugepageAllocator<uint32_t>>;
     using Dist = svs::distance::QChamferExactQuery;
     using VIndex = svs::index::vamana::VamanaIndex<Graph, IdSets, Dist>;
     using TokenStore = typename Precision::TokenStore;
@@ -551,8 +552,8 @@ template <typename Precision> class GemIndexImpl {
             prune_to,
             false};
 
-        // Explicit allocator argument (rather than build_gem_graph's hugepage default)
-        // deduces its Allocator template parameter to match Graph above.
+        // Explicit allocator argument deduces build_gem_graph's Allocator template
+        // parameter to match Graph above.
         auto graph_start = std::chrono::steady_clock::now();
         auto [graph, report] = svs::index::vamana::build_gem_graph(
             quantized.ids,
@@ -561,7 +562,7 @@ template <typename Precision> class GemIndexImpl {
             pool,
             entry_point,
             pair_cache_from(build_params),
-            svs::lib::Allocator<uint32_t>()
+            svs::HugepageAllocator<uint32_t>()
         );
         double graph_s = elapsed_s(graph_start);
 
