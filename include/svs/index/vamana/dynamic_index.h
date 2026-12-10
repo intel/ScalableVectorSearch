@@ -890,15 +890,12 @@ class MutableVamanaIndex {
         const Filter& filter = AcceptAll{}
     ) {
         check_range_search_config(sp.buffer_config_);
-        // One block of rows for each thread: `parallel_for` runs no more of them.
-        auto blocks =
-            std::vector<RangeQueryRows<size_t>>(std::min(queries.size(), threadpool_.size())
-            );
+        auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
         std::atomic<bool> completed{true};
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{queries.size()},
-            [&](const auto is, uint64_t tid) {
+            [&](const auto is, uint64_t SVS_UNUSED(tid)) {
                 auto buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
                     sp.buffer_config_,
                     radius,
@@ -911,8 +908,9 @@ class MutableVamanaIndex {
                 auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
 
                 const auto thread_indices = threads::UnitRange{is};
-                auto& rows = blocks[tid];
-                rows.restart(thread_indices.start());
+                // `per_thread_range_search` collects the queries of `thread_indices` in
+                // order.
+                size_t next_query = thread_indices.start();
 
                 bool thread_completed = true;
                 extensions::per_thread_range_search(
@@ -927,19 +925,15 @@ class MutableVamanaIndex {
                         thread_completed,
                         cancel
                     ),
-                    [&]() {
-                        buffer.append_results(rows, [&](Idx internal) {
-                            return translate_internal_id(internal);
-                        });
-                        rows.end_row();
-                    }
+                    [&]() { buffer.append_results(rows[next_query++], std::identity{}); }
                 );
                 if (!thread_completed) {
                     completed = false;
                 }
             }
         );
-        results.assign(queries.size(), blocks);
+        results.assign(rows);
+        translate_to_external(results.indices());
         return completed;
     }
 

@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <numeric>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -179,58 +178,24 @@ template <typename Idx> using QueryResultView = QueryResultImpl<Idx, MatrixView>
 template <typename Idx> class RangeQueryResult;
 
 ///
-/// @brief The rows of consecutive queries of a ``RangeQueryResult``, as one thread of a
-/// range search collects them.
+/// @brief The row of one query of a ``RangeQueryResult``, as a range search collects it.
 ///
-/// A row is collected with ``emplace_back()`` and finished with ``end_row()``.
-///
-template <typename Idx> class RangeQueryRows {
+template <typename Idx> class RangeQueryRow {
   public:
-    RangeQueryRows() = default;
+    RangeQueryRow() = default;
 
-    /// @brief Forget all rows. The next row collected is that of ``first_query``.
-    void restart(size_t first_query) {
-        first_query_ = first_query;
-        ends_.clear();
-        indices_.clear();
-        distances_.clear();
-    }
-
-    /// @brief Append a neighbor to the row being collected.
+    /// @brief Append a neighbor.
     void emplace_back(Idx id, float distance) {
         indices_.push_back(id);
         distances_.push_back(distance);
     }
 
-    /// @brief Remove the neighbors of the row being collected whose ID satisfies ``pred``.
-    template <typename Pred> void erase_if(const Pred& pred) {
-        size_t kept = ends_.empty() ? 0 : ends_.back();
-        for (size_t i = kept, imax = indices_.size(); i < imax; ++i) {
-            if (!pred(indices_[i])) {
-                indices_[kept] = indices_[i];
-                distances_[kept] = distances_[i];
-                ++kept;
-            }
-        }
-        indices_.resize(kept);
-        distances_.resize(kept);
-    }
-
-    /// @brief Finish the row being collected and begin that of the next query.
-    void end_row() { ends_.push_back(indices_.size()); }
-
-    /// @brief Return the query of the first row.
-    size_t first_query() const { return first_query_; }
-
-    /// @brief Return the number of finished rows.
-    size_t n_queries() const { return ends_.size(); }
+    /// @brief Return the number of neighbors.
+    size_t size() const { return indices_.size(); }
 
   private:
     friend class RangeQueryResult<Idx>;
 
-    size_t first_query_ = 0;
-    // One past the last neighbor of each finished row.
-    std::vector<size_t> ends_{};
     std::vector<Idx> indices_{};
     std::vector<float> distances_{};
 };
@@ -260,6 +225,8 @@ template <typename Idx> class RangeQueryResult {
     std::span<const size_t> offsets() const { return offsets_; }
     /// Return the IDs of all rows, one row after another.
     std::span<const Idx> indices() const { return indices_; }
+    /// @copydoc indices() const
+    std::span<Idx> indices() { return indices_; }
     /// Return the distances of all rows, one row after another.
     std::span<const float> distances() const { return distances_; }
 
@@ -288,43 +255,62 @@ template <typename Idx> class RangeQueryResult {
     }
 
     ///
-    /// @brief Replace the contents with the rows of ``blocks``.
+    /// @brief Replace the contents with ``rows``: ``rows[q]`` becomes the row of query
+    /// ``q``.
     ///
-    /// @param n_queries The number of queries. A query no block has a row for gets an
-    ///     empty one.
-    /// @param blocks Rows of distinct queries in `[0, n_queries)`. Their contents are
-    ///     unspecified afterwards.
+    /// The contents of ``rows`` are unspecified afterwards.
     ///
-    void assign(size_t n_queries, std::span<RangeQueryRows<Idx>> blocks) {
-        offsets_.assign(n_queries + 1, 0);
-        for (const auto& block : blocks) {
-            assert(block.first_query_ + block.n_queries() <= n_queries);
-            size_t row_begin = 0;
-            for (size_t i = 0, imax = block.n_queries(); i < imax; ++i) {
-                offsets_[block.first_query_ + i + 1] = block.ends_[i] - row_begin;
-                row_begin = block.ends_[i];
-            }
+    void assign(std::span<RangeQueryRow<Idx>> rows) {
+        offsets_.resize(rows.size() + 1);
+        offsets_[0] = 0;
+        for (size_t q = 0, qmax = rows.size(); q < qmax; ++q) {
+            offsets_[q + 1] = offsets_[q] + rows[q].size();
         }
-        std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
 
-        // A single block already holds the rows the way they are stored here.
-        if (blocks.size() == 1 && blocks[0].indices_.size() == offsets_.back()) {
-            indices_.swap(blocks[0].indices_);
-            distances_.swap(blocks[0].distances_);
+        // A single row already holds the neighbors the way they are stored here.
+        if (rows.size() == 1) {
+            indices_.swap(rows[0].indices_);
+            distances_.swap(rows[0].distances_);
             return;
         }
 
         indices_.resize(offsets_.back());
         distances_.resize(offsets_.back());
-        for (const auto& block : blocks) {
-            if (block.ends_.empty()) {
-                continue;
-            }
-            const auto at = static_cast<std::ptrdiff_t>(offsets_[block.first_query_]);
-            const size_t count = block.ends_.back();
-            std::copy_n(block.indices_.begin(), count, indices_.begin() + at);
-            std::copy_n(block.distances_.begin(), count, distances_.begin() + at);
+        for (size_t q = 0, qmax = rows.size(); q < qmax; ++q) {
+            const auto at = static_cast<std::ptrdiff_t>(offsets_[q]);
+            std::copy(
+                rows[q].indices_.begin(), rows[q].indices_.end(), indices_.begin() + at
+            );
+            std::copy(
+                rows[q].distances_.begin(),
+                rows[q].distances_.end(),
+                distances_.begin() + at
+            );
         }
+    }
+
+    ///
+    /// @brief Remove the neighbors whose ID satisfies ``pred``.
+    ///
+    /// The neighbors kept stay in their rows, in their order.
+    ///
+    template <typename Pred> void erase_if(const Pred& pred) {
+        size_t kept = 0;
+        size_t begin = 0;
+        for (size_t q = 0, qmax = n_queries(); q < qmax; ++q) {
+            const size_t end = offsets_[q + 1];
+            for (size_t i = begin; i < end; ++i) {
+                if (!pred(indices_[i])) {
+                    indices_[kept] = indices_[i];
+                    distances_[kept] = distances_[i];
+                    ++kept;
+                }
+            }
+            begin = end;
+            offsets_[q + 1] = kept;
+        }
+        indices_.resize(kept);
+        distances_.resize(kept);
     }
 
   private:
