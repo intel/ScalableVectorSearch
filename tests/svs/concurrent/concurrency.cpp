@@ -45,7 +45,9 @@
 
 // stl
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <memory>
 #include <numeric>
@@ -580,4 +582,98 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex batch iterator", "[concurrent][in
         CATCH_REQUIRE(bad_ids.load() == 0);
         CATCH_REQUIRE(batches_completed.load() > 0);
     }
+}
+
+CATCH_TEST_CASE(
+    "Delete response survives only its slot incarnation", "[concurrent][slot_epoch]"
+) {
+    const std::array<size_t, 3> ids{100, 101, 102};
+    auto index = build_index({0, 1, 2}, 1, ids, 1);
+    const size_t slot = (index->entry_point() + 1) % ids.size();
+    const size_t other = (slot + 1) % ids.size();
+    svs::index::vamana::DeleteResponse old, replacement;
+    CATCH_REQUIRE(index->delete_entries(std::array{ids[slot], ids[other]}, &old) == 2);
+    CATCH_REQUIRE(index->consolidate(std::array{ids[slot]}) == 1);
+
+    const std::array<size_t, 1> fresh{103};
+    CATCH_REQUIRE(
+        index->add_points(make_dataset({10}, 1), fresh, true) == std::vector<size_t>{slot}
+    );
+    CATCH_REQUIRE(index->delete_entries(fresh, &replacement) == 1);
+
+    // The other member of the original batch still names its own deletion.
+    CATCH_REQUIRE(index->consolidate_edges_of(old) == 1);
+    CATCH_REQUIRE(index->translate_internal_id(slot) == fresh.front());
+    CATCH_REQUIRE(index->consolidate_edges_of(replacement) == 1);
+}
+
+CATCH_TEST_CASE("Node read detects 128 completed writes", "[concurrent][slot_epoch]") {
+    svs::SeqLockCounter counter;
+    const auto before = counter.read_begin();
+    CATCH_REQUIRE(before.has_value());
+    for (size_t i = 0; i < 128; ++i) {
+        counter.end_write(counter.begin_write());
+    }
+    CATCH_REQUIRE_FALSE(counter.read_validate(*before));
+    CATCH_REQUIRE(counter.read_validate(counter.read_begin().value()));
+}
+
+CATCH_TEST_CASE(
+    "Iterator rescans reused slots between batches", "[concurrent][slot_epoch]"
+) {
+    const std::array<size_t, 3> ids{100, 101, 102};
+    auto index = build_index({0, 1, 2}, 1, ids, 1);
+    const std::array query{0.0f};
+    auto iterator = index->make_batch_iterator(std::span<const float>(query));
+    iterator.next(1);
+    CATCH_REQUIRE(iterator.size() == 1);
+    CATCH_REQUIRE(iterator.begin()->id() == ids[0]);
+
+    const size_t slot = index->entry_point() == 1 ? 2 : 1;
+    const std::array old{ids[slot]};
+    const std::array<size_t, 1> fresh{103};
+    CATCH_REQUIRE(index->delete_entries(old) == 1);
+    CATCH_REQUIRE(index->consolidate(old) == 1);
+    CATCH_REQUIRE(
+        index->add_points(make_dataset({10}, 1), fresh, true) == std::vector<size_t>{slot}
+    );
+    iterator.next(2);
+    CATCH_REQUIRE(iterator.size() == 2);
+    for (const auto& neighbor : iterator) {
+        CATCH_REQUIRE(
+            neighbor.distance() ==
+            index->get_distance(neighbor.id(), std::span<const float>(query))
+        );
+    }
+}
+
+CATCH_TEST_CASE(
+    "Concurrent deleters and cleaners count each removal once", "[concurrent][slot_epoch]"
+) {
+    std::vector<size_t> ids(32);
+    std::iota(ids.begin(), ids.end(), 100);
+    auto index = build_index(random_vectors(ids.size(), kDim, 7), kDim, ids, 1);
+    std::barrier start{2};
+    std::array<size_t, 2> deletions{}, cleaned{};
+    std::array<svs::index::vamana::DeleteResponse, 2> responses;
+    auto remove = [&](size_t worker) {
+        start.arrive_and_wait();
+        deletions[worker] = index->delete_entries(ids, &responses[worker]);
+        start.arrive_and_wait();
+        cleaned[worker] = index->consolidate(ids);
+    };
+    std::thread peer{remove, 1};
+    remove(0);
+    peer.join();
+    CATCH_REQUIRE(index->size() == 0);
+    CATCH_REQUIRE(deletions[0] + deletions[1] == ids.size());
+    CATCH_REQUIRE(cleaned[0] + cleaned[1] == ids.size());
+    std::vector<size_t> slots;
+    for (size_t i = 0; i < responses.size(); ++i) {
+        const auto& entries = responses[i].internal_ids;
+        CATCH_REQUIRE(entries.size() == deletions[i]);
+        slots.insert(slots.end(), entries.begin(), entries.end());
+    }
+    std::sort(slots.begin(), slots.end());
+    CATCH_REQUIRE(std::adjacent_find(slots.begin(), slots.end()) == slots.end());
 }
