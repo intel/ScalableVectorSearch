@@ -711,8 +711,10 @@ class MutableVamanaIndex {
     // already holding the lock: `std::shared_mutex` is non-recursive, so reacquiring it
     // can deadlock.
     //
-    // Internal-to-external reads take no lock: `ConcurrentIDTranslator` allows them against
-    // one writer, and every writer holds the exclusive lock.
+    // A single internal-to-external read takes no lock: `ConcurrentIDTranslator` allows it
+    // against one writer, and every writer holds the exclusive lock. A batch that must not
+    // give one label to two entries (a result row) still holds the shared lock: a remap
+    // between two unlocked reads can move a label from one entry to the other.
 
     ///
     /// @brief Get the internal ID mapped to be `e`.
@@ -848,6 +850,8 @@ class MutableVamanaIndex {
     template <class Dims, class Base>
         requires(std::tuple_size_v<Dims> == 2)
     void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
+        // One translator state for all rows, so that no row gets the same label twice.
+        std::shared_lock lock{*translator_mutex_};
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{getsize<0>(ids)},
