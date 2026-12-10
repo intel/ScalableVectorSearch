@@ -314,7 +314,11 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
     ) override {
         bool completed = true;
         this->dispatch_queries(queries, [&](const auto& view) {
-            completed = impl().search(results, view, search_parameters, cancel, filter);
+            completed = lib::with_predicate(cancel, [&](const auto& maybe_cancel) {
+                return impl().search(
+                    results, view, search_parameters, maybe_cancel, filter
+                );
+            });
         });
         return completed;
     }
@@ -330,20 +334,23 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
     ) override {
         bool completed = true;
         this->dispatch_queries(queries, [&](const auto& view) {
-            // An empty filter stands for no filter: the search then calls none.
-            completed =
-                filter ? impl().range_search(
-                             results,
-                             view,
-                             radius,
-                             max_results,
-                             search_parameters,
-                             cancel,
-                             filter
-                         )
-                       : impl().range_search(
-                             results, view, radius, max_results, search_parameters, cancel
-                         );
+            completed = lib::with_predicate(cancel, [&](const auto& maybe_cancel) {
+                // An empty filter stands for no filter: the search then calls none.
+                if (filter) {
+                    return impl().range_search(
+                        results,
+                        view,
+                        radius,
+                        max_results,
+                        search_parameters,
+                        maybe_cancel,
+                        filter
+                    );
+                }
+                return impl().range_search(
+                    results, view, radius, max_results, search_parameters, maybe_cancel
+                );
+            });
         });
         return completed;
     }

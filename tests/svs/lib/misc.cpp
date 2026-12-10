@@ -248,4 +248,27 @@ CATCH_TEST_CASE("Misc", "[core][misc]") {
         CATCH_REQUIRE(svs::lib::bitmask(uint8_t{0}, uint8_t{3}) == 0x0f);
         CATCH_REQUIRE(svs::lib::bitmask(uint8_t{4}, uint8_t{7}) == 0xf0);
     }
+
+    CATCH_SECTION("With Predicate") {
+        // Returns whether `f` was given the predicate that compiles away.
+        auto static_false = [](const svs::lib::DefaultPredicate& predicate) {
+            return svs::lib::with_predicate(predicate, []<typename P>(const P&) {
+                return std::is_same_v<P, svs::lib::ReturnsFalseType>;
+            });
+        };
+        CATCH_REQUIRE(static_false(svs::lib::DefaultPredicate{}));
+        CATCH_REQUIRE(static_false(svs::lib::ReturnsFalseType{}));
+        CATCH_REQUIRE(static_false(svs::lib::Returns(svs::lib::Const<false>())));
+        CATCH_REQUIRE(!static_false(svs::lib::ReturnsTrueType{}));
+        CATCH_REQUIRE(!static_false([]() { return false; }));
+
+        // Any other predicate is passed on and called as it is.
+        size_t calls = 0;
+        auto counted = svs::lib::DefaultPredicate{[&calls]() {
+            ++calls;
+            return true;
+        }};
+        CATCH_REQUIRE(svs::lib::with_predicate(counted, [](const auto& p) { return p(); }));
+        CATCH_REQUIRE(calls == 1);
+    }
 }

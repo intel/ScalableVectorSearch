@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <memory>
 #include <span>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "svs/lib/datatype.h"
@@ -448,6 +450,21 @@ template <std::integral T> constexpr T bitmask(T lo, T hi) {
 /////
 
 using DefaultPredicate = std::function<bool()>;
+
+///
+/// @brief Call ``f`` with ``predicate``, or with ``ReturnsFalseType{}`` if ``predicate`` is
+/// empty or holds a ``ReturnsFalseType``.
+///
+/// Lets a caller holding a type-erased predicate reach the instantiation of a search that
+/// compiles the checks of the predicate away when it can never be ``true``.
+///
+template <typename F>
+decltype(auto) with_predicate(const DefaultPredicate& predicate, F&& f) {
+    if (!predicate || predicate.target<ReturnsFalseType>() != nullptr) {
+        return std::forward<F>(f)(ReturnsFalseType{});
+    }
+    return std::forward<F>(f)(predicate);
+}
 
 ///
 /// Returns true if at least one element of the span is NaN.
