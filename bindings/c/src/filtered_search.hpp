@@ -301,32 +301,28 @@ svs_error_code_t filtered_range_search(
     // 10,000 vectors, and enough to tell a hit rate to a few percent.
     const size_t MAX_SAMPLE_SIZE = 1000;
 
-    // The search window sets the search effort and `max_results` the number of results:
-    // the buffer capacity of `params` is not used. The buffer cannot hold fewer
-    // candidates than the search window, so shorter rows are cut after the search.
-    const auto window = params.buffer_config_.get_search_window_size();
-    params.buffer_config_ = svs::index::vamana::SearchBufferConfig{
-        window,
-        max_results == 0 ? svs::index::vamana::no_result_limit
-                         : std::max(max_results, window)};
+    // The search window of `params` sets the search effort and `max_results` the number
+    // of results.
+    const size_t limit =
+        max_results == 0 ? svs::index::vamana::no_result_limit : max_results;
 
     // Empty rows, for a search that does not start.
     auto neighbors = svs::RangeQueryResult<size_t>(queries.size());
 
     // Checked after the arguments are validated, so an invalid call reports its own error.
     if (cancel()) {
-        results.assign(neighbors, svs::index::vamana::no_result_limit);
+        results.assign(neighbors);
         return SVS_OK;
     }
 
     auto status = SVS_OK;
     const float filter_rate = id_filter == nullptr ? 0.0f : id_filter->filter_rate();
     if (id_filter == nullptr) {
-        index.range_search(neighbors, queries, radius, params, cancel);
+        index.range_search(neighbors, queries, radius, limit, params, cancel);
     } else if (filter_rate <= 0.0f) {
         // Without an estimate there is no hit rate to enforce.
         index.range_search(
-            neighbors, queries, radius, params, cancel, std::cref(*id_filter)
+            neighbors, queries, radius, limit, params, cancel, std::cref(*id_filter)
         );
     } else {
         // Before the search, the hit rate is checked on a sample of
@@ -355,7 +351,13 @@ svs_error_code_t filtered_range_search(
             const auto hit_rate = svs::HitRateFilter{
                 *id_filter, filter_rate, num_concurrent_queries * min_checks, cancel};
             index.range_search(
-                neighbors, queries, radius, params, hit_rate.stop(), hit_rate.filter()
+                neighbors,
+                queries,
+                radius,
+                limit,
+                params,
+                hit_rate.stop(),
+                hit_rate.filter()
             );
             if (hit_rate.stopped_by_hit_rate()) {
                 status = SVS_ERROR_FILTER_TOO_STRICT;
@@ -363,9 +365,7 @@ svs_error_code_t filtered_range_search(
         }
     }
 
-    results.assign(
-        neighbors, max_results == 0 ? svs::index::vamana::no_result_limit : max_results
-    );
+    results.assign(neighbors);
     return status;
 }
 

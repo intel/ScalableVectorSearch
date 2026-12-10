@@ -1163,11 +1163,13 @@ class MutableVamanaIndex {
         RangeQueryResult<size_t>& results,
         const Queries& queries,
         float radius,
+        size_t max_results,
         const search_parameters_type& sp,
         const Cancel& cancel = Cancel{},
         const Filter& filter = AcceptAll{}
     ) {
-        check_range_search_config(sp.buffer_config_);
+        const size_t search_window_size = sp.buffer_config_.get_search_window_size();
+        check_range_search_config(search_window_size, max_results);
         auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
         std::atomic<bool> completed{true};
         // Internal IDs must retain their meaning until translation has completed.
@@ -1177,7 +1179,8 @@ class MutableVamanaIndex {
             threads::StaticPartition{queries.size()},
             [&](const auto is, uint64_t SVS_UNUSED(tid)) {
                 auto buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
-                    sp.buffer_config_,
+                    search_window_size,
+                    max_results,
                     radius,
                     distance::comparator(distance_),
                     sp.search_buffer_visited_set_};

@@ -717,19 +717,19 @@ class VamanaIndex {
     ///     strictly closer to the query than ``radius`` under the distance of the index:
     ///     a smaller distance for L2, a larger similarity for inner product and cosine
     ///     similarity.
+    /// @param max_results The most neighbors returned for a query, the nearest ones
+    ///     found: ``no_result_limit`` returns all of those found. It must be at least 1.
     /// @param search_parameters search parameters to use for the search.
     ///     The search window is the number of candidates the search visits before the
     ///     radius may end it, as in ``search``: the search then goes on for as long as
     ///     unvisited candidates lie within the radius. It must be at least 1.
-    ///     The total buffer capacity limits the neighbors returned for a query to the
-    ///     nearest ones: ``no_result_limit`` returns all of those found.
+    ///     The total buffer capacity is not used.
     /// @param cancel A predicate to end the search early. See ``search``.
     /// @param filter Predicate over ids. Only the neighbors it accepts are returned.
     ///
     /// @returns ``false`` if ``cancel`` ended the search of any query early, and ``true``
     ///     otherwise. Such a query keeps the neighbors found so far, so a query starting
-    ///     while ``cancel`` holds has none. Reaching the limit of the total buffer
-    ///     capacity is not ending early.
+    ///     while ``cancel`` holds has none. Reaching ``max_results`` is not ending early.
     ///
     /// The results are approximate, as those of ``search``: a larger search window finds
     /// more of the neighbors within the radius.
@@ -742,11 +742,14 @@ class VamanaIndex {
         RangeQueryResult<size_t>& results,
         const Queries& queries,
         float radius,
+        size_t max_results,
         const search_parameters_type& search_parameters,
         const Cancel& cancel = Cancel{},
         const Filter& filter = AcceptAll{}
     ) {
-        check_range_search_config(search_parameters.buffer_config_);
+        const size_t search_window_size =
+            search_parameters.buffer_config_.get_search_window_size();
+        check_range_search_config(search_window_size, max_results);
         auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
         std::atomic<bool> completed{true};
         threads::parallel_for(
@@ -754,7 +757,8 @@ class VamanaIndex {
             threads::StaticPartition{queries.size()},
             [&](const auto is, uint64_t SVS_UNUSED(tid)) {
                 auto search_buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
-                    search_parameters.buffer_config_,
+                    search_window_size,
+                    max_results,
                     radius,
                     distance::comparator(distance_),
                     search_parameters.search_buffer_visited_set_};

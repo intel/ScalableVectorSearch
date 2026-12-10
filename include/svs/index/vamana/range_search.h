@@ -31,16 +31,22 @@
 
 namespace svs::index::vamana {
 
-/// @brief The total buffer capacity asking a range search for every neighbor within the
-/// radius, however many there are.
+/// @brief The result limit asking a range search for every neighbor within the radius,
+/// however many there are.
 // The buffer computes with capacities as signed numbers.
 inline constexpr size_t no_result_limit =
     static_cast<size_t>(std::numeric_limits<int64_t>::max());
 
-/// @brief Throw ``ANNException`` if ``config`` cannot be used for a range search.
-inline void check_range_search_config(const SearchBufferConfig& config) {
-    if (config.get_search_window_size() == 0) {
+/// @brief Throw ``ANNException`` if a range search cannot run with a search window of
+/// ``search_window_size`` and at most ``max_results`` results per query.
+inline void check_range_search_config(size_t search_window_size, size_t max_results) {
+    if (search_window_size == 0) {
         throw ANNEXCEPTION("A range search needs a search window of at least 1.");
+    }
+    if (max_results == 0) {
+        throw ANNEXCEPTION(
+            "A range search needs a result limit of at least 1: no_result_limit sets none."
+        );
     }
 }
 
@@ -52,9 +58,10 @@ inline void check_range_search_config(const SearchBufferConfig& config) {
 /// radius: ``compare(distance, radius)``.
 ///
 /// The search window sets the least effort of the search, as in a nearest neighbors
-/// search, and the total capacity the most valid candidates kept: ``no_result_limit``
-/// keeps all of those within the radius. Candidates outside of the radius are only kept
-/// as far as the search window needs them.
+/// search, and the result limit the most results: ``no_result_limit`` returns all of
+/// those within the radius. The buffer keeps as many valid candidates as the larger of
+/// the two. Candidates outside of the radius are only kept as far as the search window
+/// needs them.
 ///
 /// A dataset that searches on approximate distances and corrects them afterwards may
 /// search with a radius of its own, see ``set_search_radius()``, and with a larger
@@ -68,28 +75,31 @@ class RangeBuffer : public MutableBuffer<Idx, Cmp> {
   public:
     using const_reference = typename base_type::const_reference;
 
-    /// @param config The search window and the limit of valid candidates kept. A total
-    ///     capacity of ``no_result_limit`` or more sets no limit.
+    /// @param search_window_size The number of candidates the search visits before the
+    ///     radius may end it.
+    /// @param result_limit The most results ``append_results()`` gives. A limit of
+    ///     ``no_result_limit`` or more sets none.
     /// @param radius The radius of the search.
     /// @param compare Returns ``true`` if its first argument is the closer distance.
     /// @param enable_visited Whether to track the visited candidates in a set.
     ///
-    /// Throws ``ANNException`` if the search window is zero.
+    /// Throws ``ANNException`` if the search window or the result limit is zero.
     RangeBuffer(
-        SearchBufferConfig config,
+        size_t search_window_size,
+        size_t result_limit,
         float radius,
         Cmp compare = Cmp{},
         bool enable_visited = false
     )
         // Allocate for the search window only: the capacity may have no limit.
-        : base_type{config.get_search_window_size(), std::move(compare), enable_visited}
+        : base_type{search_window_size, std::move(compare), enable_visited}
         , radius_{radius}
         , search_radius_{radius}
-        , result_limit_{std::min(config.get_total_capacity(), no_result_limit)} {
-        check_range_search_config(config);
+        , result_limit_{std::min(result_limit, no_result_limit)} {
+        check_range_search_config(search_window_size, result_limit);
+        // The search window needs its candidates even when fewer are returned.
         base_type::change_maxsize(SearchBufferConfig{
-            config.get_search_window_size(),
-            std::min(config.get_total_capacity(), no_result_limit)});
+            search_window_size, std::max(search_window_size, result_limit_)});
     }
 
     /// @brief Return the radius of the results.

@@ -122,12 +122,12 @@ class SearchResults {
         r_.total_results = pos;
     }
 
-    // Writes the rows of a range search, each cut to its first `max_row_size` neighbors.
-    void assign(const svs::RangeQueryResult<size_t>& results, size_t max_row_size) {
+    // Writes the rows of a range search.
+    void assign(const svs::RangeQueryResult<size_t>& results) {
         const size_t num_queries = results.n_queries();
         std::vector<size_t> counts(num_queries);
         for (size_t q = 0; q < num_queries; ++q) {
-            counts[q] = std::min(results.n_neighbors(q), max_row_size);
+            counts[q] = results.n_neighbors(q);
         }
         reserve(counts);
 

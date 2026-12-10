@@ -795,12 +795,19 @@ CATCH_TEMPLATE_TEST_CASE(
         );
         auto search = [&](float radius,
                           SearchBufferConfig buffer_config,
+                          size_t max_results,
                           const auto& cancel,
                           const auto& filter) {
             search_parameters.buffer_config_ = buffer_config;
             auto results = RangeResults{};
             const bool completed = index.range_search(
-                results, queries.cview(), radius, search_parameters, cancel, filter
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
             );
             return std::make_pair(std::move(results), completed);
         };
@@ -808,7 +815,8 @@ CATCH_TEMPLATE_TEST_CASE(
 
         const auto never = svs::lib::ReturnsFalseType{};
         const auto unfiltered = svs::index::vamana::AcceptAll{};
-        const auto unlimited = SearchBufferConfig{100, svs::index::vamana::no_result_limit};
+        const auto window_only = SearchBufferConfig{100};
+        const size_t unlimited = svs::index::vamana::no_result_limit;
 
         // A relabeled entry is returned with its current label.
         const size_t old_id = ids[43];
@@ -817,7 +825,7 @@ CATCH_TEMPLATE_TEST_CASE(
         reference.relabel(old_id, new_id);
         const float full_radius = reference.full_radius();
         const auto either = [=](size_t id) { return id == new_id || id == old_id; };
-        auto results = search(full_radius, unlimited, never, either).first;
+        auto results = search(full_radius, window_only, unlimited, never, either).first;
         CATCH_REQUIRE(reference.check_range(results, full_radius, either) == 1.0);
 
         // Deleted entries are never returned, before or after consolidation.
@@ -828,13 +836,13 @@ CATCH_TEMPLATE_TEST_CASE(
         index.delete_entries(deleted);
         reference.erase(deleted);
         const float radius = reference.radius_for(200);
-        results = search(radius, unlimited, never, unfiltered).first;
+        results = search(radius, window_only, unlimited, never, unfiltered).first;
         CATCH_REQUIRE(
             reference.check_range(results, radius, unfiltered) > reference.min_range_recall
         );
         // Consolidation costs recall, so only require well-formed rows.
         index.consolidate();
-        results = search(radius, unlimited, never, unfiltered).first;
+        results = search(radius, window_only, unlimited, never, unfiltered).first;
         reference.check_range(results, radius, unfiltered);
     }
 
@@ -844,12 +852,19 @@ CATCH_TEMPLATE_TEST_CASE(
         );
         auto search = [&](float radius,
                           SearchBufferConfig buffer_config,
+                          size_t max_results,
                           const svs::lib::DefaultPredicate& cancel,
                           const std::function<bool(size_t)>& filter) {
             search_parameters.buffer_config_ = buffer_config;
             auto results = RangeResults{};
             const bool completed = index.range_search(
-                results, queries.cview(), radius, search_parameters, cancel, filter
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
             );
             return std::make_pair(std::move(results), completed);
         };

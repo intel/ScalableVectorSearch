@@ -124,6 +124,7 @@ class VamanaInterface {
         RangeQueryResult<size_t>& results,
         AnonymousArray<2> queries,
         float radius,
+        size_t max_results,
         const index::vamana::VamanaSearchParameters& search_parameters,
         const lib::DefaultPredicate& cancel,
         const std::function<bool(size_t)>& filter
@@ -322,6 +323,7 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
         RangeQueryResult<size_t>& results,
         AnonymousArray<2> queries,
         float radius,
+        size_t max_results,
         const index::vamana::VamanaSearchParameters& search_parameters,
         const lib::DefaultPredicate& cancel,
         const std::function<bool(size_t)>& filter
@@ -330,11 +332,18 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
         this->dispatch_queries(queries, [&](const auto& view) {
             // An empty filter stands for no filter: the search then calls none.
             completed =
-                filter
-                    ? impl().range_search(
-                          results, view, radius, search_parameters, cancel, filter
-                      )
-                    : impl().range_search(results, view, radius, search_parameters, cancel);
+                filter ? impl().range_search(
+                             results,
+                             view,
+                             radius,
+                             max_results,
+                             search_parameters,
+                             cancel,
+                             filter
+                         )
+                       : impl().range_search(
+                             results, view, radius, max_results, search_parameters, cancel
+                         );
         });
         return completed;
     }
@@ -870,10 +879,11 @@ class Vamana : public manager::IndexManager<VamanaInterface> {
     /// @param queries The queries.
     /// @param radius The bound of the search: an upper bound on the distance for L2, a
     ///     lower bound on the similarity for inner product and cosine similarity.
+    /// @param max_results The most neighbors returned for a query, the nearest ones
+    ///     found: ``svs::index::vamana::no_result_limit`` returns all of those found.
+    ///     Reaching it is not ending early.
     /// @param search_parameters The search window is the number of candidates the search
-    ///     visits before the radius may end it. The total buffer capacity limits the
-    ///     neighbors returned for a query to the nearest ones:
-    ///     ``svs::index::vamana::no_result_limit`` returns all of those found.
+    ///     visits before the radius may end it. The total buffer capacity is not used.
     /// @param cancel Predicate invoked before each query and before each graph hop of a
     ///     query. Returning ``true`` ends the search of that query early, keeping the
     ///     neighbors found so far. It must be thread-safe.
@@ -887,12 +897,19 @@ class Vamana : public manager::IndexManager<VamanaInterface> {
         RangeQueryResult<size_t>& results,
         data::ConstSimpleDataView<QueryType> queries,
         float radius,
+        size_t max_results,
         const VamanaSearchParameters& search_parameters,
         const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{},
         const std::function<bool(size_t)>& filter = {}
     ) {
         return impl_->range_search(
-            results, AnonymousArray<2>(queries), radius, search_parameters, cancel, filter
+            results,
+            AnonymousArray<2>(queries),
+            radius,
+            max_results,
+            search_parameters,
+            cancel,
+            filter
         );
     }
 
