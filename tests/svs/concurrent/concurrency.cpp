@@ -195,8 +195,7 @@ void add_batch(
 }
 
 // With no writer running, R(n) must hold exactly the in-neighbors of n, repeats included.
-void check_exact_reverse_edges(const ConcurrentIndex& index) {
-    const auto& graph = index.view_graph();
+void check_exact_reverse_edges(const ConcurrentGraph& graph) {
     const auto* reverse_edges = graph.reverse_edges();
     CATCH_REQUIRE(reverse_edges != nullptr);
 
@@ -502,6 +501,29 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(recall > 0.85);
 }
 
+CATCH_TEST_CASE(
+    "Rejected graph replacements keep reverse edges exact", "[concurrent][graphs]"
+) {
+    ConcurrentGraph graph(6, 4);
+    graph.enable_reverse_edges();
+    const std::vector<Idx> original{1, 2};
+    const std::vector<Idx> proposed{2, 3, 4, 5};
+    graph.replace_node(0, original);
+    const auto eligible = [](Idx dst) { return dst != 4; };
+    auto lock = graph.lock_node(0);
+
+    CATCH_REQUIRE_FALSE(graph.try_replace_node(0, proposed, lock, eligible));
+    auto row = graph.get_node(0);
+    CATCH_REQUIRE(std::equal(row.begin(), row.end(), original.begin(), original.end()));
+    check_exact_reverse_edges(graph);
+
+    graph.replace_node(0, proposed, lock, eligible);
+    const std::vector<Idx> kept{2, 3, 5};
+    row = graph.get_node(0);
+    CATCH_REQUIRE(std::equal(row.begin(), row.end(), kept.begin(), kept.end()));
+    check_exact_reverse_edges(graph);
+}
+
 // Inserts, deletes, and repairs run at once. Two threads repair the same slots, so
 // repairs of one slot overlap. The reverse lists must match the forward rows once they
 // finish, and again after partial and full compaction.
@@ -517,7 +539,7 @@ CATCH_TEST_CASE(
         base.begin(), base.begin() + static_cast<long>(kInitialPoints * kDim)
     );
     auto index = build_index(initial_slice, kDim, initial_ids, kBuildThreads);
-    check_exact_reverse_edges(*index);
+    check_exact_reverse_edges(index->view_graph());
 
     std::atomic<size_t> writers_running{0};
     std::atomic<size_t> exceptions{0};
@@ -584,7 +606,7 @@ CATCH_TEST_CASE(
         t.join();
     }
     CATCH_REQUIRE(exceptions.load() == 0);
-    check_exact_reverse_edges(*index);
+    check_exact_reverse_edges(index->view_graph());
 
     // Partial compaction fills only the listed holes.
     std::vector<size_t> to_delete;
@@ -594,10 +616,10 @@ CATCH_TEST_CASE(
     auto response = svs::index::vamana::DeleteResponse{};
     index->delete_entries(to_delete, &response);
     index->compact(response.internal_ids);
-    check_exact_reverse_edges(*index);
+    check_exact_reverse_edges(index->view_graph());
 
     index->compact();
-    check_exact_reverse_edges(*index);
+    check_exact_reverse_edges(index->view_graph());
 }
 
 // The batch iterator holds a cursor across calls. This checks it works at all, and that it

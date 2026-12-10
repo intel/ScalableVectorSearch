@@ -27,6 +27,7 @@
 #include "svs/lib/concurrency/seqlock.h"
 #include "svs/lib/misc.h"
 #include "svs/lib/saveload.h"
+#include "svs/lib/scopeguard.h"
 #include "svs/lib/segmented_vector.h"
 #include "svs/lib/threads.h"
 
@@ -273,6 +274,20 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         replace_node_locked(i, new_neighbors, eligible);
     }
 
+    /// Attempt to publish `new_neighbors` for `i` under its source `lock`. If `eligible`
+    /// rejects a new neighbor after its reverse edge is recorded, return false with the
+    /// original forward and reverse edges intact so consolidation can retry the walk.
+    template <typename Eligible>
+    [[nodiscard]] bool try_replace_node(
+        Idx i,
+        std::span<const Idx> new_neighbors,
+        [[maybe_unused]] const std::unique_lock<SpinLock>& lock,
+        const Eligible& eligible
+    ) {
+        assert(lock.owns_lock() && lock.mutex() == &node_locks_[i]);
+        return replace_node_locked(i, new_neighbors, eligible, OnRejection::KeepOriginal);
+    }
+
     ///
     /// @brief Add an edge from vertex ``src`` to vertex ``dst``.
     ///
@@ -510,9 +525,19 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         replace_node_locked(i, new_neighbors);
     }
 
+    // If a proposed neigbore was deleted during publication:
+    // 1. Insertion simply drop it.
+    // 2. Consolidation have to keep it and retry,
+    //    overwise the only navaigation node to a graph region may be lost
+    enum class OnRejection { KeepEligible, KeepOriginal };
+
     template <typename Span, typename Eligible = lib::ReturnsTrueType>
-    void
-    replace_node_locked(Idx i, const Span& new_neighbors, const Eligible& eligible = {}) {
+    bool replace_node_locked(
+        Idx i,
+        const Span& new_neighbors,
+        const Eligible& eligible = {},
+        OnRejection on_rejection = OnRejection::KeepEligible
+    ) {
         std::span<Idx> raw_data = data_.get_datum(i);
 
         // Clamp the number of elements to copy to the maximum out degree to correctly
@@ -554,6 +579,18 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                 return false;
             };
 
+            // Until publication, only the new reverse entries are provisional. Undo them
+            // if eligibility or allocation prevents this replacement from completing.
+            Idx recorded_end = 0;
+            auto rollback = lib::make_dismissable_scope_guard([&]() noexcept {
+                for (Idx k = 0; k < recorded_end; ++k) {
+                    Idx dst = new_neighbors[k];
+                    if (!in_old(dst)) {
+                        reverse_edges_->remove(i, dst);
+                    }
+                }
+            });
+
             bool rejected = false;
             for (Idx k = 0; k < elements_to_copy; ++k) {
                 Idx dst = new_neighbors[k];
@@ -561,21 +598,19 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                     continue;
 
                 reverse_edges_->record(i, dst);
+                recorded_end = k + 1;
                 // The check must come after record(): see replace_node().
-                rejected = rejected || !eligible(dst);
-            }
-
-            for (Idx j = 0; j < old_size; ++j) {
-                Idx dst = relaxed_load(raw_data[1 + j]);
-                if (!in_new(dst)) {
-                    reverse_edges_->remove(i, dst);
+                if (!rejected && !eligible(dst)) {
+                    if (on_rejection == OnRejection::KeepOriginal) {
+                        return false;
+                    }
+                    rejected = true;
                 }
             }
 
+            std::vector<Idx> kept{};
             if (rejected) {
-                // Rare race: publish the list without the rejected new neighbors, whose
-                // reverse edges were recorded above.
-                std::vector<Idx> kept{};
+                kept.reserve(elements_to_copy);
                 for (Idx k = 0; k < elements_to_copy; ++k) {
                     Idx dst = new_neighbors[k];
                     if (in_old(dst) || eligible(dst)) {
@@ -584,12 +619,23 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                         reverse_edges_->remove(i, dst);
                     }
                 }
+            }
+            rollback.dismiss();
+
+            for (Idx j = 0; j < old_size; ++j) {
+                Idx dst = relaxed_load(raw_data[1 + j]);
+                if (!in_new(dst)) {
+                    reverse_edges_->remove(i, dst);
+                }
+            }
+            if (rejected) {
                 publish(kept, lib::narrow_cast<Idx>(kept.size()));
-                return;
+                return true;
             }
         }
 
         publish(new_neighbors, elements_to_copy);
+        return true;
     }
 
     // Recover the graph's base allocator instance for the reverse-edge index, unwrapping
