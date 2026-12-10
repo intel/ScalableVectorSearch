@@ -830,7 +830,9 @@ class MutableVamanaIndex {
     ///
     /// @brief Translate in-place a collection of internal IDs to external IDs.
     ///
-    /// @param ids The ``DenseArray`` of internal IDs to modify.
+    /// @param ids The internal IDs to modify.
+    ///
+    /// @returns The number of entries left without a translation.
     ///
     /// Modifies each entry in `ids` in place, assumes that entry is an internal ID and
     /// remaps it to its external ID.
@@ -843,31 +845,34 @@ class MutableVamanaIndex {
     /// (1) This is definitely not safe to call multiple times on the same array for obvious
     ///     reasons.
     ///
-    /// (2) An entry without a translation becomes `no_external_id`; callers skip it.
+    /// (2) An entry without a translation becomes `no_external_id`; callers skip it. An
+    ///     entry that is `no_external_id` already is left as it is and not counted.
     ///
     /// (3) Exclude compaction from the production of these internal IDs through this call.
     ///
-    template <class Dims, class Base>
-        requires(std::tuple_size_v<Dims> == 2)
-    void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
+    size_t translate_to_external(std::span<size_t> ids) {
         // One translator state for all rows, so that no row gets the same label twice.
         std::shared_lock lock{*translator_mutex_};
+        std::atomic<size_t> untranslated{0};
         threads::parallel_for(
             threadpool_,
-            threads::StaticPartition{getsize<0>(ids)},
+            threads::StaticPartition{ids.size()},
             [&](const auto is, uint64_t /*tid*/) {
+                size_t count = 0;
                 for (auto i : is) {
-                    for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker padding a short row.
-                        if (ids.at(i, j) == no_external_id) {
-                            continue;
-                        }
-                        auto internal = lib::narrow_cast<Idx>(ids.at(i, j));
-                        ids.at(i, j) = unsafe_translate_internal_id(internal);
+                    // Skip the invalid-neighbor marker padding a short row.
+                    if (ids[i] == no_external_id) {
+                        continue;
+                    }
+                    ids[i] = unsafe_translate_internal_id(lib::narrow_cast<Idx>(ids[i]));
+                    if (ids[i] == no_external_id) {
+                        ++count;
                     }
                 }
+                untranslated.fetch_add(count, std::memory_order_relaxed);
             }
         );
+        return untranslated.load(std::memory_order_relaxed);
     }
 
     ///
@@ -965,6 +970,34 @@ class MutableVamanaIndex {
     /// translator; internal->external translation does not need it.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_for_translation() const {
         return std::shared_lock<std::shared_mutex>(*translator_mutex_);
+    }
+
+    // A concurrent remap may have changed what the filter says about a result: ask again,
+    // set the IDs it now rejects to `no_external_id` and return how many there were.
+    // Outside of the translation lock, so that a slow filter cannot stall writers.
+    template <typename Filter>
+    size_t reject_filtered(std::span<size_t> ids, const Filter& filter) {
+        if constexpr (std::is_same_v<Filter, AcceptAll>) {
+            return 0;
+        } else {
+            std::atomic<size_t> rejected{0};
+            threads::parallel_for(
+                threadpool_,
+                threads::StaticPartition{ids.size()},
+                [&](const auto is, uint64_t SVS_UNUSED(tid)) {
+                    FilterScope scope{this};
+                    size_t count = 0;
+                    for (auto i : is) {
+                        if (ids[i] != no_external_id && !filter(ids[i])) {
+                            ids[i] = no_external_id;
+                            ++count;
+                        }
+                    }
+                    rejected.fetch_add(count, std::memory_order_relaxed);
+                }
+            );
+            return rejected.load(std::memory_order_relaxed);
+        }
     }
 
     template <typename Builder>
@@ -1081,25 +1114,17 @@ class MutableVamanaIndex {
         // Perform one more pass to convert these to external ids.
         // This also runs when the search was cancelled so that the partial results are
         // external; slots holding the invalid-neighbor marker are left untouched.
-        translate_to_external(results.indices());
-
-        if constexpr (!std::is_same_v<Filter, AcceptAll>) {
-            // A concurrent remap may have changed the answer: re-check the final ids.
-            constexpr auto sentinel =
-                type_traits::sentinel_v<Neighbor<I>, distance::compare_t<Dist>>;
-            for (size_t i = 0; i < results.n_queries(); ++i) {
-                for (size_t j = 0; j < results.n_neighbors(); ++j) {
-                    auto id = results.index(i, j);
-                    if (id != sentinel.id()) {
-                        FilterScope scope{this};
-                        if (!filter(id)) {
-                            results.index(i, j) = sentinel.id();
-                        }
-                    }
-                    // Also covers ids a concurrent erase left without a translation.
-                    if (results.index(i, j) == sentinel.id()) {
-                        results.distance(i, j) = sentinel.distance();
-                    }
+        auto ids = std::span<size_t>{results.indices().begin(), results.indices().size()};
+        size_t dropped = translate_to_external(ids);
+        dropped += reject_filtered(ids, filter);
+        if (dropped != 0) {
+            // A dropped neighbor must read as the invalid-neighbor marker padding a row.
+            constexpr auto sentinel_distance =
+                type_traits::sentinel_v<Neighbor<I>, distance::compare_t<Dist>>.distance();
+            auto* distances = results.distances().begin();
+            for (size_t i = 0, imax = ids.size(); i < imax; ++i) {
+                if (ids[i] == no_external_id) {
+                    distances[i] = sentinel_distance;
                 }
             }
         }
@@ -1129,7 +1154,7 @@ class MutableVamanaIndex {
 
         // After the search procedure, the indices in `results` are internal.
         // Perform one more pass to convert these to external ids.
-        translate_to_external(result.indices());
+        translate_to_external({result.indices().begin(), result.indices().size()});
     }
 
     ///
