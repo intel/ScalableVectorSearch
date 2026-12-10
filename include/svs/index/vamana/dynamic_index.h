@@ -673,7 +673,7 @@ class MutableVamanaIndex {
     ///
     /// @brief Translate in-place a collection of internal IDs to external IDs.
     ///
-    /// @param ids The ``DenseArray`` of internal IDs to modify.
+    /// @param ids The internal IDs to modify.
     ///
     /// Modifies each entry in `ids` in place, assumes that entry is an internal ID and
     /// remaps it to its external ID.
@@ -689,25 +689,20 @@ class MutableVamanaIndex {
     /// (2) All entries in `ids` should have valid translations. Otherwise, this function's
     ///     behavior is undefined.
     ///
-    template <class Dims, class Base>
-        requires(std::tuple_size_v<Dims> == 2)
-    void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
+    void translate_to_external(std::span<size_t> ids) {
         // N.B.: lib::narrow_cast should be valid because the origin of the IDs is internal.
         constexpr size_t invalid_id =
             type_traits::sentinel_v<Neighbor<size_t>, std::less<>>.id();
         threads::parallel_for(
             threadpool_,
-            threads::StaticPartition{getsize<0>(ids)},
+            threads::StaticPartition{ids.size()},
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
-                    for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker padding a short row.
-                        if (ids.at(i, j) == invalid_id) {
-                            continue;
-                        }
-                        auto internal = lib::narrow_cast<Idx>(ids.at(i, j));
-                        ids.at(i, j) = translate_internal_id(internal);
+                    // Skip the invalid-neighbor marker padding a short row.
+                    if (ids[i] == invalid_id) {
+                        continue;
                     }
+                    ids[i] = translate_internal_id(lib::narrow_cast<Idx>(ids[i]));
                 }
             }
         );
@@ -854,7 +849,7 @@ class MutableVamanaIndex {
         // Perform one more pass to convert these to external ids.
         // This also runs when the search was cancelled so that the partial results are
         // external; slots holding the invalid-neighbor marker are left untouched.
-        translate_to_external(results.indices());
+        translate_to_external({results.indices().begin(), results.indices().size()});
     }
 
     ///
@@ -881,7 +876,7 @@ class MutableVamanaIndex {
 
         // After the search procedure, the indices in `results` are internal.
         // Perform one more pass to convert these to external ids.
-        translate_to_external(result.indices());
+        translate_to_external({result.indices().begin(), result.indices().size()});
     }
 
     ///
