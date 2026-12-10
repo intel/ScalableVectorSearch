@@ -191,19 +191,29 @@ class GraphConsolidator {
         }
     }
 
-    template <data::AccessorFor<Data> Accessor, typename SelfDistance, typename Deleted>
-    void filter_candidates(
+    template <
+        data::AccessorFor<Data> Accessor,
+        typename SelfDistance,
+        typename Deleted,
+        typename Eligible = lib::ReturnsTrueType>
+    bool filter_candidates(
         neighbor_vector_type& valid_candidates,
         const set_type& all_candidates,
         const datum_type& src_data,
         const Accessor& accessor,
         SelfDistance& distance,
-        const Deleted& is_deleted
+        const Deleted& is_deleted,
+        const Eligible& eligible = {}
     ) const {
         distance::maybe_fix_argument(distance, src_data);
         valid_candidates.clear();
         for (auto dst : all_candidates) {
             if (is_deleted(dst)) {
+                // The walk cannot collect a candidate that fails both predicates.
+                // If it was reclaimed since collection, retry through its retained list.
+                if (!eligible(dst)) {
+                    return false;
+                }
                 continue;
             }
 
@@ -213,6 +223,7 @@ class GraphConsolidator {
         }
 
         std::sort(valid_candidates.begin(), valid_candidates.end(), Compare{});
+        return true;
     }
 
     template <typename GlobalIds, typename Deleted, typename Eligible>
@@ -244,36 +255,44 @@ class GraphConsolidator {
                 continue;
             }
 
-            // Other nodes still use seqlock validation in populate_candidates().
-            populate_candidates(
-                all_candidates, walk, visited, src, neighbors, is_deleted, eligible
-            );
-            filter_candidates(
-                valid_candidates,
-                all_candidates,
-                accessor(data_, src),
-                accessor,
-                general_distance,
-                is_deleted
-            );
-
-            size_t new_candidate_size =
-                std::min(valid_candidates.size(), params_.max_candidate_pool_size);
-            valid_candidates.resize(new_candidate_size);
-            heuristic_prune_neighbors(
-                prune_strategy(distance_),
-                params_.prune_to,
-                params_.alpha,
-                data_,
-                accessor,
-                general_distance,
-                src,
-                lib::as_const_span(valid_candidates),
-                final_candidates
-            );
-            graph_.replace_node(
-                src, lib::as_const_span(final_candidates), node_lock, eligible
-            );
+            const auto& src_data = accessor(data_, src);
+            // A concurrent deletion can invalidate the neighbor that stopped the walk.
+            // Keep the old edges until the replacement can be published in full.
+            for (;;) {
+                populate_candidates(
+                    all_candidates, walk, visited, src, neighbors, is_deleted, eligible
+                );
+                if (!filter_candidates(
+                        valid_candidates,
+                        all_candidates,
+                        src_data,
+                        accessor,
+                        general_distance,
+                        is_deleted,
+                        eligible
+                    )) {
+                    continue;
+                }
+                valid_candidates.resize(
+                    std::min(valid_candidates.size(), params_.max_candidate_pool_size)
+                );
+                heuristic_prune_neighbors(
+                    prune_strategy(distance_),
+                    params_.prune_to,
+                    params_.alpha,
+                    data_,
+                    accessor,
+                    general_distance,
+                    src,
+                    lib::as_const_span(valid_candidates),
+                    final_candidates
+                );
+                if (graph_.try_replace_node(
+                        src, lib::as_const_span(final_candidates), node_lock, eligible
+                    )) {
+                    break;
+                }
+            }
         }
     }
 
