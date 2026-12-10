@@ -406,8 +406,9 @@ void check_cancelled_search(
 
 /// @brief The checks every range search must pass on an index nothing was deleted from.
 ///
-/// ``search(radius, buffer_config, cancel, filter)`` returns the results of a range search
-/// for the reference queries and whether it reports all of them as run to completion.
+/// ``search(radius, buffer_config, max_results, cancel, filter)`` returns the results of a
+/// range search for the reference queries and whether it reports all of them as run to
+/// completion.
 template <typename Distance, typename Search>
 void check_range_search(
     const FilteredSearchReference<Distance>& reference, const Search& search
@@ -418,7 +419,9 @@ void check_range_search(
     const auto unfiltered = svs::index::vamana::AcceptAll{};
     const size_t num_queries = reference.queries().size();
     const size_t window = 100;
-    const auto unlimited = SearchBufferConfig{window, svs::index::vamana::no_result_limit};
+    // A buffer capacity equal to the search window, which does not limit the results.
+    const auto window_only = SearchBufferConfig{window};
+    const size_t unlimited = svs::index::vamana::no_result_limit;
     // More neighbors than the search window holds, so the search has to go on past it.
     const float radius = reference.radius_for(2 * window);
     auto longest_row = [](const RangeResults& results) {
@@ -436,7 +439,7 @@ void check_range_search(
         return count;
     };
 
-    auto [results, completed] = search(radius, unlimited, never, unfiltered);
+    auto [results, completed] = search(radius, window_only, unlimited, never, unfiltered);
     CATCH_REQUIRE(
         reference.check_range(results, radius, unfiltered) > reference.min_range_recall
     );
@@ -446,31 +449,37 @@ void check_range_search(
     // The radius is exclusive: a neighbor at exactly the radius is not returned.
     CATCH_REQUIRE(results.n_neighbors(0) > 0);
     const float nearest = results.distance(0, 0);
-    std::tie(results, completed) = search(nearest, unlimited, never, unfiltered);
+    std::tie(results, completed) =
+        search(nearest, window_only, unlimited, never, unfiltered);
     reference.check_range(results, nearest, unfiltered);
     CATCH_REQUIRE(results.n_neighbors(0) == 0);
     CATCH_REQUIRE(completed);
 
     const auto every_tenth = [](size_t id) { return id % 10 == 0; };
-    std::tie(results, completed) = search(radius, unlimited, never, every_tenth);
+    std::tie(results, completed) =
+        search(radius, window_only, unlimited, never, every_tenth);
     CATCH_REQUIRE(
         reference.check_range(results, radius, every_tenth) > reference.min_range_recall
     );
     CATCH_REQUIRE(completed);
 
-    // The total capacity limits a row to the nearest neighbors: a completed search.
-    const size_t limit = window + window / 2;
-    std::tie(results, completed) =
-        search(radius, SearchBufferConfig{window, limit}, never, unfiltered);
-    CATCH_REQUIRE(
-        reference.check_range(results, radius, unfiltered, limit) >
-        reference.min_range_recall
-    );
-    CATCH_REQUIRE(longest_row(results) == limit);
-    CATCH_REQUIRE(completed);
+    // `max_results` limits a row to the nearest neighbors, below the search window as
+    // well: a completed search. A larger buffer capacity does not raise the limit.
+    for (const size_t limit : {window / 4, window + window / 2}) {
+        CATCH_INFO("limit " << limit);
+        std::tie(results, completed) = search(
+            radius, SearchBufferConfig{window, 4 * window}, limit, never, unfiltered
+        );
+        CATCH_REQUIRE(
+            reference.check_range(results, radius, unfiltered, limit) >
+            reference.min_range_recall
+        );
+        CATCH_REQUIRE(longest_row(results) == limit);
+        CATCH_REQUIRE(completed);
+    }
 
     std::tie(results, completed) =
-        search(reference.empty_radius(), unlimited, never, unfiltered);
+        search(reference.empty_radius(), window_only, unlimited, never, unfiltered);
     CATCH_REQUIRE(count_empty_rows(results) == num_queries);
     CATCH_REQUIRE(completed);
 
@@ -480,18 +489,19 @@ void check_range_search(
         return id == ids[100] || id == ids[2000] || id == ids[7000];
     };
     const float full_radius = reference.full_radius();
-    std::tie(results, completed) = search(full_radius, unlimited, never, few);
+    std::tie(results, completed) = search(full_radius, window_only, unlimited, never, few);
     CATCH_REQUIRE(reference.check_range(results, full_radius, few) == 1.0);
     CATCH_REQUIRE(completed);
 
     const auto none = [](size_t) { return false; };
-    std::tie(results, completed) = search(full_radius, unlimited, never, none);
+    std::tie(results, completed) = search(full_radius, window_only, unlimited, never, none);
     CATCH_REQUIRE(count_empty_rows(results) == num_queries);
     CATCH_REQUIRE(completed);
 
     // Cancelled before it starts, a query has no results.
     const auto at_once = []() { return true; };
-    std::tie(results, completed) = search(radius, unlimited, at_once, unfiltered);
+    std::tie(results, completed) =
+        search(radius, window_only, unlimited, at_once, unfiltered);
     CATCH_REQUIRE(count_empty_rows(results) == num_queries);
     CATCH_REQUIRE(!completed);
 
@@ -499,7 +509,8 @@ void check_range_search(
     // yet started without any.
     std::atomic<size_t> cancel_calls{0};
     const auto cancel = [&]() { return ++cancel_calls > 50; };
-    std::tie(results, completed) = search(radius, unlimited, cancel, unfiltered);
+    std::tie(results, completed) =
+        search(radius, window_only, unlimited, cancel, unfiltered);
     reference.check_range(results, radius, unfiltered);
     const size_t num_empty = count_empty_rows(results);
     CATCH_REQUIRE(num_empty > 0);
@@ -507,7 +518,11 @@ void check_range_search(
     CATCH_REQUIRE(!completed);
 
     CATCH_REQUIRE_THROWS_AS(
-        search(radius, SearchBufferConfig{0, limit}, never, unfiltered), svs::ANNException
+        search(radius, SearchBufferConfig{0}, unlimited, never, unfiltered),
+        svs::ANNException
+    );
+    CATCH_REQUIRE_THROWS_AS(
+        search(radius, window_only, 0, never, unfiltered), svs::ANNException
     );
 }
 

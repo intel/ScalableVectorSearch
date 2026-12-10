@@ -1029,30 +1029,30 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
     using results_type = std::vector<float>;
 
     CATCH_SECTION("Configuration") {
-        auto buffer = buffer_type{SearchBufferConfig{2, no_result_limit}, 10.0f};
+        auto buffer = buffer_type{2, no_result_limit, 10.0f};
         CATCH_REQUIRE(buffer.radius() == 10.0f);
         CATCH_REQUIRE(buffer.target_window() == 2);
         CATCH_REQUIRE(buffer.target_capacity() == no_result_limit);
+        CATCH_REQUIRE(buffer.result_limit() == no_result_limit);
         // Nothing is allocated for results that may never come.
         CATCH_REQUIRE(buffer.capacity() < 1000);
         CATCH_REQUIRE(buffer.done());
 
-        // Any larger capacity means no limit as well.
+        // Any larger limit means none as well.
         const size_t huge = std::numeric_limits<size_t>::max();
-        buffer = buffer_type{SearchBufferConfig{2, huge}, 10.0f};
+        buffer = buffer_type{2, huge, 10.0f};
         CATCH_REQUIRE(buffer.target_capacity() == no_result_limit);
 
         // The radius is exclusive.
         CATCH_REQUIRE(buffer.within_radius(9.5f));
         CATCH_REQUIRE(!buffer.within_radius(10.0f));
 
-        CATCH_REQUIRE_THROWS_AS(
-            (buffer_type{SearchBufferConfig{0, 10}, 10.0f}), svs::ANNException
-        );
+        CATCH_REQUIRE_THROWS_AS((buffer_type{0, 10, 10.0f}), svs::ANNException);
+        CATCH_REQUIRE_THROWS_AS((buffer_type{2, 0, 10.0f}), svs::ANNException);
     }
 
     CATCH_SECTION("Goes on past the search window within the radius") {
-        auto buffer = buffer_type{SearchBufferConfig{2, no_result_limit}, 10.0f};
+        auto buffer = buffer_type{2, no_result_limit, 10.0f};
         for (float distance : {8.0f, 4.0f, 6.0f, 2.0f}) {
             offer(buffer, distance);
         }
@@ -1081,7 +1081,7 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
     }
 
     CATCH_SECTION("Visits the search window outside of the radius") {
-        auto buffer = buffer_type{SearchBufferConfig{3, no_result_limit}, 10.0f};
+        auto buffer = buffer_type{3, no_result_limit, 10.0f};
         for (float distance : {30.0f, 1.0f, 20.0f}) {
             offer(buffer, distance);
         }
@@ -1104,7 +1104,7 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
     }
 
     CATCH_SECTION("Keeps the nearest candidates up to the limit") {
-        auto buffer = buffer_type{SearchBufferConfig{2, 3}, 10.0f};
+        auto buffer = buffer_type{2, 3, 10.0f};
         for (float distance : {5.0f, 4.0f, 3.0f, 2.0f, 6.0f}) {
             offer(buffer, distance);
         }
@@ -1118,8 +1118,23 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
         CATCH_REQUIRE(range_results(buffer) == results_type{1.0f, 2.0f, 3.0f});
     }
 
+    CATCH_SECTION("Keeps the search window with a smaller limit") {
+        auto buffer = buffer_type{3, 1, 10.0f};
+        CATCH_REQUIRE(buffer.target_window() == 3);
+        CATCH_REQUIRE(buffer.target_capacity() == 3);
+        CATCH_REQUIRE(buffer.result_limit() == 1);
+        for (float distance : {4.0f, 2.0f, 20.0f, 3.0f}) {
+            offer(buffer, distance);
+        }
+        CATCH_REQUIRE(buffer.size() == 3);
+        CATCH_REQUIRE(visit_all(buffer) == 3);
+
+        buffer.cleanup();
+        CATCH_REQUIRE(range_results(buffer) == results_type{2.0f});
+    }
+
     CATCH_SECTION("Skips candidates that are not valid") {
-        auto buffer = buffer_type{SearchBufferConfig{2, no_result_limit}, 10.0f};
+        auto buffer = buffer_type{2, no_result_limit, 10.0f};
         offer(buffer, 1.0f, false);
         offer(buffer, 2.0f);
         offer(buffer, 3.0f, false);
@@ -1138,7 +1153,7 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
     CATCH_SECTION("Search radius and result limit of their own") {
         // What a dataset searching on approximate distances does: a wider radius and a
         // larger capacity for the search, exact distances and the limit for the results.
-        auto buffer = buffer_type{SearchBufferConfig{2, 3}, 10.0f};
+        auto buffer = buffer_type{2, 3, 10.0f};
         CATCH_REQUIRE(buffer.search_radius() == 10.0f);
         CATCH_REQUIRE(buffer.result_limit() == 3);
         buffer.set_search_radius(12.0f);
@@ -1160,7 +1175,7 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
 
     CATCH_SECTION("Larger is closer") {
         auto buffer = vamana::RangeBuffer<uint32_t, std::greater<>>{
-            SearchBufferConfig{2, no_result_limit}, 10.0f, std::greater<>{}};
+            2, no_result_limit, 10.0f, std::greater<>{}};
         CATCH_REQUIRE(buffer.within_radius(10.5f));
         CATCH_REQUIRE(!buffer.within_radius(10.0f));
         for (float distance : {12.0f, 14.0f, 11.0f, 13.0f, 5.0f}) {
@@ -1175,7 +1190,6 @@ CATCH_TEST_CASE("RangeBuffer", "[core][search_buffer][range]") {
 }
 
 CATCH_TEST_CASE("Fuzzing Range", "[core][search_buffer][range]") {
-    using vamana::SearchBufferConfig;
     struct Candidate {
         float distance;
         bool valid;
@@ -1194,7 +1208,7 @@ CATCH_TEST_CASE("Fuzzing Range", "[core][search_buffer][range]") {
             std::shuffle(distances.begin(), distances.end(), rng);
 
             auto buffer =
-                vamana::RangeBuffer<uint32_t, Cmp>{{window, limit}, radius, compare};
+                vamana::RangeBuffer<uint32_t, Cmp>{window, limit, radius, compare};
             auto offered = std::vector<Candidate>{};
             auto check = [&]() {
                 size_t num_valid = 0;
@@ -1216,7 +1230,8 @@ CATCH_TEST_CASE("Fuzzing Range", "[core][search_buffer][range]") {
                 const bool done = first_unvisited >= window_end &&
                                   (first_unvisited == buffer.size() ||
                                    !compare(buffer[first_unvisited].distance(), radius));
-                return sorted && num_valid == buffer.valid() && num_valid <= limit &&
+                return sorted && num_valid == buffer.valid() &&
+                       num_valid <= std::max(window, limit) &&
                        buffer.best_unvisited() == first_unvisited && buffer.done() == done;
             };
 
@@ -1264,7 +1279,8 @@ CATCH_TEST_CASE("Fuzzing Range", "[core][search_buffer][range]") {
     };
 
     for (size_t window : {size_t{1}, size_t{10}, size_t{100}}) {
-        for (size_t limit : {window, 2 * window, size_t{150}, vamana::no_result_limit}) {
+        for (size_t limit :
+             {size_t{3}, window, 2 * window, size_t{150}, vamana::no_result_limit}) {
             CATCH_SECTION("Less " + std::to_string(window) + " " + std::to_string(limit)) {
                 run_test(std::less<>(), window, limit);
             }

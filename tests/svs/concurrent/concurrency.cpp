@@ -759,7 +759,8 @@ CATCH_TEST_CASE(
     auto index = build_index(initial_slice, kDim, initial_ids, kBuildThreads);
 
     auto sp = index->get_search_parameters();
-    sp.buffer_config({50, svs::index::vamana::no_result_limit});
+    sp.buffer_config({50});
+    const size_t unlimited = svs::index::vamana::no_result_limit;
 
     auto queries_raw = random_vectors(kNumQueries, kDim, 8642);
     auto queries = make_dataset(queries_raw, kDim);
@@ -858,7 +859,7 @@ CATCH_TEST_CASE(
                 // Residues deleted before the search began, as `2, 4, ..., 2 * count`.
                 const size_t deleted_before = deleted_residues.load();
                 if (!index->range_search(
-                        results, queries, radius, sp, never_cancel, passes
+                        results, queries, radius, unlimited, sp, never_cancel, passes
                     )) {
                     incomplete_searches.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -927,7 +928,9 @@ CATCH_TEST_CASE(
         }
     });
     auto results = RangeResults{};
-    CATCH_REQUIRE(index->range_search(results, queries, radius, sp, never_cancel, passes));
+    CATCH_REQUIRE(
+        index->range_search(results, queries, radius, unlimited, sp, never_cancel, passes)
+    );
     size_t hits = 0;
     size_t expected = 0;
     size_t longest = 0;

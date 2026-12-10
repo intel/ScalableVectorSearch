@@ -673,12 +673,19 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
         RangeQueryResult<size_t>& results,
         data::ConstSimpleDataView<QueryType> queries,
         float radius,
+        size_t max_results,
         const VamanaSearchParameters& search_parameters,
         const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{},
         const std::function<bool(size_t)>& filter = {}
     ) {
         return impl_->range_search(
-            results, AnonymousArray<2>(queries), radius, search_parameters, cancel, filter
+            results,
+            AnonymousArray<2>(queries),
+            radius,
+            max_results,
+            search_parameters,
+            cancel,
+            filter
         );
     }
 };
