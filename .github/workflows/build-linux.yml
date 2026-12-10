@@ -44,7 +44,7 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: |
         files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
-        # relevant if any changed file is outside the ignored paths
+        # Same rule as the old paths-ignore: build unless every changed file is under bindings/ or is Markdown.
         if grep -qvE '^bindings/|\.md$' <<< "$files"; then echo relevant=true; else echo relevant=false; fi >> "$GITHUB_OUTPUT"
 
   build:
