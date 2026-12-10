@@ -1000,16 +1000,6 @@ class MutableVamanaIndex {
         }
     }
 
-    // A concurrent remap may have changed what the filter says about a result: ask again.
-    template <typename Filter> bool recheck_filter(const Filter& filter, size_t id) const {
-        if constexpr (std::is_same_v<Filter, AcceptAll>) {
-            return true;
-        } else {
-            FilterScope scope{this};
-            return filter(id);
-        }
-    }
-
     // The search of a query ends when `done` is satisfied, or early when `early` asks for
     // it: it then keeps the results it found, so a query starting after that has none.
     // `completed` is cleared if it ended early.
@@ -1178,17 +1168,14 @@ class MutableVamanaIndex {
         const Filter& filter = AcceptAll{}
     ) {
         check_range_search_config(sp.buffer_config_);
-        // One block of rows for each thread: `parallel_for` runs no more of them.
-        auto blocks =
-            std::vector<RangeQueryRows<size_t>>(std::min(queries.size(), threadpool_.size())
-            );
+        auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
         std::atomic<bool> completed{true};
         // Internal IDs must retain their meaning until translation has completed.
         auto compact_lock = lock_storage_shared();
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{queries.size()},
-            [&](const auto is, uint64_t tid) {
+            [&](const auto is, uint64_t SVS_UNUSED(tid)) {
                 auto buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
                     sp.buffer_config_,
                     radius,
@@ -1201,8 +1188,9 @@ class MutableVamanaIndex {
                 auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
 
                 const auto thread_indices = threads::UnitRange{is};
-                auto& rows = blocks[tid];
-                rows.restart(thread_indices.start());
+                // `per_thread_range_search` collects the queries of `thread_indices` in
+                // order.
+                size_t next_query = thread_indices.start();
 
                 bool thread_completed = true;
                 extensions::per_thread_range_search(
@@ -1217,26 +1205,20 @@ class MutableVamanaIndex {
                         thread_completed,
                         cancel
                     ),
-                    [&]() {
-                        {
-                            auto translation_lock = lock_for_translation();
-                            buffer.append_results(rows, [&](Idx internal) {
-                                return unsafe_translate_internal_id(internal);
-                            });
-                        }
-                        // The filter runs without the translation lock, as in the search.
-                        rows.erase_if([&](size_t id) {
-                            return id == no_external_id || !recheck_filter(filter, id);
-                        });
-                        rows.end_row();
-                    }
+                    [&]() { buffer.append_results(rows[next_query++], std::identity{}); }
                 );
                 if (!thread_completed) {
                     completed = false;
                 }
             }
         );
-        results.assign(queries.size(), blocks);
+        results.assign(rows);
+        auto ids = results.indices();
+        size_t dropped = translate_to_external(ids);
+        dropped += reject_filtered(ids, filter);
+        if (dropped != 0) {
+            results.erase_if([](size_t id) { return id == no_external_id; });
+        }
         return completed;
     }
 
