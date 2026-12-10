@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 // Include the flat index to spin-up exhaustive searches on demand.
 #include "svs/index/flat/flat.h"
@@ -91,6 +92,20 @@ inline constexpr std::string_view name(SlotMetadata metadata) {
     throw ANNEXCEPTION("Unreachable!");
 }
 // clang-format on
+
+///
+/// @brief What the concurrent index's `delete_entries()` reports for a later
+/// `consolidate_edges_of()`.
+///
+/// Internal IDs change only when the index is compacted, so the IDs are valid only
+/// while `epoch` matches the index.
+///
+struct DeleteResponse {
+    /// Internal IDs of the entries the call deleted.
+    std::vector<size_t> internal_ids;
+    /// Compaction epoch of the index when they were deleted.
+    size_t epoch = 0;
+};
 
 class ValidBuilder {
   public:
@@ -664,7 +679,7 @@ class MutableVamanaIndex {
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
                     for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker written by a cancelled search.
+                        // Skip the invalid-neighbor marker padding a short row.
                         if (ids.at(i, j) == invalid_id) {
                             continue;
                         }
@@ -756,7 +771,8 @@ class MutableVamanaIndex {
     }
 
     // If ``cancel`` returns ``true``, ``results`` holds the (external) neighbors found so
-    // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``.
+    // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``. A search
+    // reaching fewer points than requested pads its row the same way.
     template <typename I, data::ImmutableMemoryDataset Queries>
     void search(
         QueryResultView<I> results,
