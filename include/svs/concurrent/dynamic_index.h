@@ -1458,74 +1458,6 @@ class MutableVamanaIndex {
 
   public:
     ///
-    /// @brief Move slots from the end into the listed empty slots, then shrink.
-    ///
-    /// Listed Deleted slots are consolidated first. A deleted entry point is
-    /// replaced by a new medoid, old entry point is consolidated.
-    /// Other listed slots are skipped.
-    ///
-    /// @param ids Internal IDs. An ID outside the index throws.
-    ///     `delete_entries()` can report them.
-    ///
-    template <std::ranges::input_range Ids> void compact(Ids&& ids) {
-        auto save_lock = lock_save_shared();
-        std::lock_guard gatekeeper_lock{*compact_gatekeeper_};
-        std::lock_guard compact_lock{*compact_mutex_};
-
-        const size_t num_slots = status_.size();
-        auto listed = std::set<Idx>{};
-        auto deleted = tsl::robin_set<Idx>{};
-        for (auto i : ids) {
-            const auto id = static_cast<size_t>(i);
-            if (id >= num_slots) {
-                throw ANNEXCEPTION(
-                    "Internal ID {} is out of range: the index has {} slots!", id, num_slots
-                );
-            }
-            if (status_[id] != SlotMetadata::Valid)
-                listed.insert(lib::narrow_cast<Idx>(id));
-
-            if (is_deleted(id))
-                deleted.insert(lib::narrow_cast<Idx>(id));
-        }
-
-        if (listed.empty())
-            return;
-
-        // Process entry point
-        const Idx old_anchor = entry_point();
-        retire_deleted_anchor();
-        const Idx new_anchor = entry_point();
-        if (old_anchor != new_anchor) {
-            // Entry point was moved.
-            // Consolidate the old one
-            deleted.insert(old_anchor);
-        }
-
-        if (!deleted.empty())
-            consolidate_locked(deleted);
-
-        auto it = listed.begin();
-        while (it != listed.end()) {
-            if ((*first_empty_ == *it) && (*first_reusable_ == *it)) {
-                first_empty_->store(*it + 1, std::memory_order_release);
-                first_reusable_->store(*it + 1, std::memory_order_release);
-                it++;
-            } else {
-                break;
-            }
-        }
-
-        for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
-            if (status_[i] == SlotMetadata::Empty) {
-                graph_.clear_node(lib::narrow_cast<Idx>(i));
-            }
-        }
-
-        compact_locked(listed);
-    }
-
-    ///
     /// @brief Compact the data and the graph.
     ///
     /// @param batch_size Not used. Kept so that existing calls still compile.
@@ -1551,10 +1483,6 @@ class MutableVamanaIndex {
         // Consolidate first, under the same exclusive lock. This folds any
         // outstanding soft-deletes (including the old anchor) into the graph.
         consolidate_locked(ids_deleted);
-        for (auto id : ids_empty) {
-            graph_.clear_node(id);
-        }
-
         compact_locked(ids_empty);
         // No Empty slots are left.
         first_empty_->store(status_.size(), std::memory_order_release);
@@ -1603,6 +1531,16 @@ class MutableVamanaIndex {
             }
             return it->second;
         };
+
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{ids_empty.size()},
+            [&](const auto& is, uint64_t /*tid*/) {
+                for (auto i : is) {
+                    graph_.clear_node(ids_empty[i]);
+                }
+            }
+        );
 
         // Graph writes below must not change R: this pass updates R for the moves itself.
         auto* reverse_edges = graph_.reverse_edges();

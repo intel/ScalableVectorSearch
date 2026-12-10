@@ -615,7 +615,7 @@ CATCH_TEST_CASE(
     }
     auto response = svs::index::vamana::DeleteResponse{};
     index->delete_entries(to_delete, &response);
-    index->compact(response.internal_ids);
+    index->compact();
     check_exact_reverse_edges(index->view_graph());
 
     index->compact();
