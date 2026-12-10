@@ -1,0 +1,119 @@
+<!--
+Copyright (C) 2026 Intel Corporation
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Concurrent Vamana formal models
+
+These models describe the concurrency protocols of SVS `MutableVamanaIndex` at
+revision `daeeee4`. TLA+ explores interleavings of the implementation steps.
+Lean proves properties of the logical index for arbitrary finite histories and
+unbounded slot and worker identifiers. The allocator, graph and accounting
+checks below test assumptions that the logical index makes about those components.
+
+## Running the checks
+
+Put Java and Lean 4.12.0 on PATH and set `TLA2TOOLS_JAR` to the TLC tools jar.
+The suite was exercised with Java 21 and TLC revision `ee917f6`.
+The runner checks both Lean files and the standard TLC configurations, prints the
+directory containing the full logs, and removes the temporary TLC state databases.
+[TLA+ tools](https://github.com/tlaplus/tlaplus/releases) · [Lean 4.12](https://github.com/leanprover/lean4/releases/tag/v4.12.0)
+
+```sh
+cd tools/formal/concurrent-vamana
+TLA2TOOLS_JAR=/path/to/tla2tools.jar ./check.sh
+```
+
+`PASS` means the checker completed the specified proof or finite search.
+`TRACE` means TLC violated the named invariant and recorded a counterexample.
+The runner checks the TLC exit code and invariant name. To examine a proposed
+fix, run its configuration directly. Once the old counterexample disappears,
+run the surrounding positive checks and update the expected result in
+`check.sh`. For example, the two commands below compare the current allocator
+with a fallback scan that claims a slot using compare-and-exchange.
+
+```sh
+run=$(mktemp -d)
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC -noGenerateSpecTE -metadir "$run/current" \
+  -config ReservationOwnership.cfg SlotAllocation.tla
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC -noGenerateSpecTE -metadir "$run/cas" \
+  -config AtomicFallback.cfg SlotAllocation.tla
+```
+
+## What each model checks
+
+| Model | C++ path and checked contract |
+| --- | --- |
+| [ConcurrentIndex](ConcurrentIndex.tla) | `add_points` claims, maps, initializes, elects an anchor and publishes. A duplicate reservation rolls back. Delete may wait for a pending insertion while holding the translator lock. Cleanup removes stale translations and retains a deleted routing anchor. Rename moves a live mapping. Search or an iterator may hold a candidate through translation or across calls. Save drains writers, and compaction drains all storage holders. Both compaction overloads remap slots, advance the epoch and retain the live IDs. [dynamic_index.h](../../../include/svs/concurrent/dynamic_index.h) · [iterator.h](../../../include/svs/concurrent/iterator.h) |
+| [SlotAllocation](SlotAllocation.tla) | The singleton fast scan snapshots the tail limit, loads the reuse hint and claims with CAS. The fallback checks a slot then stores Pending under the allocator mutex. Failed association frees the slot and lowers the two hints in separate steps. Checks physical bounds and competing reservations. [add_points](../../../include/svs/concurrent/dynamic_index.h) |
+| [Publication](Publication.tla) | One batch publishes each Valid status before its single size credit. Each deleter prechecks, waits, attempts the node-locked CAS, debits on success and returns its report. Checks modular accounting and the final live count, including competing deleters. [add_points and delete_entries](../../../include/svs/concurrent/dynamic_index.h) |
+| [DeleteTicket](DeleteTicket.tla) | Extends the core actions with a retained single-slot `DeleteResponse`. The caller can submit it after another client deletes, cleans or reuses the slot. Selection checks the current epoch and Deleted status. [consolidate_edges_of](../../../include/svs/concurrent/dynamic_index.h) |
+| [EdgeCleanup](EdgeCleanup.tla) | A source writer registers a new edge before checking eligibility and publishing under its node lock. Cleaners select a non-anchor target, collect and reset reverse edges, prune under the source lock, then release the slot. Checks that a live source has no edge to the freed target. [graph.h](../../../include/svs/concurrent/graph.h) · [consolidate.h](../../../include/svs/concurrent/consolidate.h) |
+| [BuildNeighbors](BuildNeighbors.tla) | A singleton builder snapshots the initialized pending registry, chooses a candidate, reads data for distance, then attempts a source-locked backlink. A deleted parent can force a retry. Checks admission during publication and readiness of the selected candidate across slot reuse. [vamana_build.h](../../../include/svs/concurrent/vamana_build.h) · [graph.h](../../../include/svs/concurrent/graph.h) |
+| [GraphPacking](GraphPacking.tla) | Two tail moves copy outgoing neighbors, discover incoming neighbors through reciprocal and reverse edges, and remap rows under source locks. TLC starts from every directed loop-free graph on three occupied slots and every reverse map satisfying the asymmetric-edge coverage contract for the two moved nodes. The final graph must equal the original graph under the relocation. [compact_locked](../../../include/svs/concurrent/dynamic_index.h) · [reverse_edges.h](../../../include/svs/concurrent/reverse_edges.h) |
+| [NodeRead](NodeRead.tla) | A serialized writer updates two adjacency words under the eight-bit node seqlock. A reader samples both and validates its starting version. Checks that every accepted pair came from one completed write. [seqlock.h](../../../include/svs/lib/concurrency/seqlock.h) · [greedy_search.h](../../../include/svs/concurrent/greedy_search.h) |
+
+The default core search reaches 695,459 distinct states with three slots, two
+external IDs, two adders, one deleter, one cleaner, one reader and at most one
+compaction. The allocator uses zero-based C++ slot numbers. The core uses
+one-based slots and reserves zero for absence. Local worker IDs, graph vertex
+numbers and counter widths belong to their respective configurations. Set `TLC_EXTENDED=1` when running `check.sh`
+to include four slots and two successive full or targeted compactions.
+
+`Drain.cfg` additionally checks that once either gate has closed, the exclusive
+holder eventually acquires it. This assumes weak fairness for finishing an
+admitted operation and taking a continuously available lock. Time spent
+acquiring the gatekeeper itself is outside that claim.
+
+## Counterexamples and repair obligations
+
+| Configuration | Observable failure and what a repair must establish |
+| --- | --- |
+| [ReservationOwnership](ReservationOwnership.cfg) | A duplicate add rolls back and lowers the tail. A fast scan retains the older, larger limit. Both scans can now inspect the same empty slot. The fast CAS succeeds between the fallback's check and store, and both adders claim ownership. The bounded [atomic fallback variant](AtomicFallback.cfg) retries a lost claim and preserves single ownership. |
+| [SlotReuse](SlotReuse.cfg) | A search selects a non-anchor slot. Delete, cleanup and reuse occur before translation, in one compaction epoch. The translator returns a replacement ID with the previous vector's distance. Preserve vector identity from scoring through translation, including cached iterator candidates. |
+| [DeleteTicket](DeleteTicket.cfg) | A retained delete response passes the epoch and Deleted checks after the slot is reclaimed, reused and deleted again. If a response must identify its original deletion, it needs an identity check that survives same-epoch reuse. |
+| [OverlappingCleanup](OverlappingCleanup.cfg) | One cleaner collects the only incoming source and resets the reverse list. A second cleaner sees an empty list and releases the slot before the first prunes the edge. Reclamation must wait for the prune work associated with the target. The one-cleaner configuration checks the same writer/cleaner handshake. |
+| [SizeBound](SizeBound.cfg) | A delete sees a newly Valid slot before the batch add credits the live count. Its debit wraps zero, so a concurrent `size()` can exceed storage capacity. The final credit restores the correct quiescent count. The fixture uses an eight-bit unsigned count to make the wrapped value readable. |
+| [DeleteResponse](DeleteResponse.cfg) | Two deleters pass the precheck for one mapped slot. Only one CAS changes its state, yet the losing call reports a successful deletion. Couple the count and response entry to the CAS outcome. |
+| [PendingCandidate](PendingCandidate.cfg) | A builder snapshots a registered, initialized slot. Another client later reuses it. The replacement is Pending and passes the eligibility test before its new vector is ready. Preserve the candidate’s incarnation and data readiness through the distance read. |
+| [VersionWrap](VersionWrap.cfg) | During one reader attempt, 128 completed writes on the same node return the byte to its original even value. Validation can accept words from different revisions. A version-based repair needs a bound on writes during a read or a protocol that prevents this ambiguity. |
+
+For the search case, a local C++ probe used an inline pool to pause after the
+batch produced internal IDs and before translation. Searching the old vector
+returned ID 100 at squared L2 distance 0. With the overlap, it returned ID 200
+at distance 0. The replacement's actual squared L2 distance was 1,000,000.
+The other seven rows are model counterexamples.
+
+## Lean theorems and scope
+
+* `indexMappingsUnique` proves that each mapped external ID belongs to at most
+  one slot after any reachable index history. This includes pending mappings,
+  displaced tombstones, rename, rollback and compaction.
+* `compactPreservesLive` proves both directions of live-ID preservation over
+  any finite sequence of tombstone clearances and tail-to-empty-hole moves.
+  `reachableGatesSafe` and `snapshotStable` prove storage exclusion and
+  stability of the saved slot table, anchor and epoch.
+* `activeCacheCurrent` proves epoch validation for a resumed reader.
+  `epochAloneAllowsReuse` gives a same-epoch counterexample. `validatedVector`
+  proves a candidate repair under explicit assumptions that reuse advances a
+  nonwrapping slot generation, compaction advances the epoch, and an unchanged
+  stamp retains the vector. The C++ index currently uses the epoch.
+* `pruneRemovesIncoming` proves the incoming-edge cleanup obligation given
+  reverse-edge coverage. `remapAdjacency` and `remapPreservesStorage` specify
+  the graph expected after relocation.
+* `equalByteBelowWrap` and `byteWrap` establish the arithmetic boundary for
+  seqlock validation at any starting version. The standalone gate proof also
+  allows arbitrarily many shared storage holders.
+  [ConcurrentIndex.lean](ConcurrentIndex.lean) · [CompactionGate.lean](CompactionGate.lean)
+
+The core treats a reservation as exclusive, represents one vector per add, and
+makes each translator mutation and exclusive compaction body atomic. The focused
+models open those steps at the source boundaries listed above. GraphPacking
+starts after deletion pruning, requires a consistent reverse index at entry,
+and groups each reverse-list collection into one step. NodeRead uses
+sequentially consistent word accesses. The model suite covers the concurrency
+protocol of the single-vector index. ANN ranking and recall, SIMD and vector
+arithmetic, C++ weak-memory and object-lifetime rules, exception recovery beyond
+reservation rollback, file encoding/loading, and the multi-label wrapper remain
+outside the proof. There is no machine-checked refinement from C++ to either
+formal language.
