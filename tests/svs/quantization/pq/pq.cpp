@@ -38,8 +38,12 @@
 // stl
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace pq = svs::quantization::pq;
@@ -403,6 +407,172 @@ CATCH_TEST_CASE("PQ Save and Load", "[quantization][pq]") {
             }
         }
     }
+}
+
+CATCH_TEST_CASE(
+    "PQ Codebook Id Round Trips Through save_raw/load_raw", "[quantization][pq]"
+) {
+    const size_t n = 300;
+    const size_t dims = 24;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 16;
+
+    auto data = random_dataset(n, dims, 0xf1de);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(data, subspace_width, num_centroids, threadpool);
+    CATCH_REQUIRE(codebooks.codebook_id() != 0);
+
+    svs_test::prepare_temp_directory();
+    auto path = svs_test::temp_directory() / "codebook.bin";
+    codebooks.save_raw(path);
+    auto reloaded = pq::Codebooks::load_raw(path);
+
+    // Same shape and centroid values, loaded back from a plain file: the content hash
+    // must agree, which is what a search-time cross-process identity check relies on.
+    CATCH_REQUIRE(reloaded.codebook_id() == codebooks.codebook_id());
+    CATCH_REQUIRE(reloaded.num_subspaces() == codebooks.num_subspaces());
+    CATCH_REQUIRE(reloaded.num_centroids() == codebooks.num_centroids());
+    for (size_t sp = 0; sp < codebooks.num_subspaces(); ++sp) {
+        for (size_t c = 0; c < codebooks.num_centroids(); ++c) {
+            auto a = codebooks.centroid(sp, c);
+            auto b = reloaded.centroid(sp, c);
+            for (size_t d = 0; d < a.size(); ++d) {
+                CATCH_REQUIRE(a[d] == b[d]);
+            }
+        }
+    }
+
+    // A different codebook (different training data) gets a different id.
+    auto other_data = random_dataset(n, dims, 0xf1de2);
+    auto other = pq::train_codebooks(other_data, subspace_width, num_centroids, threadpool);
+    CATCH_REQUIRE(other.codebook_id() != codebooks.codebook_id());
+}
+
+namespace {
+
+void write_bytes(const std::filesystem::path& path, const std::string& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+std::string read_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+template <typename... Ts> std::string u64_bytes(Ts... values) {
+    std::string out;
+    for (std::uint64_t v : {static_cast<std::uint64_t>(values)...}) {
+        out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    }
+    return out;
+}
+
+} // namespace
+
+CATCH_TEST_CASE("PQ Codebook load_raw Validates The File", "[quantization][pq]") {
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto codebooks = pq::train_codebooks(random_dataset(300, 24, 0xbad), 8, 16, threadpool);
+    svs_test::prepare_temp_directory();
+    auto good = svs_test::temp_directory() / "good.bin";
+    auto bad = svs_test::temp_directory() / "bad.bin";
+    codebooks.save_raw(good);
+    const std::string bytes = read_bytes(good);
+    const auto& raw_magic = pq::Codebooks::raw_magic;
+    const std::string magic(raw_magic.data(), raw_magic.size());
+    // magic, version, three shape integers, then 3 x 16 x 8 floats.
+    CATCH_REQUIRE(bytes.size() == 5 * 8 + 3 * 16 * 8 * sizeof(float));
+    CATCH_REQUIRE(bytes.substr(0, 8) == magic);
+
+    CATCH_SECTION("the unversioned layout without a magic number still loads") {
+        write_bytes(bad, bytes.substr(16));
+        auto legacy = pq::Codebooks::load_raw(bad);
+        CATCH_REQUIRE(legacy.codebook_id() == codebooks.codebook_id());
+    }
+    CATCH_SECTION("a truncated file fails") {
+        write_bytes(bad, bytes.substr(0, bytes.size() - 1));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        write_bytes(bad, bytes.substr(0, 20));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+    }
+    CATCH_SECTION("trailing bytes fail") {
+        write_bytes(bad, bytes + std::string(4, '\0'));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+    }
+    CATCH_SECTION("a garbage header fails before allocating") {
+        // Random bytes: read as the unversioned layout, the shape cannot match the size.
+        write_bytes(bad, "\x13\x37\xbe\xef garbage, not a codebook at all");
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // A shape whose byte count overflows 64 bits.
+        write_bytes(bad, magic + u64_bytes(1, 1ULL << 62, 256, 1ULL << 40));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // More centroids than a one-byte code can address.
+        write_bytes(bad, magic + u64_bytes(1, 3, 257, 8) + bytes.substr(40));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // Zero sizes.
+        write_bytes(bad, magic + u64_bytes(1, 0, 16, 8));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+        // An unknown version.
+        write_bytes(bad, magic + u64_bytes(2, 3, 16, 8) + bytes.substr(40));
+        CATCH_REQUIRE_THROWS_AS(pq::Codebooks::load_raw(bad), svs::ANNException);
+    }
+}
+
+CATCH_TEST_CASE("PQ Dataset Compress With Codebook Skips Training", "[quantization][pq]") {
+    const size_t n = 300;
+    const size_t dims = 24;
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 16;
+
+    auto pretrain_data = random_dataset(n, dims, 0xcafe);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto pretrained =
+        pq::train_codebooks(pretrain_data, subspace_width, num_centroids, threadpool);
+    auto expected_id = pretrained.codebook_id();
+
+    using DataType = pq::PQDataset<svs::Dynamic, svs::lib::Allocator<pq::code_type>>;
+    auto encode_data = random_dataset(n, dims, 0xd00d);
+    auto pq_data = DataType::compress_with_codebook(encode_data, pretrained, threadpool);
+
+    // The dataset carries the pretrained codebook (same id as what was passed in), not a
+    // freshly trained one: compress_with_codebook never calls train_codebooks.
+    CATCH_REQUIRE(pq_data.get_codebooks().codebook_id() == expected_id);
+
+    // Codes equal encoding the same data against the same codebooks directly: the
+    // pretrained-codebook path reuses the ordinary `encode`, it does not reimplement it.
+    auto expected_codes = pq::encode(encode_data, pretrained, threadpool);
+    CATCH_REQUIRE(pq_data.size() == expected_codes.size());
+    for (size_t i = 0; i < n; ++i) {
+        auto a = pq_data.get_datum(i);
+        auto b = expected_codes.get_datum(i);
+        CATCH_REQUIRE(a.size() == b.size());
+        for (size_t j = 0; j < a.size(); ++j) {
+            CATCH_REQUIRE(a[j] == b[j]);
+        }
+    }
+}
+
+CATCH_TEST_CASE("PQ Codebook Id Mismatch Fails Loudly At Check", "[quantization][pq]") {
+    const size_t subspace_width = 8;
+    const size_t num_centroids = 16;
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    auto a = pq::train_codebooks(
+        random_dataset(200, 24, 1), subspace_width, num_centroids, threadpool
+    );
+    auto b = pq::train_codebooks(
+        random_dataset(200, 24, 2), subspace_width, num_centroids, threadpool
+    );
+    CATCH_REQUIRE(a.codebook_id() != b.codebook_id());
+
+    // Matching id: no throw.
+    CATCH_REQUIRE_NOTHROW(pq::check_codebook_id(a, a.codebook_id()));
+    // Mismatched id: throws loudly instead of silently building a table from the wrong
+    // codebook (the failure mode a stale or swapped codebook file would otherwise hit
+    // only as a silent recall drop).
+    CATCH_REQUIRE_THROWS_AS(pq::check_codebook_id(a, b.codebook_id()), svs::ANNException);
+    // 0 means "no id to check against" (e.g. a caller that never set one up): never throws.
+    CATCH_REQUIRE_NOTHROW(pq::check_codebook_id(a, 0));
 }
 
 CATCH_TEST_CASE("PQ Encode Error On Real Dataset", "[quantization][pq]") {

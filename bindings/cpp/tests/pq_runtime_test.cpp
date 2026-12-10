@@ -18,6 +18,9 @@
 #include "svs/runtime/dynamic_vamana_index.h"
 #include "svs/runtime/vamana_index.h"
 
+#include "svs/lib/threads.h"
+#include "svs/quantization/pq/pq.h"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -26,6 +29,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <regex>
@@ -376,4 +380,217 @@ CATCH_TEST_CASE("PQ Vamana searches after the injected pool is gone", "[runtime]
 
     std::vector<float> queries(data.begin(), data.begin() + 8 * pq_d);
     search(*index, queries, 50);
+}
+
+CATCH_TEST_CASE(
+    "PQ Vamana codebook_path loads a pretrained codebook and skips training",
+    "[runtime][pq]"
+) {
+    namespace pq = svs::quantization::pq;
+    auto data = make_clustered_data(pq_n, pq_d, 14);
+    svs::data::SimpleData<float> dataset{pq_n, pq_d};
+    for (size_t i = 0; i < pq_n; ++i) {
+        dataset.set_datum(i, std::span<const float>(data.data() + i * pq_d, pq_d));
+    }
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto pretrained = pq::train_codebooks(dataset, 4, 256, threadpool);
+
+    auto dir = std::filesystem::temp_directory_path() /
+               ("svs_pq_codebook_test_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto path = dir / "codebook.bin";
+    pretrained.save_raw(path);
+
+    rt::PQParameters pq_params;
+    pq_params.subspace_width = 4;
+    pq_params.codebook_path = path.string();
+    rt::VamanaIndex* raw = nullptr;
+    auto status = rt::VamanaIndexPQ::build(&raw, pq_d, rt::MetricType::L2, pq_params);
+    CATCH_REQUIRE(status.ok());
+    IndexPtr index{raw};
+
+    StderrCapture capture;
+    CATCH_REQUIRE(index->add(pq_n, data.data()).ok());
+    auto log = capture.stop();
+    CATCH_REQUIRE(log.find("svs-pq-codebook loaded") != std::string::npos);
+    CATCH_REQUIRE(log.find("svs-pq-codebook trained") == std::string::npos);
+
+    uint64_t id = 0;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(raw, &id).ok());
+    CATCH_REQUIRE(id == pretrained.codebook_id());
+    CATCH_REQUIRE(id != 0);
+
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+// A codebook trained on `data` (width 4, 256 centroids) and written with `save_raw` into
+// a per-process temporary directory, removed with the object.
+class PretrainedCodebook {
+  public:
+    PretrainedCodebook(
+        const std::vector<float>& data, size_t width, const std::string& name
+    )
+        : dir_{
+              std::filesystem::temp_directory_path() /
+              ("svs_pq_codebook_test_" + std::to_string(::getpid()))} {
+        svs::data::SimpleData<float> dataset{pq_n, pq_d};
+        for (size_t i = 0; i < pq_n; ++i) {
+            dataset.set_datum(i, std::span<const float>(data.data() + i * pq_d, pq_d));
+        }
+        auto threadpool = svs::threads::DefaultThreadPool(4);
+        codebooks_ =
+            svs::quantization::pq::train_codebooks(dataset, width, 256, threadpool);
+        std::filesystem::create_directories(dir_);
+        path_ = dir_ / name;
+        codebooks_.save_raw(path_);
+    }
+    PretrainedCodebook(const PretrainedCodebook&) = delete;
+    PretrainedCodebook& operator=(const PretrainedCodebook&) = delete;
+    ~PretrainedCodebook() { std::filesystem::remove(path_); }
+
+    const svs::quantization::pq::Codebooks& codebooks() const { return codebooks_; }
+    std::string path() const { return path_.string(); }
+
+  private:
+    std::filesystem::path dir_;
+    std::filesystem::path path_;
+    svs::quantization::pq::Codebooks codebooks_;
+};
+
+rt::Status build_with_codebook(
+    IndexPtr& index,
+    const std::vector<float>& data,
+    const std::string& path,
+    uint64_t expected_id = 0
+) {
+    rt::PQParameters pq_params;
+    pq_params.subspace_width = 4;
+    pq_params.table_type = rt::PQTableType::FP32;
+    pq_params.codebook_path = path;
+    pq_params.expected_codebook_id = expected_id;
+    rt::VamanaIndex* raw = nullptr;
+    auto status = rt::VamanaIndexPQ::build(&raw, pq_d, rt::MetricType::L2, pq_params);
+    CATCH_REQUIRE(status.ok());
+    index.reset(raw);
+    return index->add(pq_n, data.data());
+}
+
+std::vector<float> table_of(rt::VamanaIndex* index, const std::vector<float>& query) {
+    std::vector<float> table;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::build_table(index, query.data(), pq_d, 0, &table).ok()
+    );
+    return table;
+}
+
+} // namespace
+
+CATCH_TEST_CASE("PQ Vamana build_table matches the codebook's own table", "[runtime][pq]") {
+    auto data = make_clustered_data(pq_n, pq_d, 15);
+    auto query = make_clustered_data(1, pq_d, 16);
+    PretrainedCodebook pretrained{data, 4, "table.bin"};
+    IndexPtr index;
+    CATCH_REQUIRE(build_with_codebook(index, data, pretrained.path()).ok());
+
+    uint64_t id = 0;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(index.get(), &id).ok());
+    CATCH_REQUIRE(id == pretrained.codebooks().codebook_id());
+
+    std::vector<float> expected;
+    pretrained.codebooks().build_table(
+        svs::DistanceL2{}, std::span<const float>(query), expected
+    );
+    CATCH_REQUIRE(expected.size() == (pq_d / 4) * 256);
+    CATCH_REQUIRE(table_of(index.get(), query) == expected);
+
+    // A matching expected id is accepted; a wrong one fails loudly instead of silently
+    // building the table anyway.
+    std::vector<float> table;
+    CATCH_REQUIRE(
+        rt::VamanaIndexPQ::build_table(index.get(), query.data(), pq_d, id, &table).ok()
+    );
+    auto mismatch =
+        rt::VamanaIndexPQ::build_table(index.get(), query.data(), pq_d, id + 1, &table);
+    CATCH_REQUIRE(!mismatch.ok());
+}
+
+CATCH_TEST_CASE("PQ Vamana codebook survives save and load", "[runtime][pq]") {
+    auto data = make_clustered_data(pq_n, pq_d, 17);
+    auto query = make_clustered_data(1, pq_d, 18);
+    auto index = build_pq(data, rt::PQTableType::FP32, rt::MetricType::L2);
+    uint64_t built_id = 0;
+    CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(index.get(), &built_id).ok());
+    CATCH_REQUIRE(built_id != 0);
+    auto built_table = table_of(index.get(), query);
+
+    std::stringstream stream;
+    CATCH_REQUIRE(index->save(stream).ok());
+    std::string bytes = stream.str();
+
+    CATCH_SECTION("load") {
+        rt::VamanaIndex* raw = nullptr;
+        CATCH_REQUIRE(
+            rt::VamanaIndexPQ::load(&raw, stream, rt::MetricType::L2, rt::PQTableType::FP32)
+                .ok()
+        );
+        IndexPtr loaded{raw};
+        uint64_t id = 0;
+        CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(raw, &id).ok());
+        CATCH_REQUIRE(id == built_id);
+        CATCH_REQUIRE(table_of(raw, query) == built_table);
+    }
+    CATCH_SECTION("map_to_memory") {
+        rt::VamanaIndex* raw = nullptr;
+        CATCH_REQUIRE(
+            rt::VamanaIndexPQ::map_to_memory(
+                &raw, bytes.data(), bytes.size(), rt::MetricType::L2, rt::PQTableType::FP32
+            )
+                .ok()
+        );
+        IndexPtr mapped{raw};
+        uint64_t id = 0;
+        CATCH_REQUIRE(rt::VamanaIndexPQ::get_codebook_id(raw, &id).ok());
+        CATCH_REQUIRE(id == built_id);
+        CATCH_REQUIRE(table_of(raw, query) == built_table);
+    }
+}
+
+CATCH_TEST_CASE(
+    "PQ Vamana rejects a mismatched codebook before the graph build", "[runtime][pq]"
+) {
+    auto data = make_clustered_data(pq_n, pq_d, 19);
+
+    CATCH_SECTION("subspace width differs from the index's") {
+        PretrainedCodebook wide{data, 8, "wide.bin"};
+        IndexPtr index;
+        StderrCapture capture;
+        auto status = build_with_codebook(index, data, wide.path());
+        auto log = capture.stop();
+        CATCH_REQUIRE(!status.ok());
+        CATCH_REQUIRE(
+            std::string(status.message()).find("subspace_width 8") != std::string::npos
+        );
+        CATCH_REQUIRE(float_graph_builds(log).empty());
+    }
+    CATCH_SECTION("expected codebook id differs from the file's") {
+        PretrainedCodebook pretrained{data, 4, "expected.bin"};
+        const uint64_t real_id = pretrained.codebooks().codebook_id();
+        IndexPtr index;
+        StderrCapture capture;
+        auto status = build_with_codebook(index, data, pretrained.path(), real_id + 1);
+        auto log = capture.stop();
+        CATCH_REQUIRE(!status.ok());
+        CATCH_REQUIRE(
+            std::string(status.message()).find(std::to_string(real_id)) != std::string::npos
+        );
+        CATCH_REQUIRE(float_graph_builds(log).empty());
+
+        IndexPtr matching;
+        CATCH_REQUIRE(build_with_codebook(matching, data, pretrained.path(), real_id).ok());
+    }
+    CATCH_SECTION("a missing file") {
+        IndexPtr index;
+        CATCH_REQUIRE(!build_with_codebook(index, data, "/nonexistent/codebook.bin").ok());
+    }
 }
