@@ -155,3 +155,43 @@ arithmetic, C++ weak-memory and object-lifetime rules, exception recovery beyond
 reservation rollback, file encoding/loading, and the multi-label wrapper remain
 outside the proof. There is no machine-checked refinement from C++ to either
 formal language.
+
+## Executable experiments
+
+The [experiments](experiments) directory exercises an SVS checkout selected at
+configure time. The reference, geometry and recovery oracles use squared L2.
+The formal CI job runs TLC, Lean and Z3. The following experiments run separately.
+
+| Source | Property checked |
+| --- | --- |
+| [histories.cpp](experiments/histories.cpp) and [check_histories.py](experiments/check_histories.py) | Three threads issue add, delete, has_id and size. The checker searches for a sequential explanation consistent with call intervals, results and the final set. |
+| [reference.cpp](experiments/reference.cpp) | A sequential map tracks live IDs and vectors through insertion, deletion, rename, consolidation and compaction. Each step compares size, ID enumeration and the distance to the returned neighbor. |
+| [geometry.cpp](experiments/geometry.cpp) | Rename and distance-preserving coordinate transforms retain squared L2. Exact top-k distances must match brute force. Graph results must have distinct live IDs and the distances to their vectors. |
+| [recovery.cpp](experiments/recovery.cpp) | The original index and the index restored from a native stream must match the map after subsequent mutations. A rejected batch must preserve observable state and allow a corrected retry. |
+| [vector-publication.cpp](experiments/vector-publication.cpp) | One writer initializes three coordinates before publishing Valid. A reader observing that publication must see all three. Weakening either side of release/acquire must produce a modeled data race. |
+| [memory.cpp](experiments/memory.cpp) | Checks single-coordinate publication and consistency of a two-word seqlock read. Its negative control removes the fences and must admit an inconsistent snapshot. |
+
+From the model checkout, set SVS_SOURCE_DIR to the absolute path of the
+implementation checkout. The exact-search experiments require the fix in #524
+(tested on 437f1d5). For the two memory models set RELACY_SOURCE_DIR to a local
+checkout of dvyukov/relacy at 8fa4178d8c1c4106cd941d17da1e26b2cc9e377b.
+The history checker requires Python 3.10 or later.
+
+```sh
+models=tools/formal/concurrent-vamana/experiments
+cmake -S "$models" -B build-experiments -DCMAKE_BUILD_TYPE=Release \
+  -DSVS_SOURCE_DIR="$SVS_SOURCE_DIR" -DRELACY_SOURCE_DIR="$RELACY_SOURCE_DIR"
+cmake --build build-experiments --target histories reference geometry recovery memory vector-publication -j4
+./build-experiments/histories > histories.tsv
+python3 "$models/check_histories.py" histories.tsv
+./build-experiments/reference
+./build-experiments/geometry
+./build-experiments/recovery
+./build-experiments/memory
+./build-experiments/vector-publication
+```
+
+The history checker exits with a failure if a recorded history has no legal ordering.
+Real scheduling varies between runs. Each Relacy executable exits successfully only
+when the positive model passes and its deliberately weakened controls produce the
+expected diagnostic. The publication models cover a single use of a slot.
