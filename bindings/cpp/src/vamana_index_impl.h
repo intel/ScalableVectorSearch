@@ -139,17 +139,31 @@ class VamanaIndexImpl {
         }
 
         // Selective search with IDSelector
-        auto old_sp = get_impl()->get_search_parameters();
-        auto sp_restore = svs::lib::make_scope_guard([&]() noexcept {
-            get_impl()->set_search_parameters(old_sp);
-        });
-        get_impl()->set_search_parameters(sp);
         float filter_stop = 0.0f;
         bool filter_estimate_batch = true;
         if (params) {
             set_if_specified(filter_stop, params->filter_stop);
             set_if_specified(filter_estimate_batch, params->filter_estimate_batch);
         }
+
+        // Filter applied inside the graph search (no batch iterator). Not used when
+        // filter_stop > 0, which needs the iterator's early exit.
+        if (filter_stop <= 0.0f) {
+            // Keep the iterator path's effective window: at least k results are
+            // looked for even when the requested window is smaller than k.
+            if (sp.buffer_config_.get_search_window_size() < k) {
+                sp.buffer_config({k, std::max(k, sp.buffer_config_.get_total_capacity())});
+            }
+            get_impl()->filtered_search(result, queries, sp, std::cref(*filter));
+            normalize_filtered_padding(result, queries.size(), k);
+            return;
+        }
+
+        auto old_sp = get_impl()->get_search_parameters();
+        auto sp_restore = svs::lib::make_scope_guard([&]() noexcept {
+            get_impl()->set_search_parameters(old_sp);
+        });
+        get_impl()->set_search_parameters(sp);
         const auto max_batch_size = get_impl()->size();
 
         // Pre-search filter sampling: estimate hit rate before graph traversal.

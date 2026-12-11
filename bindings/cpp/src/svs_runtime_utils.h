@@ -493,6 +493,21 @@ pad_empty_results(svs::QueryResultView<size_t>& result, size_t num_queries, size
     }
 }
 
+// filtered_search() marks missing neighbors with id SIZE_MAX but a metric-dependent
+// "worst" distance (e.g. -FLT_MAX for IP/cosine). Rewrite to the runtime contract
+// {SIZE_MAX, +inf} for every metric.
+inline void normalize_filtered_padding(
+    svs::QueryResultView<size_t>& result, size_t num_queries, size_t k
+) {
+    for (size_t i = 0; i < num_queries; ++i) {
+        for (size_t j = 0; j < k; ++j) {
+            if (result.index(i, j) == Unspecify<size_t>()) {
+                result.set(Neighbor{Unspecify<size_t>(), Unspecify<float>()}, i, j);
+            }
+        }
+    }
+}
+
 inline svs::threads::ThreadPoolHandle default_threadpool() {
     return svs::threads::ThreadPoolHandle(svs::threads::OMPThreadPool(omp_get_max_threads())
     );
