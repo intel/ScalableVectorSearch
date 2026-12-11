@@ -1153,6 +1153,78 @@ class MutableVamanaIndex {
         return completed;
     }
 
+    /// See ``VamanaIndex::range_search``. Deleted points are never returned, and a
+    /// neighbor consolidated while the search ran is dropped.
+    template <
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        const Queries& queries,
+        float radius,
+        size_t max_results,
+        const search_parameters_type& sp,
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
+    ) {
+        const size_t search_window_size = sp.buffer_config_.get_search_window_size();
+        check_range_search_config(search_window_size, max_results);
+        auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
+        std::atomic<bool> completed{true};
+        // Internal IDs must retain their meaning until translation has completed.
+        auto compact_lock = lock_storage_shared();
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{queries.size()},
+            [&](const auto is, uint64_t SVS_UNUSED(tid)) {
+                auto buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
+                    search_window_size,
+                    max_results,
+                    radius,
+                    distance::comparator(distance_),
+                    sp.search_buffer_visited_set_};
+
+                auto prefetch_parameters = GreedySearchPrefetchParameters{
+                    sp.prefetch_lookahead_, sp.prefetch_step_};
+
+                auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
+
+                const auto thread_indices = threads::UnitRange{is};
+                // `per_thread_range_search` collects the queries of `thread_indices` in
+                // order.
+                size_t next_query = thread_indices.start();
+
+                bool thread_completed = true;
+                extensions::per_thread_range_search(
+                    data_,
+                    buffer,
+                    scratch,
+                    queries,
+                    thread_indices,
+                    greedy_search_closure(
+                        internal_search_builder(filter),
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    ),
+                    [&]() { buffer.append_results(rows[next_query++], std::identity{}); }
+                );
+                if (!thread_completed) {
+                    completed = false;
+                }
+            }
+        );
+        results.assign(rows);
+        auto ids = results.indices();
+        size_t dropped = translate_to_external(ids);
+        dropped += reject_filtered(ids, filter);
+        if (dropped != 0) {
+            results.erase_if([](size_t id) { return id == no_external_id; });
+        }
+        return completed;
+    }
+
     ///
     /// @brief Return a unique instance of the distance function.
     ///

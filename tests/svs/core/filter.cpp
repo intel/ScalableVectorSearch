@@ -40,19 +40,23 @@ CATCH_TEST_CASE("Hit Rate Filter", "[core][filter]") {
     CATCH_SECTION("Judges the rate after the minimum number of checks") {
         const auto hit_rate = svs::HitRateFilter{every_fourth, 0.5f, 8};
         const auto filter = hit_rate.filter();
-        const auto cancel = hit_rate.cancel();
+        const auto stop = hit_rate.stop();
         // No check passes, yet there are too few of them to judge.
         for (size_t i = 0; i < 7; ++i) {
             filter(1);
-            CATCH_REQUIRE(!cancel());
+            CATCH_REQUIRE(!stop());
         }
+        CATCH_REQUIRE(!hit_rate.stopped_by_hit_rate());
         filter(1);
-        CATCH_REQUIRE(cancel());
-        // A rate that recovers lifts the cancellation: 9 of 17 checks pass.
+        CATCH_REQUIRE(stop());
+        CATCH_REQUIRE(hit_rate.stopped_by_hit_rate());
+        // A rate that recovers lifts the stop, but the stop is still reported: 9 of 17
+        // checks pass.
         for (size_t i = 0; i < 9; ++i) {
             filter(0);
         }
-        CATCH_REQUIRE(!cancel());
+        CATCH_REQUIRE(!stop());
+        CATCH_REQUIRE(hit_rate.stopped_by_hit_rate());
     }
 
     CATCH_SECTION("Accepts a rate equal to the minimum") {
@@ -61,32 +65,53 @@ CATCH_TEST_CASE("Hit Rate Filter", "[core][filter]") {
         for (size_t id = 0; id < 8; ++id) {
             filter(id);
         }
-        CATCH_REQUIRE(!hit_rate.cancel()());
+        CATCH_REQUIRE(!hit_rate.stop()());
         filter(9);
-        CATCH_REQUIRE(hit_rate.cancel()());
+        CATCH_REQUIRE(hit_rate.stop()());
     }
 
-    CATCH_SECTION("Never cancels without a minimum rate") {
+    CATCH_SECTION("Never stops without a minimum rate") {
         const auto hit_rate = svs::HitRateFilter{every_fourth, 0.0f, 0};
         const auto filter = hit_rate.filter();
-        CATCH_REQUIRE(!hit_rate.cancel()());
+        CATCH_REQUIRE(!hit_rate.stop()());
         for (size_t id = 1; id < 100; id += 4) {
             filter(id);
         }
-        CATCH_REQUIRE(!hit_rate.cancel()());
+        CATCH_REQUIRE(!hit_rate.stop()());
     }
 
     CATCH_SECTION("Copies share the counts") {
         const auto hit_rate = svs::HitRateFilter{every_fourth, 0.5f, 4};
         const std::function<bool(size_t)> first = hit_rate.filter();
         const std::function<bool(size_t)> second = hit_rate.filter();
-        const std::function<bool()> cancel = hit_rate.cancel();
+        const std::function<bool()> stop = hit_rate.stop();
         first(1);
         first(2);
         second(3);
-        CATCH_REQUIRE(!cancel());
+        CATCH_REQUIRE(!stop());
         second(5);
-        CATCH_REQUIRE(cancel());
+        CATCH_REQUIRE(stop());
+    }
+
+    CATCH_SECTION("Stops on the cancel predicate first") {
+        bool cancelled = false;
+        const auto cancel = [&cancelled]() { return cancelled; };
+        const auto hit_rate = svs::HitRateFilter{every_fourth, 0.5f, 4, cancel};
+        const auto filter = hit_rate.filter();
+        const auto stop = hit_rate.stop();
+        CATCH_REQUIRE(!stop());
+        cancelled = true;
+        CATCH_REQUIRE(stop());
+        CATCH_REQUIRE(!hit_rate.stopped_by_hit_rate());
+        // With both holding, the cancel predicate is the reason.
+        for (size_t i = 0; i < 4; ++i) {
+            filter(1);
+        }
+        CATCH_REQUIRE(stop());
+        CATCH_REQUIRE(!hit_rate.stopped_by_hit_rate());
+        cancelled = false;
+        CATCH_REQUIRE(stop());
+        CATCH_REQUIRE(hit_rate.stopped_by_hit_rate());
     }
 
     CATCH_SECTION("Counts the checks of all threads") {
@@ -106,6 +131,6 @@ CATCH_TEST_CASE("Hit Rate Filter", "[core][filter]") {
         for (auto& thread : threads) {
             thread.join();
         }
-        CATCH_REQUIRE(hit_rate.cancel()());
+        CATCH_REQUIRE(hit_rate.stop()());
     }
 }

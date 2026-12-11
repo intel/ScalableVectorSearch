@@ -769,3 +769,105 @@ CATCH_TEMPLATE_TEST_CASE(
         svs_test::check_cancelled_search(reference, cancelled_search);
     }
 }
+
+CATCH_TEMPLATE_TEST_CASE(
+    "MutableVamana Index Range Search",
+    "[graph_index][dynamic_index][range]",
+    svs::distance::DistanceL2,
+    svs::distance::DistanceIP
+) {
+    using Distance = TestType;
+    using RangeResults = svs::RangeQueryResult<size_t>;
+    using svs::index::vamana::SearchBufferConfig;
+    const size_t num_threads = 2;
+
+    // Labels differ from internal ids, so a result left untranslated fails.
+    // Enough queries for each search thread to get a batch of its own.
+    auto reference = svs_test::FilteredSearchReference<Distance>(64, 1'000'003);
+    const auto& queries = reference.queries();
+    const auto& ids = reference.ids();
+    const auto parameters = reference.range_build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+
+    CATCH_SECTION("Index") {
+        auto index = svs::index::vamana::MutableVamanaIndex(
+            parameters, test_dataset::data_blocked_f32(), ids, Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const auto& cancel,
+                          const auto& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+
+        const auto never = svs::lib::ReturnsFalseType{};
+        const auto unfiltered = svs::index::vamana::AcceptAll{};
+        const auto window_only = SearchBufferConfig{100};
+        const size_t unlimited = svs::index::vamana::no_result_limit;
+
+        // A relabeled entry is returned with its current label.
+        const size_t old_id = ids[43];
+        const size_t new_id = 7;
+        index.replace_external_id(old_id, new_id);
+        reference.relabel(old_id, new_id);
+        const float full_radius = reference.full_radius();
+        const auto either = [=](size_t id) { return id == new_id || id == old_id; };
+        auto results = search(full_radius, window_only, unlimited, never, either).first;
+        CATCH_REQUIRE(reference.check_range(results, full_radius, either) == 1.0);
+
+        // Deleted entries are never returned, before or after consolidation.
+        auto deleted = std::vector<size_t>{};
+        for (size_t i = 0; i < ids.size(); i += 3) {
+            deleted.push_back(ids[i]);
+        }
+        index.delete_entries(deleted);
+        reference.erase(deleted);
+        const float radius = reference.radius_for(200);
+        results = search(radius, window_only, unlimited, never, unfiltered).first;
+        CATCH_REQUIRE(
+            reference.check_range(results, radius, unfiltered) > reference.min_range_recall
+        );
+        // Consolidation costs recall, so only require well-formed rows.
+        index.consolidate();
+        results = search(radius, window_only, unlimited, never, unfiltered).first;
+        reference.check_range(results, radius, unfiltered);
+    }
+
+    CATCH_SECTION("Orchestrator") {
+        auto index = svs::DynamicVamana::build<float>(
+            parameters, test_dataset::data_blocked_f32(), ids, Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const svs::lib::DefaultPredicate& cancel,
+                          const std::function<bool(size_t)>& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+    }
+}

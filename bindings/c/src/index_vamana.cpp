@@ -61,92 +61,46 @@ static_assert(
     "Empty-slot marker differs from the core's"
 );
 
-namespace {
-// Move the entries that hold a real ID to the front of each row (IDs and distances
-// together, as the CSR exporter consumes each row's counted prefix) and set the per-row
-// found counts. Slots left empty (fewer than k live points, a concurrent consolidation or
-// a cancelled search) hold `invalid_id`.
-void compact_found(
-    svs::QueryResult<size_t>& results, std::vector<size_t>& found_per_query
-) {
-    for (size_t i = 0; i < results.n_queries(); ++i) {
-        size_t found = 0;
-        for (size_t j = 0; j < results.n_neighbors(); ++j) {
-            const auto id = results.index(i, j);
-            if (id == invalid_id) {
-                continue;
-            }
-            if (found != j) {
-                results.index(i, found) = id;
-                results.distance(i, found) = results.distance(i, j);
-            }
-            ++found;
-        }
-        found_per_query[i] = found;
-    }
-}
-// Result of a search that was cancelled before it started: no neighbors for any query.
-std::pair<svs::QueryResult<size_t>, std::vector<size_t>>
-cancelled_before_start(size_t num_queries, size_t num_neighbors) {
-    auto results = svs::QueryResult<size_t>(num_queries, num_neighbors);
-    set_empty_result(results);
-    return {std::move(results), std::vector<size_t>(num_queries, 0)};
-}
-} // namespace
-
-std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
+svs_error_code_t IndexVamana::search(
+    SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
     const IDFilterInterface* id_filter,
-    const lib::DefaultPredicate& cancel,
-    std::atomic<bool>* hit_rate_stopped
+    const lib::DefaultPredicate& cancel
 ) {
     auto vamana_search_params =
         std::static_pointer_cast<AlgorithmVamana::SearchParams>(search_params);
-    auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
 
     auto params = index.get_search_parameters();
     if (vamana_search_params) {
         vamana_search_params->apply_to(params);
-    }
-
-    // Checked after the arguments are validated, so an invalid call reports its own error.
-    if (cancel()) {
-        return cancelled_before_start(queries.size(), num_neighbors);
-    }
-
-    if (id_filter == nullptr) {
-        index.search(results.view(), queries, params, cancel);
-        auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
-        compact_found(results, found_neighbors_per_query);
-        return {std::move(results), std::move(found_neighbors_per_query)};
     }
 
     std::mt19937 rng(42);
     std::uniform_int_distribution<size_t> dist(0, index.size() - 1);
     auto sample_generator = [&]() -> size_t { return dist(rng); };
 
-    auto found_neighbors_per_query = filtered_topk_search(
+    return filtered_topk_search(
         index,
-        results,
+        out_results,
         queries,
+        num_neighbors,
         params,
         id_filter,
         sample_generator,
-        cancel,
-        hit_rate_stopped
+        cancel
     );
-    return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
-void IndexVamana::search_range(
+svs_error_code_t IndexVamana::search_range(
     SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     float radius,
     size_t max_results,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
-    const IDFilterInterface* id_filter
+    const IDFilterInterface* id_filter,
+    const lib::DefaultPredicate& cancel
 ) {
     auto vamana_search_params =
         std::static_pointer_cast<AlgorithmVamana::SearchParams>(search_params);
@@ -156,15 +110,20 @@ void IndexVamana::search_range(
         vamana_search_params->apply_to(params);
     }
 
-    filtered_range_search(
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<size_t> dist(0, index.size() - 1);
+    auto sample_generator = [&]() -> size_t { return dist(rng); };
+
+    return filtered_range_search(
         index,
         out_results,
         queries,
         radius,
         max_results,
-        to_distance_type(builder->distance_metric),
         params,
-        id_filter
+        id_filter,
+        sample_generator,
+        cancel
     );
 }
 
@@ -222,56 +181,43 @@ std::function<size_t()> DynamicIndexVamana::make_sample_generator() const {
     };
 }
 
-std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::search(
+svs_error_code_t DynamicIndexVamana::search(
+    SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
     const IDFilterInterface* id_filter,
-    const lib::DefaultPredicate& cancel,
-    std::atomic<bool>* hit_rate_stopped
+    const lib::DefaultPredicate& cancel
 ) {
     auto lock = read_lock();
     auto vamana_search_params =
         std::static_pointer_cast<AlgorithmVamana::SearchParams>(search_params);
-    auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
 
     auto params = index.get_search_parameters();
     if (vamana_search_params) {
         vamana_search_params->apply_to(params);
     }
 
-    // Checked after the arguments are validated, so an invalid call reports its own error.
-    if (cancel()) {
-        return cancelled_before_start(queries.size(), num_neighbors);
-    }
-
-    if (id_filter == nullptr) {
-        index.search(results.view(), queries, params, cancel);
-        auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
-        compact_found(results, found_neighbors_per_query);
-        return {std::move(results), std::move(found_neighbors_per_query)};
-    }
-
-    auto found_neighbors_per_query = filtered_topk_search(
+    return filtered_topk_search(
         index,
-        results,
+        out_results,
         queries,
+        num_neighbors,
         params,
         id_filter,
         make_sample_generator(),
-        cancel,
-        hit_rate_stopped
+        cancel
     );
-    return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
-void DynamicIndexVamana::search_range(
+svs_error_code_t DynamicIndexVamana::search_range(
     SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     float radius,
     size_t max_results,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
-    const IDFilterInterface* id_filter
+    const IDFilterInterface* id_filter,
+    const lib::DefaultPredicate& cancel
 ) {
     auto lock = read_lock();
     auto vamana_search_params =
@@ -282,15 +228,16 @@ void DynamicIndexVamana::search_range(
         vamana_search_params->apply_to(params);
     }
 
-    filtered_range_search(
+    return filtered_range_search(
         index,
         out_results,
         queries,
         radius,
         max_results,
-        to_distance_type(builder->distance_metric),
         params,
-        id_filter
+        id_filter,
+        make_sample_generator(),
+        cancel
     );
 }
 
@@ -394,13 +341,13 @@ ConcurrentIndexVamana::ConcurrentIndexVamana(
 )
     : DynamicIndexVamana(builder, std::move(index), sync_kind) {}
 
-std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::search(
+svs_error_code_t ConcurrentIndexVamana::search(
+    SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
     const IDFilterInterface* id_filter,
-    const lib::DefaultPredicate& cancel,
-    std::atomic<bool>* hit_rate_stopped
+    const lib::DefaultPredicate& cancel
 ) {
     assert(sync_kind == SVS_SYNC_KIND_FINE_GRAIN);
     if (queries.size() > 1) {
@@ -409,17 +356,18 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::
         );
     }
     return DynamicIndexVamana::search(
-        queries, num_neighbors, search_params, id_filter, cancel, hit_rate_stopped
+        out_results, queries, num_neighbors, search_params, id_filter, cancel
     );
 }
 
-void ConcurrentIndexVamana::search_range(
+svs_error_code_t ConcurrentIndexVamana::search_range(
     SearchResults& out_results,
     svs::data::ConstSimpleDataView<float> queries,
     float radius,
     size_t max_results,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
-    const IDFilterInterface* id_filter
+    const IDFilterInterface* id_filter,
+    const lib::DefaultPredicate& cancel
 ) {
     assert(sync_kind == SVS_SYNC_KIND_FINE_GRAIN);
     if (queries.size() > 1) {
@@ -427,8 +375,8 @@ void ConcurrentIndexVamana::search_range(
             "FINE GRAIN dynamic index only supports searching one query at a time."
         );
     }
-    DynamicIndexVamana::search_range(
-        out_results, queries, radius, max_results, search_params, id_filter
+    return DynamicIndexVamana::search_range(
+        out_results, queries, radius, max_results, search_params, id_filter, cancel
     );
 }
 
