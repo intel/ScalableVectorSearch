@@ -232,7 +232,7 @@ std::shared_ptr<DynamicIndex> IndexBuilder::copy_dynamic(
     // The concurrent index may be updated under the shared lock, so reading its whole
     // state needs the exclusive one.
     std::shared_lock<std::shared_mutex> src_read_lock;
-    std::unique_lock<std::shared_mutex> src_write_lock;
+    DynamicIndex::WriteLock src_write_lock;
     if (src_concurrent) {
         src_write_lock = vamana_index->write_lock();
     } else {

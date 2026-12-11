@@ -23,6 +23,7 @@
 #include "svs/index/vamana/consolidate.h"
 #include "svs/index/vamana/extensions.h"
 #include "svs/lib/array.h"
+#include "svs/lib/misc.h"
 #include "svs/lib/threads.h"
 #include "svs/lib/timing.h"
 
@@ -59,11 +60,14 @@ template <std::integral I> struct ConsolidateThreadLocal {
     // Type Aliases
     using set_type = tsl::robin_set<I, std::hash<I>, std::equal_to<I>, allocator_type<I>>;
     using neighbor_vector_type = std::vector<Neighbor<I>, allocator_type<Neighbor<I>>>;
+    using walk_type = std::vector<I, allocator_type<I>>;
 
     // Members
     set_type all_candidates{};
     neighbor_vector_type valid_candidates{};
     std::vector<I, allocator_type<I>> final_candidates{};
+    walk_type walk{};
+    set_type visited{};
 };
 
 template <
@@ -83,6 +87,7 @@ class GraphConsolidator {
 
     using set_type = typename scratch_type::set_type;
     using neighbor_vector_type = typename scratch_type::neighbor_vector_type;
+    using walk_type = typename scratch_type::walk_type;
 
     // Members
   private:
@@ -113,33 +118,72 @@ class GraphConsolidator {
 
     ///
     /// Add all neighbors and neighbor-of-deleted-neighbors to the set `all_candidates`.
+    /// When a deleted neighbor leads only to ineligible vertices (or `src`), read their
+    /// neighbors too, level by level, until a level gives an eligible vertex. This keeps
+    /// a route out of `src`, e.g. for a deleted entry point.
     ///
     /// @param all_candidates In-out parameter. After this function call, `all_candidates`
     ///        will contain the full set of neighbor candidate indices.
+    /// @param walk Scratch: the vertices the walk visits, in level order.
+    /// @param visited Scratch: the same vertices as `walk`, for lookup.
+    /// @param src The vertex being processed.
     /// @param neighbors The current neighbors of the vertex being processed.
     /// @param is_deleted Callable functor returning `true` of a vertex is deleted.
+    /// @param eligible Callable functor returning `true` if a vertex may get a new edge.
     ///
-    template <typename Neighbors, typename Deleted>
+    template <typename Neighbors, typename Deleted, typename Eligible>
     void populate_candidates(
-        set_type& all_candidates, const Neighbors& neighbors, const Deleted& is_deleted
+        set_type& all_candidates,
+        walk_type& walk,
+        set_type& visited,
+        I src,
+        const Neighbors& neighbors,
+        const Deleted& is_deleted,
+        const Eligible& eligible
     ) const {
         all_candidates.clear();
         for (auto dst : neighbors) {
             if (is_deleted(dst)) {
-                // SeqLock retry: a concurrent consolidate may be writing dst's
-                // neighbors if dst is not deleted in the other consolidate's view.
-                for (;;) {
-                    auto maybe_seq = graph_.seq_counters()[dst].read_begin();
-                    if (!maybe_seq) {
+                // Erase only the last walk's vertices: clear() walks every bucket.
+                for (auto v : walk) {
+                    visited.erase(v);
+                }
+                walk.clear();
+                bool found = false;
+                size_t next = 0;
+                size_t level_end = 0;
+                for (I node = dst;;) {
+                    // SeqLock retry: a concurrent consolidate may be writing node's
+                    // neighbors if node is not deleted in the other consolidate's view.
+                    for (;;) {
+                        auto maybe_seq = graph_.seq_counters()[node].read_begin();
+                        if (!maybe_seq) {
+                            svs::detail::pause();
+                            continue;
+                        }
+                        const auto& others = graph_.get_node(node);
+                        // A new neighbor must be eligible: another consolidation may
+                        // already have collected the in-neighbors of a Deleted one.
+                        for (auto other : others) {
+                            if (eligible(other)) {
+                                all_candidates.insert(other);
+                                found = found || other != src;
+                            } else if (other != src && visited.insert(other).second) {
+                                walk.push_back(other);
+                            }
+                        }
+                        if (graph_.seq_counters()[node].read_validate(*maybe_seq)) {
+                            break;
+                        }
                         svs::detail::pause();
-                        continue;
                     }
-                    const auto& others = graph_.get_node(dst);
-                    all_candidates.insert(others.begin(), others.end());
-                    if (graph_.seq_counters()[dst].read_validate(*maybe_seq)) {
-                        break;
+                    if (next == level_end) {
+                        if (found || next == walk.size()) {
+                            break;
+                        }
+                        level_end = walk.size();
                     }
-                    svs::detail::pause();
+                    node = walk[next++];
                 }
             } else {
                 all_candidates.insert(dst);
@@ -147,19 +191,29 @@ class GraphConsolidator {
         }
     }
 
-    template <data::AccessorFor<Data> Accessor, typename SelfDistance, typename Deleted>
-    void filter_candidates(
+    template <
+        data::AccessorFor<Data> Accessor,
+        typename SelfDistance,
+        typename Deleted,
+        typename Eligible = lib::ReturnsTrueType>
+    bool filter_candidates(
         neighbor_vector_type& valid_candidates,
         const set_type& all_candidates,
         const datum_type& src_data,
         const Accessor& accessor,
         SelfDistance& distance,
-        const Deleted& is_deleted
+        const Deleted& is_deleted,
+        const Eligible& eligible = {}
     ) const {
         distance::maybe_fix_argument(distance, src_data);
         valid_candidates.clear();
         for (auto dst : all_candidates) {
             if (is_deleted(dst)) {
+                // The walk cannot collect a candidate that fails both predicates.
+                // If it was reclaimed since collection, retry through its retained list.
+                if (!eligible(dst)) {
+                    return false;
+                }
                 continue;
             }
 
@@ -169,16 +223,18 @@ class GraphConsolidator {
         }
 
         std::sort(valid_candidates.begin(), valid_candidates.end(), Compare{});
+        return true;
     }
 
-    template <typename GlobalIds, typename Deleted>
+    template <typename GlobalIds, typename Deleted, typename Eligible>
     void generate_updates(
         const GlobalIds& global_ids,
         const threads::UnitRange<size_t>& local_ids,
         ConsolidateThreadLocal<I>& tls,
-        const Deleted& is_deleted
+        const Deleted& is_deleted,
+        const Eligible& eligible
     ) const {
-        auto& [all_candidates, valid_candidates, final_candidates] = tls;
+        auto& [all_candidates, valid_candidates, final_candidates, walk, visited] = tls;
 
         auto build_adaptor = extensions::build_adaptor(data_, distance_);
 
@@ -186,7 +242,7 @@ class GraphConsolidator {
         auto&& general_distance = build_adaptor.general_distance();
 
         for (auto i : local_ids) {
-            size_t src = global_ids[i];
+            I src = global_ids[i];
 
             if (is_deleted(src)) {
                 continue;
@@ -199,32 +255,44 @@ class GraphConsolidator {
                 continue;
             }
 
-            // Other nodes still use seqlock validation in populate_candidates().
-            populate_candidates(all_candidates, neighbors, is_deleted);
-            filter_candidates(
-                valid_candidates,
-                all_candidates,
-                accessor(data_, src),
-                accessor,
-                general_distance,
-                is_deleted
-            );
-
-            size_t new_candidate_size =
-                std::min(valid_candidates.size(), params_.max_candidate_pool_size);
-            valid_candidates.resize(new_candidate_size);
-            heuristic_prune_neighbors(
-                prune_strategy(distance_),
-                params_.prune_to,
-                params_.alpha,
-                data_,
-                accessor,
-                general_distance,
-                src,
-                lib::as_const_span(valid_candidates),
-                final_candidates
-            );
-            graph_.replace_node(src, lib::as_const_span(final_candidates), node_lock);
+            const auto& src_data = accessor(data_, src);
+            // A concurrent deletion can invalidate the neighbor that stopped the walk.
+            // Keep the old edges until the replacement can be published in full.
+            for (;;) {
+                populate_candidates(
+                    all_candidates, walk, visited, src, neighbors, is_deleted, eligible
+                );
+                if (!filter_candidates(
+                        valid_candidates,
+                        all_candidates,
+                        src_data,
+                        accessor,
+                        general_distance,
+                        is_deleted,
+                        eligible
+                    )) {
+                    continue;
+                }
+                valid_candidates.resize(
+                    std::min(valid_candidates.size(), params_.max_candidate_pool_size)
+                );
+                heuristic_prune_neighbors(
+                    prune_strategy(distance_),
+                    params_.prune_to,
+                    params_.alpha,
+                    data_,
+                    accessor,
+                    general_distance,
+                    src,
+                    lib::as_const_span(valid_candidates),
+                    final_candidates
+                );
+                if (graph_.try_replace_node(
+                        src, lib::as_const_span(final_candidates), node_lock, eligible
+                    )) {
+                    break;
+                }
+            }
         }
     }
 
@@ -235,12 +303,12 @@ class GraphConsolidator {
     /// the driver every non-deleted node from both.
     ///
     template <typename DeletedSet, typename Deleted>
-    std::vector<size_t>
+    std::vector<I>
     gather_work_set(const DeletedSet& deleted_ids, const Deleted& is_deleted) const {
         auto* reverse_edges = graph_.reverse_edges();
         assert(reverse_edges != nullptr);
 
-        tsl::robin_set<size_t> work{};
+        tsl::robin_set<I> work{};
         for (auto d : deleted_ids) {
             if (!is_deleted(d)) {
                 continue;
@@ -254,14 +322,16 @@ class GraphConsolidator {
             reverse_edges->collect(lib::narrow_cast<I>(d), work, is_deleted);
             reverse_edges->reset_node(lib::narrow_cast<I>(d));
         }
-        return std::vector<size_t>(work.begin(), work.end());
+        return std::vector<I>(work.begin(), work.end());
     }
 
     ///
     /// Update an explicit list of source nodes `work_ids`.
     ///
-    template <typename Deleted>
-    void run_driver(const std::vector<size_t>& work_ids, const Deleted& is_deleted) {
+    template <typename Deleted, typename Eligible>
+    void run_driver(
+        const std::vector<I>& work_ids, const Deleted& is_deleted, const Eligible& eligible
+    ) {
         const size_t num_work = work_ids.size();
         const size_t update_batch_size = std::min(params_.update_batch_size, num_work);
         const size_t thread_batch_size = 500;
@@ -271,8 +341,7 @@ class GraphConsolidator {
         size_t start = 0;
         while (start < num_work) {
             size_t stop = std::min(num_work, start + update_batch_size);
-            auto global_ids =
-                std::span<const size_t>(work_ids).subspan(start, stop - start);
+            auto global_ids = std::span<const I>(work_ids).subspan(start, stop - start);
             threads::UnitRange<size_t> local_range{0, global_ids.size()};
 
             threads::parallel_for(
@@ -284,7 +353,8 @@ class GraphConsolidator {
                         global_ids,
                         threads::UnitRange(local_ids),
                         thread_local_scratch,
-                        is_deleted
+                        is_deleted,
+                        eligible
                     );
                 }
             );
@@ -296,12 +366,15 @@ class GraphConsolidator {
     ///
     /// Reverse-edge-driven consolidation: process only the in-neighbors of the deleted
     /// nodes `deleted_ids`, discovered via the graph's reverse-edge index.
+    /// `eligible` returns `true` if a vertex may get a new edge.
     ///
-    template <typename DeletedSet, typename Deleted>
-    void operator()(const DeletedSet& deleted_ids, const Deleted& is_deleted) {
+    template <typename DeletedSet, typename Deleted, typename Eligible>
+    void operator()(
+        const DeletedSet& deleted_ids, const Deleted& is_deleted, const Eligible& eligible
+    ) {
         auto work_ids = gather_work_set(deleted_ids, is_deleted);
         assert(int(work_ids.size()) > -1);
-        run_driver(work_ids, is_deleted);
+        run_driver(work_ids, is_deleted, eligible);
     }
 
     ///
@@ -316,9 +389,9 @@ class GraphConsolidator {
         const size_t update_batch_size = std::min(params_.update_batch_size, num_nodes);
         const size_t thread_batch_size = 500;
 
-        size_t start = 0;
+        I start = 0;
         while (start < num_nodes) {
-            size_t stop = std::min(num_nodes, start + update_batch_size);
+            I stop = lib::narrow_cast<I>(std::min(num_nodes, start + update_batch_size));
 
             // Generate updates.
             threads::UnitRange global_ids{start, stop};
@@ -331,7 +404,8 @@ class GraphConsolidator {
                         global_ids,
                         threads::UnitRange(local_ids),
                         thread_local_scratch,
-                        is_deleted
+                        is_deleted,
+                        lib::ReturnsTrueType{}
                     );
                 }
             );
@@ -366,6 +440,7 @@ void consolidate(
 ///
 /// Reverse-edge-driven consolidation over an explicit deleted set `deleted_ids`. Requires
 /// `graph.reverse_edges() != nullptr`; only the in-neighbors of `deleted_ids` are visited.
+/// `eligible` returns `true` if a vertex may get a new edge.
 ///
 template <
     graphs::MemoryGraph Graph,
@@ -373,7 +448,8 @@ template <
     threads::ThreadPool Pool,
     typename Distance,
     typename DeletedSet,
-    typename Deleted>
+    typename Deleted,
+    typename Eligible>
 void consolidate(
     Graph& graph,
     const Data& data,
@@ -383,11 +459,12 @@ void consolidate(
     float alpha,
     const Distance& distance,
     const DeletedSet& deleted_ids,
-    Deleted&& is_deleted
+    Deleted&& is_deleted,
+    const Eligible& eligible
 ) {
     ConsolidationParameters params{200'000, prune_to, max_candidate_pool_size, alpha};
     auto consolidator = GraphConsolidator{graph, data, threadpool, distance, params};
-    consolidator(deleted_ids, is_deleted);
+    consolidator(deleted_ids, is_deleted, eligible);
 }
 
 } // namespace svs::index::vamana::concurrent
