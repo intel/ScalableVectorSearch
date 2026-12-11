@@ -822,7 +822,10 @@ CATCH_TEST_CASE("C API Dynamic Index Sync Kind Memory", "[c_api][index][dynamic]
     // The concurrent index also keeps reverse edges, counted as graph memory.
     CATCH_REQUIRE(fine_grain.graph_bytes > regular.graph_bytes);
     CATCH_REQUIRE(fine_grain.data_bytes == regular.data_bytes);
-    CATCH_REQUIRE(fine_grain.metadata_bytes == regular.metadata_bytes);
+    // The concurrent index also keeps the sum of its Valid vectors.
+    CATCH_REQUIRE(
+        fine_grain.metadata_bytes == regular.metadata_bytes + DIMENSION * sizeof(double)
+    );
 
     svs_index_h index = fx.build(SVS_SYNC_KIND_FINE_GRAIN);
     CATCH_REQUIRE(index != nullptr);
