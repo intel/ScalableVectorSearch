@@ -257,6 +257,18 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         return std::unique_lock<SpinLock>{node_locks_[i]};
     }
 
+    /// Map each neighbor of ``i`` by ``f`` in place, without changing the reverse edges.
+    template <typename F> void remap_node(Idx i, const F& f) {
+        std::lock_guard lock{node_locks_[i]};
+        std::span<Idx> raw_data = data_.get_datum(i);
+        const Idx size = std::min(relaxed_load(raw_data[0]), max_degree_);
+        auto seq = seq_counters_[i].begin_write();
+        for (Idx j = 0; j < size; ++j) {
+            relaxed_store(raw_data[1 + j], f(relaxed_load(raw_data[1 + j])));
+        }
+        seq_counters_[i].end_write(seq);
+    }
+
     /// Replace under an already-held source lock, without acquiring it twice.
     ///
     /// `eligible` is checked for each new neighbor after its reverse edge is recorded,

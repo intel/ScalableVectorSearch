@@ -536,8 +536,23 @@ class VamanaBuilder {
             threadpool_,
             range,
             [&](const auto& is, uint64_t SVS_UNUSED(tid)) {
+                std::vector<Idx> neighbors{};
                 for (auto node_id : is) {
-                    for (auto other_id : graph_.get_node(node_id)) {
+                    // Other threads change this list: copy it under its seqlock.
+                    for (;;) {
+                        auto maybe_seq = graph_.seq_counters()[node_id].read_begin();
+                        if (!maybe_seq) {
+                            svs::detail::pause();
+                            continue;
+                        }
+                        const auto& list = graph_.get_node(node_id);
+                        neighbors.assign(list.begin(), list.end());
+                        if (graph_.seq_counters()[node_id].read_validate(*maybe_seq)) {
+                            break;
+                        }
+                        svs::detail::pause();
+                    }
+                    for (auto other_id : neighbors) {
                         // graph_.add_edge is atomic under node_locks_[other_id].
                         // If it reports Full, route to the overflow buffer —
                         // no TOCTOU race between a pre-check and the insert.
