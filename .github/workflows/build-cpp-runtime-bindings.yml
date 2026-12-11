@@ -225,16 +225,18 @@ jobs:
           HEADER_SUBDIR: include/svs/runtime
           SUPPRESSIONS: .github/abi-suppressions.yml
           POLICY: strict_abi
+          # Via env so no expression is pasted into the script; ref_name can hold shell.
+          BASELINE_LABEL: ${{ steps.baseline.outputs.label }}
+          SUBJECT_LABEL: ${{ github.event.pull_request.number && format('PR {0}', github.event.pull_request.number) || github.ref_name }}
         run: |
-          label='${{ github.event.pull_request.number && format('PR {0}', github.event.pull_request.number) || github.ref_name }}'
           rc=0
           .github/scripts/abi-check.sh \
-            '${{ steps.baseline.outputs.label }}' baseline/svs-cpp-runtime-bindings.tar.gz \
-            "$label" current/svs-cpp-runtime-bindings.tar.gz || rc=$?
+            "$BASELINE_LABEL" baseline/svs-cpp-runtime-bindings.tar.gz \
+            "$SUBJECT_LABEL" current/svs-cpp-runtime-bindings.tar.gz || rc=$?
 
           if [ -s abi-report.md ]; then
             {
-              echo "## ABI vs ${{ steps.baseline.outputs.label }}"
+              echo "## ABI vs $BASELINE_LABEL"
               cat abi-report.md
             } >> "$GITHUB_STEP_SUMMARY"
           fi
