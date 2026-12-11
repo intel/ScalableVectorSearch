@@ -97,13 +97,13 @@ inline constexpr std::string_view name(SlotMetadata metadata) {
 /// @brief What the concurrent index's `delete_entries()` reports for a later
 /// `consolidate_edges_of()`.
 ///
-/// Internal IDs change only when the index is compacted, so the IDs are valid only
-/// while `epoch` matches the index.
+/// A compaction invalidates the response. Online reclamation invalidates each
+/// reclaimed slot independently, including when another vector reuses the slot.
 ///
 struct DeleteResponse {
     /// Internal IDs of the entries the call deleted.
     std::vector<size_t> internal_ids;
-    /// Compaction epoch of the index when they were deleted.
+    /// Storage epoch of the index when they were deleted.
     size_t epoch = 0;
 };
 

@@ -45,14 +45,20 @@
 
 // stl
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <span>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cc = svs::index::vamana::concurrent;
@@ -190,6 +196,23 @@ void add_batch(
     }
     index.add_points(batch, batch_ids);
 }
+
+// Pause the caller after scoring finishes and before search translates the batch.
+struct InlinePool {
+    std::function<void()>* after_job;
+    std::thread::id search_thread;
+
+    size_t size() const { return 1; }
+
+    void parallel_for(std::function<void(size_t)> job, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            job(i);
+        }
+        if (std::this_thread::get_id() == search_thread && *after_job) {
+            std::exchange(*after_job, {})();
+        }
+    }
+};
 
 } // namespace
 
@@ -580,4 +603,253 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex batch iterator", "[concurrent][in
         CATCH_REQUIRE(bad_ids.load() == 0);
         CATCH_REQUIRE(batches_completed.load() > 0);
     }
+}
+
+CATCH_TEST_CASE(
+    "Delete response survives only its slot incarnation", "[concurrent][slot_epoch]"
+) {
+    const std::array<size_t, 3> ids{100, 101, 102};
+    auto index = build_index({0, 1, 2}, 1, ids, 1);
+    const size_t slot = (index->entry_point() + 1) % ids.size();
+    const size_t other = (slot + 1) % ids.size();
+    svs::index::vamana::DeleteResponse old, replacement;
+    CATCH_REQUIRE(index->delete_entries(std::array{ids[slot], ids[other]}, &old) == 2);
+    CATCH_REQUIRE(index->consolidate(std::array{ids[slot]}) == 1);
+
+    const std::array<size_t, 1> fresh{103};
+    CATCH_REQUIRE(
+        index->add_points(make_dataset({10}, 1), fresh, true) == std::vector<size_t>{slot}
+    );
+    CATCH_REQUIRE(index->delete_entries(fresh, &replacement) == 1);
+
+    // The other member of the original batch still names its own deletion.
+    CATCH_REQUIRE(index->consolidate_edges_of(old) == 1);
+    CATCH_REQUIRE(index->translate_internal_id(slot) == fresh.front());
+    CATCH_REQUIRE(index->consolidate_edges_of(replacement) == 1);
+}
+
+CATCH_TEST_CASE("Node read detects 128 completed writes", "[concurrent][slot_epoch]") {
+    svs::SeqLockCounter counter;
+    const auto before = counter.read_begin();
+    CATCH_REQUIRE(before.has_value());
+    for (size_t i = 0; i < 128; ++i) {
+        counter.end_write(counter.begin_write());
+    }
+    CATCH_REQUIRE_FALSE(counter.read_validate(*before));
+    CATCH_REQUIRE(counter.read_validate(counter.read_begin().value()));
+}
+
+CATCH_TEST_CASE(
+    "Iterator rescans reused slots between batches", "[concurrent][slot_epoch]"
+) {
+    const std::array<size_t, 3> ids{100, 101, 102};
+    auto index = build_index({0, 1, 2}, 1, ids, 1);
+    const std::array query{0.0f};
+    auto iterator = index->make_batch_iterator(std::span<const float>(query));
+    iterator.next(1);
+    CATCH_REQUIRE(iterator.size() == 1);
+    CATCH_REQUIRE(iterator.begin()->id() == ids[0]);
+
+    const size_t slot = index->entry_point() == 1 ? 2 : 1;
+    const std::array old{ids[slot]};
+    const std::array<size_t, 1> fresh{103};
+    CATCH_REQUIRE(index->delete_entries(old) == 1);
+    CATCH_REQUIRE(index->consolidate(old) == 1);
+    CATCH_REQUIRE(
+        index->add_points(make_dataset({10}, 1), fresh, true) == std::vector<size_t>{slot}
+    );
+    iterator.next(2);
+    CATCH_REQUIRE(iterator.size() == 2);
+    for (const auto& neighbor : iterator) {
+        CATCH_REQUIRE(
+            neighbor.distance() ==
+            index->get_distance(neighbor.id(), std::span<const float>(query))
+        );
+    }
+}
+
+CATCH_TEST_CASE(
+    "Concurrent deleters and cleaners count each removal once", "[concurrent][slot_epoch]"
+) {
+    std::vector<size_t> ids(32);
+    std::iota(ids.begin(), ids.end(), 100);
+    auto index = build_index(random_vectors(ids.size(), kDim, 7), kDim, ids, 1);
+    std::barrier start{2};
+    std::array<size_t, 2> deletions{}, cleaned{};
+    std::array<svs::index::vamana::DeleteResponse, 2> responses;
+    auto remove = [&](size_t worker) {
+        start.arrive_and_wait();
+        deletions[worker] = index->delete_entries(ids, &responses[worker]);
+        start.arrive_and_wait();
+        cleaned[worker] = index->consolidate(ids);
+    };
+    std::thread peer{remove, 1};
+    remove(0);
+    peer.join();
+    CATCH_REQUIRE(index->size() == 0);
+    CATCH_REQUIRE(deletions[0] + deletions[1] == ids.size());
+    CATCH_REQUIRE(cleaned[0] + cleaned[1] == ids.size());
+    std::vector<size_t> slots;
+    for (size_t i = 0; i < responses.size(); ++i) {
+        const auto& entries = responses[i].internal_ids;
+        CATCH_REQUIRE(entries.size() == deletions[i]);
+        slots.insert(slots.end(), entries.begin(), entries.end());
+    }
+    std::sort(slots.begin(), slots.end());
+    CATCH_REQUIRE(std::adjacent_find(slots.begin(), slots.end()) == slots.end());
+}
+
+CATCH_TEST_CASE("Size waits for publication to finish", "[concurrent][slot_epoch]") {
+    cc::detail::LiveCount count{1};
+    std::promise<void> first_visible, finish_publication, sampling;
+    auto finish = finish_publication.get_future();
+    auto add = std::async(std::launch::async, [&] {
+        count.publish(2, [&] {
+            first_visible.set_value();
+            finish.wait();
+        });
+    });
+    first_visible.get_future().wait();
+    auto sample = std::async(std::launch::async, [&] {
+        sampling.set_value();
+        return count.get();
+    });
+    sampling.get_future().wait();
+    auto paused = sample.wait_for(std::chrono::milliseconds(50));
+    finish_publication.set_value();
+    add.get();
+    CATCH_REQUIRE(paused == std::future_status::timeout);
+    CATCH_REQUIRE(sample.get() == 3);
+}
+
+CATCH_TEST_CASE(
+    "Batch search retains the scored vector through translation", "[concurrent][slot_epoch]"
+) {
+    const std::array<size_t, 3> ids{100, 101, 102};
+    ConcurrentData data(3, 1);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const std::array row{10.0f * i};
+        data.set_datum(i, std::span(row));
+    }
+    std::function<void()> after_job;
+    const auto build = svs::index::vamana::VamanaBuildParameters{1.2f, 4, 8, 16, 4, true};
+    ConcurrentIndex index(
+        build,
+        std::move(data),
+        ids,
+        Distance{},
+        InlinePool{&after_job, std::this_thread::get_id()}
+    );
+    const size_t slot = index.entry_point() == 0 ? 1 : 0;
+    const auto query = make_dataset({10.0f * slot}, 1);
+    svs::QueryResult<size_t> result(1, 1);
+
+    std::promise<void> deletion_finished;
+    std::future<std::vector<size_t>> replacement;
+    after_job = [&] {
+        replacement = std::async(std::launch::async, [&] {
+            const std::array target{ids[slot]};
+            index.delete_entries(target);
+            deletion_finished.set_value();
+            index.consolidate(target);
+            return index.add_points(
+                make_dataset({1000.0f}, 1), std::array<size_t, 1>{200}, true
+            );
+        });
+        deletion_finished.get_future().wait();
+        replacement.wait_for(std::chrono::milliseconds(250));
+    };
+    index.search(result.view(), query.cview(), index.get_search_parameters());
+    CATCH_REQUIRE(replacement.valid());
+    CATCH_REQUIRE(replacement.get() == std::vector<size_t>{slot});
+    CATCH_REQUIRE(result.index(0, 0) == ids[slot]);
+    CATCH_REQUIRE(result.distance(0, 0) == 0.0f);
+}
+
+CATCH_TEST_CASE(
+    "Concurrent exhaustive search ranks live external IDs after mutation",
+    "[concurrent][exhaustive]"
+) {
+    const std::vector<float> rows{0, 4, 11, 21, 38, 60};
+    const std::vector<size_t> ids{4, 1, 5, 0, 2, 3};
+    auto index = build_index(rows, 1, ids, 2);
+    const auto queries = make_dataset({9, 39}, 1);
+    std::unordered_set<size_t> live(ids.begin(), ids.end());
+    std::vector<float> coordinate(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+        coordinate[ids[i]] = rows[i];
+
+    auto check = [&]<typename I>() {
+        const size_t k = 5;
+        svs::QueryResult<I> out(2, k);
+        index->exhaustive_search(queries.cview(), k, out.view());
+        auto truth = ground_truth(coordinate, live, {9, 39}, 1, k);
+        for (size_t q = 0; q < 2; ++q) {
+            for (size_t j = 0; j < truth[q].size(); ++j) {
+                const auto id = truth[q][j];
+                CATCH_REQUIRE(out.index(q, j) == id);
+                const float delta = queries.get_datum(q)[0] - coordinate[id];
+                CATCH_REQUIRE(out.distance(q, j) == delta * delta);
+            }
+            for (size_t j = truth[q].size(); j < k; ++j)
+                CATCH_REQUIRE(out.index(q, j) == std::numeric_limits<I>::max());
+        }
+    };
+    check.template operator()<size_t>();
+    const std::array<size_t, 2> removed{1, 2};
+    CATCH_REQUIRE(index->delete_entries(removed) == removed.size());
+    for (auto id : removed)
+        live.erase(id);
+    check.template operator()<size_t>();
+    index->consolidate();
+    index->compact();
+    check.template operator()<uint32_t>();
+    const auto narrow_marker = std::numeric_limits<uint32_t>::max();
+    if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+        CATCH_REQUIRE(
+            index->replace_external_id(5, narrow_marker) == cc::ReplaceExternalIdResult::Ok
+        );
+        svs::QueryResult<uint32_t> narrow(2, 5);
+        CATCH_REQUIRE_THROWS_AS(
+            index->exhaustive_search(queries.cview(), 5, narrow.view()), svs::ANNException
+        );
+    }
+    const auto wrong_dimensions = make_dataset({1, 2}, 2);
+    svs::QueryResult<size_t> single(1, 1);
+    CATCH_REQUIRE_THROWS_AS(
+        index->exhaustive_search(wrong_dimensions.cview(), 1, single.view()),
+        svs::ANNException
+    );
+    CATCH_REQUIRE_THROWS_AS(
+        index->exhaustive_search(queries.cview(), 1, single.view()), svs::ANNException
+    );
+    svs::QueryResult<size_t> empty(2, 0);
+    index->exhaustive_search(queries.cview(), 0, empty.view());
+    CATCH_REQUIRE_THROWS_AS(
+        index->exhaustive_search(queries.cview(), 1, empty.view()), svs::ANNException
+    );
+}
+
+CATCH_TEST_CASE("Flat scan finishes when its dataset grows", "[concurrent][exhaustive]") {
+    cc::SegmentedBlockedData<float> data(1, 1);
+    const auto queries = make_dataset({1}, 1);
+    data.set_datum(0, queries.get_datum(0));
+    std::function<void()> after_job;
+    auto flat = svs::index::flat::temporary_flat_index(
+        data,
+        svs::distance::DistanceL2{},
+        InlinePool{&after_job, std::this_thread::get_id()}
+    );
+    after_job = [&] { data.resize(2); };
+    // Bound the old loop: it kept polling after reaching its original stop.
+    size_t polls = 0;
+    const size_t poll_limit = 16;
+    svs::QueryResult<size_t> out(1, 1);
+    flat.search(out.view(), queries.cview(), flat.get_search_parameters(), [&] {
+        return ++polls == poll_limit;
+    });
+    CATCH_REQUIRE(data.size() == 2);
+    CATCH_REQUIRE(polls < poll_limit);
+    CATCH_REQUIRE(out.index(0, 0) == 0);
+    CATCH_REQUIRE(out.distance(0, 0) == 0.0f);
 }
