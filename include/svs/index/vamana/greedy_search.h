@@ -98,6 +98,36 @@ template <std::integral I>
 EntryPointInitializer(std::span<const I>) -> EntryPointInitializer<I>;
 
 /////
+///// Search Termination
+/////
+
+/// @brief The default stop predicate of ``greedy_search``: the search buffer decides.
+struct DefaultStop {
+    template <typename Buffer> constexpr bool operator()(const Buffer& buffer) const {
+        return buffer.done();
+    }
+};
+
+///
+/// @brief Stop predicate ending the search when ``base`` does or when ``early`` asks to.
+///
+/// ``early`` takes no arguments, is invoked before each graph hop and returns ``true`` to
+/// end the search of that query, which then keeps the results found so far. The index
+/// search methods pass their ``cancel`` argument.
+///
+template <typename Base, typename Early> struct EarlyStop {
+    template <typename Buffer> constexpr bool operator()(const Buffer& buffer) const {
+        return base(buffer) || early();
+    }
+
+    [[no_unique_address]] Base base;
+    const Early& early;
+};
+
+template <typename Base, typename Early>
+EarlyStop(Base, const Early&) -> EarlyStop<Base, Early>;
+
+/////
 ///// Greedy Search
 /////
 
@@ -120,7 +150,8 @@ template <
     typename Buffer,
     typename Initializer,
     typename Builder,
-    GreedySearchTracker<typename Graph::index_type> Tracker>
+    GreedySearchTracker<typename Graph::index_type> Tracker,
+    typename Stop = DefaultStop>
 void greedy_search(
     const Graph& graph,
     const Dataset& dataset,
@@ -132,7 +163,7 @@ void greedy_search(
     const Builder& builder,
     Tracker& search_tracker,
     GreedySearchPrefetchParameters prefetch_parameters = {},
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Stop& stop = Stop{}
 ) {
     using I = typename Graph::index_type;
 
@@ -150,11 +181,7 @@ void greedy_search(
     }
 
     // Main search routine.
-    while (!search_buffer.done()) {
-        // Check if request to cancel the search
-        if (cancel()) {
-            return;
-        }
+    while (!stop(search_buffer)) {
         // Get the next unvisited vertex.
         const auto& node = search_buffer.next();
         auto node_id = node.id();
@@ -214,7 +241,8 @@ template <
     distance::Distance<QueryType, typename Dataset::const_value_type> Dist,
     typename Buffer,
     typename Initializer,
-    typename Builder = NeighborBuilder>
+    typename Builder = NeighborBuilder,
+    typename Stop = DefaultStop>
 void greedy_search(
     const Graph& graph,
     const Dataset& dataset,
@@ -225,7 +253,7 @@ void greedy_search(
     const Initializer& initializer,
     const Builder& builder = NeighborBuilder(),
     GreedySearchPrefetchParameters prefetch_parameters = {},
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Stop& stop = Stop{}
 ) {
     auto null_tracker = NullTracker{};
     greedy_search(
@@ -239,7 +267,7 @@ void greedy_search(
         builder,
         null_tracker,
         prefetch_parameters,
-        cancel
+        stop
     );
 }
 } // namespace svs::index::vamana

@@ -22,6 +22,8 @@
 #include "svs/core/distance.h"
 #include "svs/core/query_result.h"
 #include "svs/index/vamana/build_params.h"
+#include "svs/index/vamana/index.h"
+#include "svs/lib/misc.h"
 #include "svs/lib/neighbor.h"
 #include "svs/lib/type_traits.h"
 
@@ -34,8 +36,10 @@
 
 // stl
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <span>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -101,9 +105,12 @@ template <typename Distance> class FilteredSearchReference {
     ///
     /// Each row must hold as many neighbors as there are live labels passing ``filter``
     /// (up to the row length), best first and each with its true distance, followed only
-    /// by padding.
+    /// by padding. A row of a search that was stopped early may hold fewer neighbors: pass
+    /// ``complete = false``.
     template <typename Filter>
-    double check(const svs::QueryResult<size_t>& results, const Filter& filter) const {
+    double check(
+        const svs::QueryResult<size_t>& results, const Filter& filter, bool complete = true
+    ) const {
         CATCH_REQUIRE(results.n_queries() == queries_.size());
         const size_t num_neighbors = results.n_neighbors();
         const auto compare = svs::distance::comparator(Distance{});
@@ -156,7 +163,7 @@ template <typename Distance> class FilteredSearchReference {
                 });
             }
             CATCH_INFO("query " << q << " found " << found << " neighbors");
-            CATCH_REQUIRE(found == exact.size());
+            CATCH_REQUIRE((!complete || found == exact.size()));
             for (size_t j = found; j < num_neighbors; ++j) {
                 CATCH_REQUIRE(results.index(q, j) == padding.id());
                 CATCH_REQUIRE(results.distance(q, j) == padding.distance());
@@ -204,6 +211,66 @@ void check_filtered_search(
 
     const auto none = [](size_t) { return false; };
     CATCH_REQUIRE(reference.check(search(none), none) == 1.0);
+}
+
+/// @brief The checks every search must pass when it is cancelled, on an index nothing was
+/// deleted from.
+///
+/// ``search(cancel, filter)`` returns the results of such a search for the reference
+/// queries and whether it reports all of them as run to completion.
+template <typename Distance, typename Search>
+void check_cancelled_search(
+    const FilteredSearchReference<Distance>& reference, const Search& search
+) {
+    const auto never = svs::lib::ReturnsFalseType{};
+    const auto unfiltered = svs::index::vamana::AcceptAll{};
+    const size_t num_queries = reference.queries().size();
+    auto count_empty_rows = [&](const svs::QueryResult<size_t>& results) {
+        size_t count = 0;
+        for (size_t q = 0; q < num_queries; ++q) {
+            count += results.index(q, 0) == reference.padding.id();
+        }
+        return count;
+    };
+
+    const auto every_tenth = [](size_t id) { return id % 10 == 0; };
+    auto [results, completed] = search(never, every_tenth);
+    CATCH_REQUIRE(reference.check(results, every_tenth) > reference.min_selective_recall);
+    CATCH_REQUIRE(completed);
+
+    // The predicate does not see the search buffer, so it follows the filter instead: it
+    // gives up on a filter passing nothing long before the whole graph was traversed.
+    const size_t max_filter_calls = 200;
+    std::atomic<size_t> filter_calls{0};
+    const auto none = [&](size_t) {
+        ++filter_calls;
+        return false;
+    };
+    const auto give_up = [&]() { return filter_calls >= max_filter_calls; };
+    std::tie(results, completed) = search(give_up, none);
+    // Counted before the check below, which calls the filter as well.
+    const size_t search_filter_calls = filter_calls;
+    CATCH_REQUIRE(search_filter_calls >= max_filter_calls);
+    CATCH_REQUIRE(search_filter_calls < num_queries * reference.ids().size() / 2);
+    CATCH_REQUIRE(reference.check(results, none) == 1.0);
+    CATCH_REQUIRE(!completed);
+
+    // Cancelled before it starts, a query has no results: nothing tops the row up.
+    const auto at_once = []() { return true; };
+    std::tie(results, completed) = search(at_once, unfiltered);
+    CATCH_REQUIRE(count_empty_rows(results) == num_queries);
+    CATCH_REQUIRE(!completed);
+
+    // Cancellation keeps the results of the queries in flight and leaves the queries not
+    // yet started without any.
+    std::atomic<size_t> cancel_calls{0};
+    const auto cancel = [&]() { return ++cancel_calls > 50; };
+    std::tie(results, completed) = search(cancel, unfiltered);
+    reference.check(results, unfiltered, false);
+    const size_t num_empty = count_empty_rows(results);
+    CATCH_REQUIRE(num_empty > 0);
+    CATCH_REQUIRE(num_empty < num_queries);
+    CATCH_REQUIRE(!completed);
 }
 
 } // namespace svs_test

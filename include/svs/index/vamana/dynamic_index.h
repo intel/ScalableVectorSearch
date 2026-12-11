@@ -18,6 +18,7 @@
 
 // stdlib
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -750,15 +751,28 @@ class MutableVamanaIndex {
         return FilteredValidBuilder<Filter>{translator_, filter};
     }
 
-    template <typename Builder>
+    // The search of a query ends when `done` is satisfied, or early when `early` asks for
+    // it: it then keeps the results it found, so a query starting after that has none.
+    // `completed` is cleared if it ended early.
+    template <
+        typename Builder,
+        typename Early = lib::ReturnsFalseType,
+        typename Done = DefaultStop>
     auto greedy_search_closure(
         const Builder& builder,
         GreedySearchPrefetchParameters prefetch_parameters,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        bool& completed,
+        const Early& early = Early{},
+        const Done& done = Done{}
     ) const {
         return [&,
                 prefetch_parameters,
                 builder](const auto& query, auto& accessor, auto& distance, auto& buffer) {
+            if (early()) {
+                buffer.clear();
+                completed = false;
+                return;
+            }
             // Perform the greedy search using the provided resources.
             greedy_search(
                 graph_,
@@ -770,8 +784,9 @@ class MutableVamanaIndex {
                 vamana::EntryPointInitializer<Idx>{lib::as_const_span(entry_point_)},
                 builder,
                 prefetch_parameters,
-                cancel
+                EarlyStop{done, early}
             );
+            completed &= done(buffer);
             // Take a pass over the search buffer to remove any deleted elements that
             // might remain.
             buffer.cleanup();
@@ -779,36 +794,41 @@ class MutableVamanaIndex {
     }
 
     // Single Search
-    template <typename Query>
-    void search(
-        const Query& query,
-        scratchspace_type& scratch,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <typename Query, typename Cancel = lib::ReturnsFalseType>
+    bool search(
+        const Query& query, scratchspace_type& scratch, const Cancel& cancel = Cancel{}
     ) const {
+        bool completed = true;
         extensions::single_search(
             data_,
             scratch.buffer,
             scratch.scratch,
             query,
             greedy_search_closure(
-                internal_search_builder(), scratch.prefetch_parameters, cancel
-            ),
-            *this,
-            cancel
+                internal_search_builder(), scratch.prefetch_parameters, completed, cancel
+            )
         );
+        return completed;
     }
 
     // If ``cancel`` returns ``true``, ``results`` holds the (external) neighbors found so
     // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``. A search
     // reaching fewer points than requested pads its row the same way.
-    template <typename I, data::ImmutableMemoryDataset Queries, typename Filter = AcceptAll>
-    void search(
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <
+        typename I,
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool search(
         QueryResultView<I> results,
         const Queries& queries,
         const search_parameters_type& sp,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>()),
+        const Cancel& cancel = Cancel{},
         const Filter& filter = AcceptAll{}
     ) {
+        std::atomic<bool> completed{true};
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{queries.size()},
@@ -827,6 +847,7 @@ class MutableVamanaIndex {
 
                 auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
 
+                bool thread_completed = true;
                 extensions::per_thread_batch_search(
                     data_,
                     buffer,
@@ -835,13 +856,15 @@ class MutableVamanaIndex {
                     results,
                     threads::UnitRange{is},
                     greedy_search_closure(
-                        internal_search_builder(filter), prefetch_parameters, cancel
-                    ),
-                    static_cast<extensions::supplement_index_t<
-                        MutableVamanaIndex,
-                        std::is_same_v<Filter, AcceptAll>>>(*this),
-                    cancel
+                        internal_search_builder(filter),
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    )
                 );
+                if (!thread_completed) {
+                    completed = false;
+                }
             }
         );
 
@@ -850,6 +873,7 @@ class MutableVamanaIndex {
         // This also runs when the search was cancelled so that the partial results are
         // external; slots holding the invalid-neighbor marker are left untouched.
         translate_to_external({results.indices().begin(), results.indices().size()});
+        return completed;
     }
 
     ///

@@ -111,10 +111,11 @@ class VamanaInterface {
     virtual svs::index::vamana::VamanaIndexParameters parameters() const = 0;
 
     // Filtered search; keep last (ABI).
-    virtual void filtered_search(
+    virtual bool filtered_search(
         svs::QueryResultView<size_t> results,
         AnonymousArray<2> queries,
         const index::vamana::VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
         const std::function<bool(size_t)>& filter
     ) = 0;
 };
@@ -293,17 +294,18 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
         return impl().parameters();
     }
 
-    void filtered_search(
+    bool filtered_search(
         svs::QueryResultView<size_t> results,
         AnonymousArray<2> queries,
         const index::vamana::VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
         const std::function<bool(size_t)>& filter
     ) override {
+        bool completed = true;
         this->dispatch_queries(queries, [&](const auto& view) {
-            impl().search(
-                results, view, search_parameters, lib::Returns(lib::Const<false>()), filter
-            );
+            completed = impl().search(results, view, search_parameters, cancel, filter);
         });
+        return completed;
     }
 };
 
@@ -810,15 +812,22 @@ class Vamana : public manager::IndexManager<VamanaInterface> {
     /// @brief Filtered search: only ids for which ``filter(id)`` is true are returned.
     /// Rows with fewer passing entries than requested are padded with id ``size_t(-1)``.
     /// ``filter`` must be thread-safe and must not call into the same index.
+    ///
+    /// @param cancel Predicate invoked before each query and before each graph hop of a
+    ///     query. Returning ``true`` ends the search of that query early, keeping the
+    ///     results found so far. It must be thread-safe.
+    ///
+    /// @returns ``false`` if the search of any query ended early and ``true`` otherwise.
     template <typename QueryType>
-    void filtered_search(
+    bool filtered_search(
         QueryResultView<size_t> results,
         data::ConstSimpleDataView<QueryType> queries,
         const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
         const std::function<bool(size_t)>& filter
     ) {
-        impl_->filtered_search(
-            results, AnonymousArray<2>(queries), search_parameters, filter
+        return impl_->filtered_search(
+            results, AnonymousArray<2>(queries), search_parameters, cancel, filter
         );
     }
 

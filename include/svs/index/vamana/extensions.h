@@ -414,18 +414,15 @@ struct VamanaSingleSearchType {
         typename SearchBuffer,
         typename Scratch,
         typename Query,
-        typename Search,
-        typename Index>
+        typename Search>
     void operator()(
         const Data& data,
         SearchBuffer& search_buffer,
         Scratch& scratch,
         const Query& query,
-        const Search& search,
-        const Index& index,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Search& search
     ) const {
-        svs::svs_invoke(*this, data, search_buffer, scratch, query, search, index, cancel);
+        svs::svs_invoke(*this, data, search_buffer, scratch, query, search);
     }
 };
 
@@ -440,7 +437,7 @@ void check_and_supplement_search_buffer(
     const Index& index,
     SearchBuffer& search_buffer,
     const Query& query,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{}
 ) {
     if constexpr (requires { index.supplement_search_buffer(search_buffer, query); }) {
         // The index tops the buffer up itself.
@@ -462,43 +459,23 @@ void check_and_supplement_search_buffer(
     }
 }
 
-/// @brief Passed to ``single_search`` in place of the index to skip the buffer top-up.
-///
-/// The search extensions read nothing but ``needs_id_translation`` from the index.
-template <typename Index> struct SupplementSuppressed {
-    SupplementSuppressed() = default;
-    explicit SupplementSuppressed(const Index&) {}
-    static constexpr bool needs_id_translation = false;
-};
-
-/// The index type to pass to ``single_search``. The top-up ignores filters, so filtered
-/// searches set ``Supplement`` to false.
-template <typename Index, bool Supplement>
-using supplement_index_t =
-    std::conditional_t<Supplement, const Index&, SupplementSuppressed<Index>>;
-
 /// Customization point object for processing single queries.
 inline constexpr VamanaSingleSearchType single_search{};
 
-/// ``search`` polls ``cancel`` itself; after a cancel the buffer holds the candidates found
-/// so far (a query that never started holds only its entry points). Compressed datasets
-/// (LVQ, LeanVec) take the same argument and rerank those candidates.
+// Default Implementation
 template <
     typename Data,
     typename SearchBuffer,
     typename Distance,
     typename Query,
-    typename Search,
-    typename Index>
+    typename Search>
 SVS_FORCE_INLINE void svs_invoke(
     svs::tag_t<single_search>,
     const Data& SVS_UNUSED(dataset),
     SearchBuffer& search_buffer,
     Distance& distance,
     const Query& query,
-    const Search& search,
-    const Index& SVS_UNUSED(index),
-    const lib::DefaultPredicate& SVS_UNUSED(cancel) = lib::Returns(lib::Const<false>())
+    const Search& search
 ) {
     // Perform graph search.
     auto accessor = data::GetDatumAccessor();
@@ -567,8 +544,7 @@ struct VamanaPerThreadBatchSearchType {
         typename Scratch,
         data::ImmutableMemoryDataset Queries,
         std::integral I,
-        typename Search,
-        typename Index>
+        typename Search>
     SVS_FORCE_INLINE void operator()(
         const Data& data,
         SearchBuffer& search_buffer,
@@ -576,21 +552,10 @@ struct VamanaPerThreadBatchSearchType {
         const Queries& queries,
         QueryResultView<I>& result,
         threads::UnitRange<size_t> thread_indices,
-        const Search& search,
-        const Index& index,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Search& search
     ) const {
         svs::svs_invoke(
-            *this,
-            data,
-            search_buffer,
-            scratch,
-            queries,
-            result,
-            thread_indices,
-            search,
-            index,
-            cancel
+            *this, data, search_buffer, scratch, queries, result, thread_indices, search
         );
     }
 };
@@ -605,8 +570,7 @@ template <
     typename Distance,
     typename Queries,
     std::integral I,
-    typename Search,
-    typename Index>
+    typename Search>
 void svs_invoke(
     svs::tag_t<per_thread_batch_search>,
     const Data& dataset,
@@ -615,19 +579,12 @@ void svs_invoke(
     const Queries& queries,
     QueryResultView<I>& result,
     threads::UnitRange<size_t> thread_indices,
-    const Search& search,
-    const Index& index,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Search& search
 ) {
     // Fallback implementation
     for (auto i : thread_indices) {
-        // Perform search - results will be queued in the search buffer. If ``cancel``
-        // fires, the buffer holds what was found so far (only the entry points if the
-        // query never started) and ``copy_results`` pads the rest of the row
-        // with the marker.
-        single_search(
-            dataset, search_buffer, distance, queries.get_datum(i), search, index, cancel
-        );
+        // Perform search - results will be queued in the search buffer.
+        single_search(dataset, search_buffer, distance, queries.get_datum(i), search);
 
         // Copy back results.
         copy_results(search_buffer, result, i);

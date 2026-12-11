@@ -1535,6 +1535,14 @@ bool filter_below_threshold(void* self, size_t id) {
 float filter_rate_odd(void* /*self*/) { return 0.4f; }
 float filter_rate_low(void* /*self*/) { return 0.05f; }
 
+// ID filter callback: accepts its first checks, counted in `self`, and rejects the later
+// ones, whatever the ID.
+const size_t NUM_ACCEPTED_CHECKS = 250;
+bool filter_first_checks(void* self, size_t /*id*/) {
+    return static_cast<std::atomic<size_t>*>(self)->fetch_add(1) < NUM_ACCEPTED_CHECKS;
+}
+float filter_rate_half(void* /*self*/) { return 0.5f; }
+
 } // namespace
 
 CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") {
@@ -1546,8 +1554,8 @@ CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") 
 
     std::vector<float> data;
     std::vector<float> queries;
-    generate_test_data(data, NUM_VECTORS, DIMENSION);
-    generate_test_data(queries, NUM_QUERIES, DIMENSION);
+    generate_random_test_data(data, NUM_VECTORS, DIMENSION, 1);
+    generate_random_test_data(queries, NUM_QUERIES, DIMENSION, 2);
 
     CATCH_SECTION("Normal filter for odd IDs") {
         svs_error_h error = svs_error_create();
@@ -1693,6 +1701,71 @@ CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") 
         svs_algorithm_free(algorithm);
         svs_error_free(error);
     }
+
+    CATCH_SECTION("Filter rate above the hit rate seen during the search") {
+        svs_error_h error = svs_error_create();
+
+        svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+        CATCH_REQUIRE(algorithm != nullptr);
+
+        svs_index_builder_h builder = svs_index_builder_create(
+            SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+        );
+        CATCH_REQUIRE(builder != nullptr);
+
+        bool success = svs_index_builder_set_threadpool(
+            builder, SVS_THREADPOOL_KIND_NATIVE, NUM_THREADS, error
+        );
+        CATCH_REQUIRE(success);
+
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        svs_search_params_h search_params = svs_search_params_create_vamana(50, error);
+        CATCH_REQUIRE(search_params != nullptr);
+
+        // The accepted checks cover the sample of IDs taken before the search, so the
+        // search starts, and then sees the hit rate fall below the filter_rate estimate.
+        std::atomic<size_t> filter_checks{0};
+        svs_id_filter_interface_ops first_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_first_checks, filter_rate_half);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(&filter_checks, first_ops);
+
+        // The hit rate stops the search: the call fails and the rows keep the neighbors
+        // found until then.
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(svs_index_search_topk(
+            index,
+            queries.data(),
+            NUM_QUERIES,
+            K,
+            &results,
+            search_params,
+            &id_filter,
+            error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(
+            std::string(svs_error_get_message(error)) ==
+            "Search stopped: filter hit rate below filter_rate"
+        );
+        CATCH_REQUIRE(results.num_queries == NUM_QUERIES);
+
+        // The search gave up long before it had checked every vector for every query.
+        CATCH_REQUIRE(filter_checks > NUM_ACCEPTED_CHECKS);
+        CATCH_REQUIRE(filter_checks < NUM_QUERIES * NUM_VECTORS / 2);
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] <= K);
+        }
+
+        svs_search_results_free(&results);
+        svs_search_params_free(search_params);
+        svs_index_free(index);
+        svs_index_builder_free(builder);
+        svs_algorithm_free(algorithm);
+        svs_error_free(error);
+    }
 }
 
 namespace {
@@ -1781,8 +1854,8 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(full.total_results == K);
     svs_search_results_free(&full);
 
-    // With filter_rate 0.4 the in-loop hit-rate check stops early: the hits found so far
-    // (the near IDs of the first batch) are returned, fewer than K, and the call reports
+    // With filter_rate 0.4 the hit-rate check stops the search early: the hits found so
+    // far are returned, at most K and not necessarily the nearest, and the call reports
     // SVS_ERROR_CANCELLED with a message that differs from a callback cancel.
     svs_search_results_t partial = SVS_INIT_SEARCH_RESULTS();
     CATCH_REQUIRE_FALSE(run(true, &partial));
@@ -1793,7 +1866,7 @@ CATCH_TEST_CASE(
     );
     CATCH_REQUIRE(partial.offsets[1] == partial.total_results);
     CATCH_REQUIRE(partial.total_results > 0);
-    CATCH_REQUIRE(partial.total_results < K);
+    CATCH_REQUIRE(partial.total_results <= K);
     for (size_t i = 0; i < partial.total_results; ++i) {
         CATCH_REQUIRE(partial.indices[i] < NUM_VECTORS);
         CATCH_REQUIRE(accepted[partial.indices[i]]);

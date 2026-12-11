@@ -983,15 +983,15 @@ SVS_API void svs_search_params_free(svs_search_params_h params);
 
 /// @brief Set a cancel interface that lets the caller interrupt searches that use @p params
 /// @details Used by svs_index_search_topk() (also filtered). The interface is polled once
-/// at call start, once per visited node, and per query and per batch for filtered search.
+/// at call start, before each query and once per visited node.
 /// It may be called concurrently from several threads, so it must be thread-safe and
 /// cheap. After it returns true, other threads may still call it a few more times before
 /// they stop. The search then returns false with SVS_ERROR_CANCELLED and @c out_results
 /// holds, per query, the neighbors found so far (possibly fewer than k). Queries that had
-/// not started when the cancel fired may return their graph entry points, which are not
-/// search results. If the interface already returns true when the call starts (and the
-/// call is otherwise valid), no search is run and @c out_results holds no results. The
-/// call is reported cancelled only if the interface returned true during the call.
+/// not started when the cancel fired return no results. If the interface already returns
+/// true when the call starts (and the call is otherwise valid), no search is run and
+/// @c out_results holds no results. The call is reported cancelled only if the interface
+/// returned true during the call.
 /// @note @p params must not be modified (including by another call to this function)
 /// while a search using it is running; handles are not internally synchronized.
 /// @param params The search parameters handle
