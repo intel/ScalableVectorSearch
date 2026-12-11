@@ -246,11 +246,8 @@ size_t DynamicIndexVamana::add_points(
 ) {
     auto lock = write_lock();
     track_id_range(ids);
-    auto old_size = index.size();
     index.add_points(new_points, ids);
-    // TODO: This is a bit of a hack - we should ideally return the number of points
-    // actually added, but for now we can just return index size change.
-    return index.size() - old_size;
+    return ids.size();
 }
 
 size_t DynamicIndexVamana::delete_points(std::span<const size_t> ids) {

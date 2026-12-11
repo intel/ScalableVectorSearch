@@ -1747,6 +1747,7 @@ SVS_API bool svs_index_save_stream(
 );
 
 /// @brief Add points to a dynamic index
+/// @details Slots freed by a successful consolidation are reused before the index grows.
 /// @param index The dynamic index handle
 /// @param new_points Pointer to the new vector data (float array)
 /// @param ids Pointer to the new vector IDs (size_t array)
