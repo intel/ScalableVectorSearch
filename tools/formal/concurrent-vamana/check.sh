@@ -42,6 +42,14 @@ check() {
     fi
 }
 
+# The first query excludes every positive write count below the wrap bound.
+# The second must find a wrap at the bound, keeping the exclusion non-vacuous.
+if [[ $(z3 SequenceWrap.smt2) != $'unsat\nsat' ]]; then
+    echo 'Unexpected result for the 64-bit sequence counter' >&2
+    exit 1
+fi
+printf 'PASS  SequenceWrap.smt2\n'
+
 for model in CompactionGate ConcurrentIndex; do
     lean -DwarningAsError=true "$model.lean"
     printf 'PASS  %s.lean\n' "$model"
@@ -68,3 +76,11 @@ check Publication DeleteResponse ReportedDeletionWon
 check EdgeCleanup OverlappingCleanup NoEdgeToEmpty
 check BuildNeighbors PendingCandidate ReadInitializedCandidate
 check NodeRead VersionWrap AcceptedSnapshot
+
+check Publication SizeSample SizeSampleExact
+check Publication GuardedPublication
+check EdgeCleanup SerialCleanup
+check BuildNeighbors PinnedCandidate
+check ConcurrentIndex PinnedRead
+check DeleteTicket StampedTicket
+check NodeRead WideCounter

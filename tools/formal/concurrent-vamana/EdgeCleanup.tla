@@ -15,7 +15,7 @@ limitations under the License.
 *)
 ----------------------------- MODULE EdgeCleanup -----------------------------
 EXTENDS Naturals
-CONSTANT Cleaners
+CONSTANT Cleaners, SerializeCleaners
 \* Projection of replace_node_locked adding S -> D. S stays live, D is a
 \* non-anchor, and there is no reciprocal edge. Only R(D) can reveal S.
 VARIABLES dst, writer, edge, reverse, cleanup, work
@@ -30,7 +30,8 @@ Publish == /\ writer = "publish" /\ writer' = "end" /\ edge' = TRUE
            /\ UNCHANGED <<dst, reverse, cleanup, work>>
 Delete == /\ dst = "valid" /\ dst' = "deleted"
           /\ UNCHANGED <<writer, edge, reverse, cleanup, work>>
-Select(c) == /\ cleanup[c] = "idle" /\ dst = "deleted"
+Select(c) == /\ (~SerializeCleaners \/ (\A d \in Cleaners : cleanup[d] \in {"idle","end"}))
+              /\ cleanup[c] = "idle" /\ dst = "deleted"
              /\ cleanup' = [cleanup EXCEPT ![c] = "collect"]
              /\ UNCHANGED <<dst, writer, edge, reverse, work>>
 Collect(c) == /\ cleanup[c] = "collect"

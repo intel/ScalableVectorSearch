@@ -15,24 +15,33 @@ limitations under the License.
 *)
 ---------------------------- MODULE DeleteTicket -----------------------------
 EXTENDS ConcurrentIndex
-VARIABLES ticket, stale, acceptedStale
-allVars == <<vars, ticket, stale, acceptedStale>>
-TicketInit == Init /\ ticket = [slot |-> None, epoch |-> 0] /\ stale = FALSE
+CONSTANT StampTicket
+VARIABLES ticket, stale, acceptedStale, serial, reclaimedAt
+allVars == <<vars, ticket, stale, acceptedStale, serial, reclaimedAt>>
+TicketInit == Init /\ ticket = [slot |-> None, epoch |-> 0, stamp |-> 0] /\ stale = FALSE /\ serial = 0
+                   /\ reclaimedAt = [s \in SlotNumbers |-> 0]
                    /\ acceptedStale = FALSE
 \* The caller retains one DeleteResponse while other clients continue mutating.
 Track ==
     /\ Next
+    /\ LET frees == cleaning # None /\ PhaseAt(cleaning) = "Deleted"
+                    /\ slots'[cleaning].phase = "Empty"
+       IN IF StampTicket /\ frees
+          THEN /\ serial < 2 /\ serial' = serial + 1
+               /\ reclaimedAt' = [reclaimedAt EXCEPT ![cleaning] = serial + 1]
+          ELSE UNCHANGED <<serial, reclaimedAt>>
     /\ IF deleting # None /\ SoftDelete /\ ticket.slot = None
-       THEN /\ ticket' = [slot |-> deleting, epoch |-> epoch] /\ stale' = FALSE
+       THEN /\ ticket' = [slot |-> deleting, epoch |-> epoch, stamp |-> serial] /\ stale' = FALSE
        ELSE /\ ticket' = ticket
             /\ stale' = (stale \/ (ticket.slot # None /\ ticket.epoch = epoch /\
                       PhaseAt(ticket.slot) = "Deleted" /\ PhaseAt(ticket.slot)' = "Empty"))
     /\ UNCHANGED acceptedStale
 UseTicket ==
     /\ ticket.slot # None /\ ticket.epoch = epoch /\ PhaseAt(ticket.slot) = "Deleted"
+    /\ (~StampTicket \/ reclaimedAt[ticket.slot] <= ticket.stamp)
     /\ SelectDeleted(ticket.slot)
     /\ acceptedStale' = stale
-    /\ UNCHANGED <<ticket, stale>>
+    /\ UNCHANGED <<ticket, stale, serial, reclaimedAt>>
 TicketSpec == TicketInit /\ [][Track \/ UseTicket]_allVars
 TicketStillNamesDeletion == ~acceptedStale
 =============================================================================

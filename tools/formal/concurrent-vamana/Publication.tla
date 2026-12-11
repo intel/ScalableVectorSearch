@@ -15,7 +15,7 @@ limitations under the License.
 *)
 --------------------------- MODULE Publication ------------------------------
 EXTENDS Naturals, FiniteSets
-CONSTANTS Width, BatchSize, Workers
+CONSTANTS Width, BatchSize, Workers, Guarded
 ASSUME /\ Width \in Nat /\ BatchSize \in 1..(2^Width - 1)
        /\ IsFiniteSet(Workers)
 Slots == 1..BatchSize
@@ -25,7 +25,13 @@ vars == <<published, counted, deleted, count, phase, target, won>>
 Init == /\ published = 0 /\ counted = FALSE /\ deleted = {} /\ count = 0
         /\ phase = [w \in Workers |-> "start"]
         /\ target = [w \in Workers |-> 1] /\ won = {}
-Publish == /\ published < BatchSize /\ published' = published + 1
+Debiting == \E w \in Workers : phase[w] = "debit"
+Publishing == published > 0 /\ ~counted
+CanSample == ~Guarded \/ (~Publishing /\ ~Debiting)
+SizeSampleExact == CanSample => count = published - Cardinality(deleted)
+
+Publish == /\ (~Guarded \/ ~Debiting)
+            /\ published < BatchSize /\ published' = published + 1
            /\ UNCHANGED <<counted, deleted, count, phase, target, won>>
 Credit == /\ published = BatchSize /\ ~counted
           /\ counted' = TRUE /\ count' = (count + BatchSize) % Modulus
@@ -38,10 +44,11 @@ Lookup(w,s) == /\ phase[w] = "start" /\ s \notin deleted
                /\ UNCHANGED <<published, counted, deleted, count, won>>
 CompareExchange(w) ==
     LET s == target[w] IN
+    /\ (~Guarded \/ (~Publishing /\ ~Debiting))
     /\ phase[w] = "wait" /\ s <= published
     /\ \A v \in Workers : phase[v] = "debit" => target[v] # s
     /\ IF s \in deleted
-       THEN /\ phase' = [phase EXCEPT ![w] = "report"] /\ UNCHANGED <<deleted, won>>
+       THEN /\ phase' = [phase EXCEPT ![w] = IF Guarded THEN "lost" ELSE "report"] /\ UNCHANGED <<deleted, won>>
        ELSE /\ phase' = [phase EXCEPT ![w] = "debit"]
             /\ deleted' = deleted \cup {s} /\ won' = won \cup {w}
     /\ UNCHANGED <<published, counted, count, target>>

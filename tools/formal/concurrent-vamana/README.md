@@ -24,8 +24,9 @@ checks below test assumptions that the logical index makes about those component
 
 ## Running the checks
 
-Put Java and Lean 4.12.0 on PATH and set `TLA2TOOLS_JAR` to the TLC tools jar.
-The suite was exercised with Java 21 and TLC revision `ee917f6`.
+Put Java, Z3 and Lean 4.12.0 on PATH and set `TLA2TOOLS_JAR` to the TLC tools jar.
+CI pins Lean 4.12.0 and TLA+ tools v1.8.0. Relevant pull requests run the
+standard suite. A weekly scheduled run adds the four-slot compaction search.
 The runner checks both Lean files and the standard TLC configurations, prints the
 directory containing the full logs, and removes the temporary TLC state databases.
 [TLA+ tools](https://github.com/tlaplus/tlaplus/releases) · [Lean 4.12](https://github.com/leanprover/lean4/releases/tag/v4.12.0)
@@ -37,6 +38,8 @@ TLA2TOOLS_JAR=/path/to/tla2tools.jar ./check.sh
 
 `PASS` means the checker completed the specified proof or finite search.
 `TRACE` means TLC violated the named invariant and recorded a counterexample.
+Z3 checks the 64-bit counter separately with bit-vector arithmetic. The solver
+must return `unsat` below the wrap bound and `sat` at the bound.
 The runner checks the TLC exit code and invariant name. To examine a proposed
 fix, run its configuration directly. Once the old counterexample disappears,
 run the surrounding positive checks and update the expected result in
@@ -94,6 +97,25 @@ batch produced internal IDs and before translation. Searching the old vector
 returned ID 100 at squared L2 distance 0. With the overlap, it returned ID 200
 at distance 0. The replacement's actual squared L2 distance was 1,000,000.
 The other seven rows are model counterexamples.
+
+## Checking the repairs
+
+The runner preserves the baseline counterexamples and also checks the following
+protocol changes with the same bounds as their baseline configurations.
+
+| Configuration | Repair and observable property |
+| --- | --- |
+| AtomicFallback | The fallback allocator claims the slot by CAS. Each reservation has one owner. |
+| GuardedPublication | The final publication loop and each successful deletion hold the live-count mutex through accounting. A size sample taken outside those critical sections equals the number of Valid slots. Only the winning deletion reports success. SizeSample exercises the same count invariant against the original ordering. |
+| SerialCleanup | Two cleaners may request the same target. One cleaner owns selection through reclamation, preserving the incoming-edge invariant. |
+| PinnedCandidate | Reclamation waits for a builder that holds shared storage across snapshot, scoring and backlink insertion. A chosen candidate has initialized data at scoring. |
+| PinnedRead | Reclamation drains active readers and builders. An iterator drops cached candidates on the next entry after reclamation, represented by clearing its paused cache. |
+| StampedTicket | Reclamation records a per-slot serial and the ticket records its issue serial. The two-slot configuration allows up to two reclamations and checks that a reused slot cannot be selected by a retained ticket. |
+| WideCounter | Over the same 128 writes as VersionWrap, the 64-bit counter is represented by its exact unwrapped value (at most 256). |
+
+The publication model exposes individual slot transitions to other observers.
+Only the size sample and competing status writers are serialized. Separate API
+calls can still observe different index states.
 
 ## Lean theorems and scope
 

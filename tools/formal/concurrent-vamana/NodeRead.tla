@@ -15,7 +15,8 @@ limitations under the License.
 *)
 ------------------------------ MODULE NodeRead -------------------------------
 EXTENDS Naturals
-CONSTANT MaxWrites
+CONSTANT MaxWrites, ByteCounter
+Advance(s) == IF ByteCounter THEN (s + 1) % 256 ELSE s + 1
 \* Read begins at even version zero of one source node. Two observed words
 \* carry their writer's serial number. Every complete list has equal words.
 VARIABLES writes, seq, first, second, writer, reader, left, right
@@ -23,14 +24,14 @@ vars == <<writes, seq, first, second, writer, reader, left, right>>
 Init == /\ writes = 0 /\ seq = 0 /\ first = 0 /\ second = 0 /\ writer = "idle"
         /\ reader = "first" /\ left = 0 /\ right = 0
 Start == /\ writer = "idle" /\ writes < MaxWrites
-         /\ seq' = (seq + 1) % 256 /\ writer' = "first"
+         /\ seq' = Advance(seq) /\ writer' = "first"
          /\ UNCHANGED <<writes, first, second, reader, left, right>>
 WriteFirst == /\ writer = "first" /\ first' = writes + 1 /\ writer' = "second"
               /\ UNCHANGED <<writes, seq, second, reader, left, right>>
 WriteSecond == /\ writer = "second" /\ second' = writes + 1 /\ writer' = "commit"
                /\ UNCHANGED <<writes, seq, first, reader, left, right>>
 Commit == /\ writer = "commit" /\ writes' = writes + 1
-          /\ seq' = (seq + 1) % 256 /\ writer' = "idle"
+          /\ seq' = Advance(seq) /\ writer' = "idle"
           /\ UNCHANGED <<first, second, reader, left, right>>
 ReadFirst == /\ reader = "first" /\ reader' = "second" /\ left' = first
              /\ UNCHANGED <<writes, seq, first, second, writer, right>>

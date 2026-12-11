@@ -16,7 +16,7 @@ limitations under the License.
 -------------------------- MODULE ConcurrentIndex -----------------------------
 EXTENDS Naturals, FiniteSets, Sequences
 
-CONSTANTS MaxSlots, ExternalIds, MaxCompactions
+CONSTANTS MaxSlots, ExternalIds, MaxCompactions, PinStorage
 
 None == 0
 ASSUME /\ MaxSlots \in Nat \ {0}
@@ -135,13 +135,16 @@ SelectDeleted(s) ==
 Cleanup ==
     LET s == cleaning IN
     /\ s # None /\ deleting = None
+    /\ (~PinStorage \/ (~reader.active /\ ActiveAdders = {}))
     /\ cleaning' = None
     /\ IF PhaseAt(s) = "Deleted"
        THEN /\ LET e == slots[s].external IN
                forward' = IF e = None THEN forward ELSE [forward EXCEPT ![e] = None]
             /\ slots' = [slots EXCEPT ![s] =
                            IF s = anchor THEN Slot("Deleted", None, TRUE) ELSE EmptySlot]
-            /\ reader' = IF s # anchor /\ s = reader.slot /\ reader.epoch = epoch
+            /\ reader' = IF PinStorage /\ s # anchor
+                          THEN [reader EXCEPT !.slot = None, !.reclaimed = FALSE]
+                          ELSE IF s # anchor /\ s = reader.slot /\ reader.epoch = epoch
                           THEN [reader EXCEPT !.reclaimed = TRUE] ELSE reader
        ELSE UNCHANGED <<forward, slots, reader>>
     /\ UNCHANGED <<saving, anchor, adds, deleting, gate, epoch>>

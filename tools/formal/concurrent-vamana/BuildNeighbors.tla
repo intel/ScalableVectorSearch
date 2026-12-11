@@ -18,6 +18,7 @@ EXTENDS Naturals
 \* A singleton builder B and a non-anchor candidate P. The retained routing
 \* anchor is always initialized. P can be built by another singleton add.
 \* This projection permits reclaim after the old registration is removed.
+CONSTANT PinBuilder
 VARIABLES phase, registered, pc, snapshot, parent, unreadied, linked
 vars == <<phase, registered, pc, snapshot, parent, unreadied, linked>>
 Init == /\ phase = "empty" /\ registered = FALSE /\ pc = "snapshot"
@@ -30,7 +31,7 @@ CandidateLife ==
          [] phase = "ready" /\ registered -> /\ phase' = "valid" /\ UNCHANGED registered
          [] phase = "valid" /\ registered -> /\ registered' = FALSE /\ UNCHANGED phase
          [] phase = "valid" /\ ~registered -> /\ phase' = "deleted" /\ UNCHANGED registered
-         [] phase = "deleted" -> /\ phase' = "empty" /\ UNCHANGED registered
+         [] phase = "deleted" -> /\ (~PinBuilder \/ pc \in {"snapshot","done"}) /\ phase' = "empty" /\ UNCHANGED registered
     /\ UNCHANGED <<pc, snapshot, parent, unreadied, linked>>
 
 Eligible == phase \in {"reserved","ready","valid"}
