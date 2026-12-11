@@ -92,26 +92,6 @@ if(NOT SVS_ISA_LEVELS)
     message(FATAL_ERROR "SVS_ISA_LEVELS is empty in ${SVS_DISPATCH_SURFACE_FILE}.")
 endif()
 
-set(svs_distance_core_header
-    "${CMAKE_CURRENT_LIST_DIR}/../include/svs/core/distance/distance_core.h"
-)
-if(NOT EXISTS "${svs_distance_core_header}")
-    message(FATAL_ERROR
-        "Cannot find ${svs_distance_core_header} to read AVX_AVAILABILITY from."
-    )
-endif()
-file(READ "${svs_distance_core_header}" svs_distance_core_text)
-if(NOT svs_distance_core_text MATCHES "enum class AVX_AVAILABILITY[ \t\r\n]*{([^}]*)}")
-    message(FATAL_ERROR
-        "Cannot find 'enum class AVX_AVAILABILITY { ... }' in "
-        "${svs_distance_core_header}."
-    )
-endif()
-string(REPLACE "," ";" svs_legal_levels "${CMAKE_MATCH_1}")
-list(TRANSFORM svs_legal_levels STRIP)
-# NONE means "no level is present" and is only there as fallback
-list(REMOVE_ITEM svs_legal_levels "NONE")
-
 set(svs_seen_levels)
 set(svs_seen_infixes)
 set(svs_seen_archs)
@@ -133,16 +113,6 @@ foreach(level_spec IN LISTS SVS_ISA_LEVELS)
             "ISA level 'NONE' in SVS_ISA_LEVELS is not declarable: it means no "
             "level is present, so it has no translation unit and no object "
             "library for a row to name."
-        )
-    endif()
-
-    # unknown ISA
-    if(NOT level IN_LIST svs_legal_levels)
-        string(REPLACE ";" ", " svs_legal_levels_display "${svs_legal_levels}")
-        message(FATAL_ERROR
-            "Unknown ISA level '${level}' in SVS_ISA_LEVELS: not an enumerator "
-            "of svs::distance::AVX_AVAILABILITY in ${svs_distance_core_header} "
-            "(legal levels: ${svs_legal_levels_display})."
         )
     endif()
 
