@@ -437,8 +437,7 @@ CATCH_TEST_CASE("C API Dynamic Index Memory", "[c_api][index][memory][dynamic]")
 
     CATCH_SECTION("Consolidation Reuses Freed Slots Through the C API") {
         constexpr size_t NUM_REUSED = 32;
-        const size_t reuse_block_size_bytes =
-            NUM_VECTORS * DIMENSION * sizeof(float);
+        const size_t reuse_block_size_bytes = NUM_VECTORS * DIMENSION * sizeof(float);
         svs_index_h index = svs_index_build_dynamic(
             builder, data.data(), ids.data(), NUM_VECTORS, reuse_block_size_bytes, error
         );
@@ -495,8 +494,7 @@ CATCH_TEST_CASE("C API Dynamic Index Memory", "[c_api][index][memory][dynamic]")
 
     CATCH_SECTION("Loaded Consolidated Index Reuses Freed Slots") {
         constexpr size_t NUM_REUSED = 32;
-        const size_t reuse_block_size_bytes =
-            NUM_VECTORS * DIMENSION * sizeof(float);
+        const size_t reuse_block_size_bytes = NUM_VECTORS * DIMENSION * sizeof(float);
         svs_index_h index = svs_index_build_dynamic(
             builder, data.data(), ids.data(), NUM_VECTORS, reuse_block_size_bytes, error
         );
@@ -521,7 +519,8 @@ CATCH_TEST_CASE("C API Dynamic Index Memory", "[c_api][index][memory][dynamic]")
         CATCH_REQUIRE(svs_error_ok(error));
         svs_index_free(index);
 
-        svs_index_h loaded_index = svs_index_load_dynamic(builder, directory, reuse_block_size_bytes, error);
+        svs_index_h loaded_index =
+            svs_index_load_dynamic(builder, directory, reuse_block_size_bytes, error);
         CATCH_REQUIRE(loaded_index != nullptr);
         CATCH_REQUIRE(svs_error_ok(error));
 
