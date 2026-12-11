@@ -204,9 +204,14 @@ There are four states:
 `ValidBuilder` accepts only `Valid`. Other writers skip it too. A thread claims a
 slot with `compare_exchange_strong`, so only one thread wins it.
 
-`first_empty_`, `first_reusable_`, `num_valid_`, and the entry point are plain
+`first_empty_`, `first_reusable_`, and the entry point are plain
 atomics. The helpers `detail::atomic_min` and `detail::atomic_max` move a counter
 in one direction only.
+
+`size()` samples the number of Valid slots under the same mutex used by the
+final publication loop and the deletion CAS. Graph construction, Pending waits
+and distance calculations run outside this critical section. A size sample and
+a later query can observe different mutations.
 
 ### Relaxed atomics on neighbour slots
 

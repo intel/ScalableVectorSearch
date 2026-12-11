@@ -84,6 +84,36 @@ inline void atomic_max(std::atomic<size_t>& target, size_t value) {
         // prev reloaded by compare_exchange_weak on failure.
     }
 }
+// Slot status is also read by lock-free searches. Couple its writer with size()
+// so a count sample cannot fall between publication/deletion and its accounting.
+class LiveCount {
+    mutable std::mutex mutex_;
+    size_t value_;
+
+  public:
+    explicit LiveCount(size_t initial)
+        : value_{initial} {}
+
+    size_t get() const {
+        std::lock_guard lock{mutex_};
+        return value_;
+    }
+
+    void publish(size_t n, auto mark_valid) {
+        std::lock_guard lock{mutex_};
+        mark_valid();
+        value_ += n;
+    }
+
+    bool erase_if(auto mark_deleted) {
+        std::lock_guard lock{mutex_};
+        if (!mark_deleted()) {
+            return false;
+        }
+        --value_;
+        return true;
+    }
+};
 } // namespace detail
 
 // Forward declaration
@@ -235,10 +265,7 @@ class MutableVamanaIndex {
     std::unique_ptr<std::atomic<size_t>> first_reusable_{
         std::make_unique<std::atomic<size_t>>(0)};
     ConcurrentIDTranslator translator_;
-    // Count of Valid slots. Maintained atomically in add_points/delete_entry.
-    // Wrapped in unique_ptr because std::atomic is not movable.
-    std::unique_ptr<std::atomic<size_t>> num_valid_{
-        std::make_unique<std::atomic<size_t>>(0)};
+    std::unique_ptr<detail::LiveCount> num_valid_;
     // Protects translator access: exclusive for writes (add/consolidate/compact),
     // shared for reads (delete/search). Wrapped in unique_ptr for movability.
     std::unique_ptr<std::shared_mutex> translator_mutex_{
@@ -327,7 +354,7 @@ class MutableVamanaIndex {
         , first_empty_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , first_reusable_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , translator_()
-        , num_valid_{std::make_unique<std::atomic<size_t>>(data_.size())}
+        , num_valid_{std::make_unique<detail::LiveCount>(data_.size())}
         , distance_{std::move(distance_function)}
         , threadpool_{threads::as_threadpool(std::move(threadpool_proto))}
         , search_parameters_{vamana::construct_default_search_parameters(data_)}
@@ -486,7 +513,6 @@ class MutableVamanaIndex {
         , first_empty_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , first_reusable_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , translator_{std::move(translator)}
-        , num_valid_{std::make_unique<std::atomic<size_t>>(0)}
         , distance_{distance_function}
         , threadpool_{std::move(threadpool)}
         , search_parameters_{config.search_parameters}
@@ -545,7 +571,7 @@ class MutableVamanaIndex {
             }
         }
 
-        num_valid_->store(num_valid);
+        num_valid_ = std::make_unique<detail::LiveCount>(num_valid);
         first_reusable_->store(first_reusable);
         if (n != 0) {
             const auto ep = entry_point_[0];
@@ -781,7 +807,8 @@ class MutableVamanaIndex {
     }
 
     /// @brief Return the number of **valid** (non-deleted) entries in the index.
-    size_t size() const { return num_valid_->load(std::memory_order_acquire); }
+    /// Each call samples the live count outside an in-progress publication or deletion.
+    size_t size() const { return num_valid_->get(); }
 
     ///
     /// @brief Translate in-place a collection of internal IDs to external IDs.
@@ -1315,12 +1342,12 @@ class MutableVamanaIndex {
             builder.construct(alpha_, seed, build_slots, logging::Level::Trace, logger_);
         }
 
-        // A deleter can debit the count as soon as it observes Valid.
-        num_valid_->fetch_add(slots.size(), std::memory_order_acq_rel);
-        for (const auto& i : slots) {
-            std::atomic_ref<SlotMetadata>(status_[i])
-                .store(SlotMetadata::Valid, std::memory_order_release);
-        }
+        num_valid_->publish(slots.size(), [&] {
+            for (const auto i : slots) {
+                std::atomic_ref<SlotMetadata>(status_[i])
+                    .store(SlotMetadata::Valid, std::memory_order_release);
+            }
+        });
         return slots;
     }
 
@@ -1394,17 +1421,15 @@ class MutableVamanaIndex {
         // For non-anchor parents, a backlink commits before this transition or
         // observes Deleted under the same lock and retries its Pending insertion.
         auto node_lock = graph_.lock_node(lib::narrow_cast<Idx>(i));
-        SlotMetadata expected = SlotMetadata::Valid;
-        if (ref.compare_exchange_strong(
+        return num_valid_->erase_if([&] {
+            SlotMetadata expected = SlotMetadata::Valid;
+            return ref.compare_exchange_strong(
                 expected,
                 SlotMetadata::Deleted,
                 std::memory_order_acq_rel,
                 std::memory_order_relaxed
-            )) {
-            num_valid_->fetch_sub(1, std::memory_order_acq_rel);
-            return true;
-        }
-        return false;
+            );
+        });
     }
 
   public:

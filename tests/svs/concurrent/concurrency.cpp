@@ -48,13 +48,17 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <span>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cc = svs::index::vamana::concurrent;
@@ -192,6 +196,23 @@ void add_batch(
     }
     index.add_points(batch, batch_ids);
 }
+
+// Pause the caller after scoring finishes and before search translates the batch.
+struct InlinePool {
+    std::function<void()>* after_job;
+    std::thread::id search_thread;
+
+    size_t size() const { return 1; }
+
+    void parallel_for(std::function<void(size_t)> job, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            job(i);
+        }
+        if (std::this_thread::get_id() == search_thread && *after_job) {
+            std::exchange(*after_job, {})();
+        }
+    }
+};
 
 } // namespace
 
@@ -676,4 +697,71 @@ CATCH_TEST_CASE(
     }
     std::sort(slots.begin(), slots.end());
     CATCH_REQUIRE(std::adjacent_find(slots.begin(), slots.end()) == slots.end());
+}
+
+CATCH_TEST_CASE("Size waits for publication to finish", "[concurrent][slot_epoch]") {
+    cc::detail::LiveCount count{1};
+    std::promise<void> first_visible, finish_publication, sampling;
+    auto finish = finish_publication.get_future();
+    auto add = std::async(std::launch::async, [&] {
+        count.publish(2, [&] {
+            first_visible.set_value();
+            finish.wait();
+        });
+    });
+    first_visible.get_future().wait();
+    auto sample = std::async(std::launch::async, [&] {
+        sampling.set_value();
+        return count.get();
+    });
+    sampling.get_future().wait();
+    auto paused = sample.wait_for(std::chrono::milliseconds(50));
+    finish_publication.set_value();
+    add.get();
+    CATCH_REQUIRE(paused == std::future_status::timeout);
+    CATCH_REQUIRE(sample.get() == 3);
+}
+
+CATCH_TEST_CASE(
+    "Batch search retains the scored vector through translation", "[concurrent][slot_epoch]"
+) {
+    const std::array<size_t, 3> ids{100, 101, 102};
+    ConcurrentData data(3, 1);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const std::array row{10.0f * i};
+        data.set_datum(i, std::span(row));
+    }
+    std::function<void()> after_job;
+    const auto build = svs::index::vamana::VamanaBuildParameters{1.2f, 4, 8, 16, 4, true};
+    ConcurrentIndex index(
+        build,
+        std::move(data),
+        ids,
+        Distance{},
+        InlinePool{&after_job, std::this_thread::get_id()}
+    );
+    const size_t slot = index.entry_point() == 0 ? 1 : 0;
+    const auto query = make_dataset({10.0f * slot}, 1);
+    svs::QueryResult<size_t> result(1, 1);
+
+    std::promise<void> deletion_finished;
+    std::future<std::vector<size_t>> replacement;
+    after_job = [&] {
+        replacement = std::async(std::launch::async, [&] {
+            const std::array target{ids[slot]};
+            index.delete_entries(target);
+            deletion_finished.set_value();
+            index.consolidate(target);
+            return index.add_points(
+                make_dataset({1000.0f}, 1), std::array<size_t, 1>{200}, true
+            );
+        });
+        deletion_finished.get_future().wait();
+        replacement.wait_for(std::chrono::milliseconds(250));
+    };
+    index.search(result.view(), query.cview(), index.get_search_parameters());
+    CATCH_REQUIRE(replacement.valid());
+    CATCH_REQUIRE(replacement.get() == std::vector<size_t>{slot});
+    CATCH_REQUIRE(result.index(0, 0) == ids[slot]);
+    CATCH_REQUIRE(result.distance(0, 0) == 0.0f);
 }
