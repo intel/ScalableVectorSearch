@@ -493,7 +493,8 @@ class MutableVamanaIndex {
         , search_parameters_{config.search_parameters}
         , construction_window_size_{config.build_parameters.window_size}
         , max_candidates_{config.build_parameters.max_candidate_pool_size}
-        , prune_to_{config.build_parameters.prune_to}
+        // Clamped as in set_prune_to().
+        , prune_to_{std::min(config.build_parameters.prune_to, graph_.max_degree())}
         , alpha_{config.build_parameters.alpha}
         , use_full_search_history_{config.build_parameters.use_full_search_history}
         , logger_{std::move(logger)} {
@@ -639,7 +640,11 @@ class MutableVamanaIndex {
     /// @brief Get the prune_to value used while mutating the graph.
     size_t get_prune_to() const { return prune_to_; }
     /// @brief Set the prune_to value to be used while mutating the graph.
-    void set_prune_to(size_t prune_to) { prune_to_ = prune_to; }
+    /// A value above the graph max degree is stored as the max degree: the pruned lists
+    /// stay the same, and a huge value would make every prune throw.
+    void set_prune_to(size_t prune_to) {
+        prune_to_ = std::min(prune_to, graph_.max_degree());
+    }
 
     /// @brief Get the window size used while mutating the graph.
     size_t get_construction_window_size() const { return construction_window_size_; }

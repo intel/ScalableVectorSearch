@@ -41,6 +41,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <new>
 #include <numeric>
@@ -528,4 +529,176 @@ CATCH_TEST_CASE(
     index->compact();
     CATCH_REQUIRE_NOTHROW(index->debug_check_invariants(false));
     svs_test::check_exact_reverse_edges(index->view_graph());
+}
+
+namespace {
+
+using DeleteResponse = svs::index::vamana::DeleteResponse;
+
+// After a failed consolidation the index is valid and searchable. After a finished one,
+// only the entry point may stay Deleted.
+void check_consolidation(
+    Index& index,
+    const Points& base,
+    std::span<const size_t> live,
+    std::span<const size_t> deleted,
+    bool finished
+) {
+    CATCH_REQUIRE(index.size() == live.size());
+    for (auto id : deleted) {
+        CATCH_REQUIRE_FALSE(index.has_id(id));
+    }
+    const auto status = index.status_snapshot();
+    CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
+    if (finished) {
+        for (size_t i = 0; i < status.size(); ++i) {
+            if (status[i] == cc::SlotMetadata::Deleted) {
+                CATCH_REQUIRE(i == index.entry_point());
+            }
+        }
+    }
+    CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(!finished));
+    svs_test::check_exact_reverse_edges(index.view_graph());
+
+    auto queries = Points(live.size(), kDim);
+    for (size_t q = 0; q < live.size(); ++q) {
+        queries.set_datum(q, base.get_datum(live[q]));
+    }
+    const auto results = search(index, queries);
+    for (size_t q = 0; q < live.size(); ++q) {
+        CATCH_REQUIRE(index.has_id(live[q]));
+        CATCH_REQUIRE(returns(results, q, live[q]));
+        for (auto id : deleted) {
+            CATCH_REQUIRE_FALSE(returns(results, q, id));
+        }
+    }
+}
+
+// Fails the n-th heap allocation of `consolidate(index, response)` for n = 1, 2, ...,
+// each time on a fresh index with `deleted` soft-deleted, until it makes fewer than n
+// allocations. `response` is what the delete reported.
+template <typename Consolidate>
+void sweep_consolidation_failures(
+    const Points& base,
+    std::span<const size_t> live,
+    std::span<const size_t> deleted,
+    const Consolidate& consolidate
+) {
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_INFO("failing heap allocation " << n);
+        auto index = build(base);
+        auto response = DeleteResponse{};
+        index->delete_entries(deleted, &response);
+        bool threw = false;
+        bool failed = false;
+        {
+            auto failure = FailNthAllocation(n);
+            try {
+                consolidate(*index, response);
+            } catch (const std::bad_alloc&) { threw = true; }
+            failed = failure.failed();
+        }
+        if (!threw) {
+            // Either the consolidation handled the failure itself, or it never reached
+            // allocation n.
+            check_consolidation(*index, base, live, deleted, true);
+            if (!failed) {
+                return;
+            }
+            continue;
+        }
+        check_consolidation(*index, base, live, deleted, false);
+
+        // A later pass finishes the work.
+        consolidate(*index, response);
+        check_consolidation(*index, base, live, deleted, true);
+        index->compact();
+        CATCH_REQUIRE_NOTHROW(index->debug_check_invariants(false));
+        svs_test::check_exact_reverse_edges(index->view_graph());
+    }
+    CATCH_FAIL("consolidation did not stop failing");
+}
+
+} // namespace
+
+CATCH_TEST_CASE("Concurrent index consolidate heap failures", "[concurrent][exceptions]") {
+    const auto base = random_points(63, 1);
+    auto deleted = std::vector<size_t>{};
+    auto live = std::vector<size_t>{};
+    for (size_t id = 0; id < base.size(); ++id) {
+        if (id % 4 == 1) {
+            deleted.push_back(id);
+        } else {
+            live.push_back(id);
+        }
+    }
+
+    CATCH_SECTION("All Deleted slots") {
+        sweep_consolidation_failures(
+            base,
+            live,
+            deleted,
+            [](Index& index, const DeleteResponse&) { index.consolidate(); }
+        );
+    }
+
+    CATCH_SECTION("Listed external IDs") {
+        sweep_consolidation_failures(
+            base,
+            live,
+            deleted,
+            [&](Index& index, const DeleteResponse&) { index.consolidate(deleted); }
+        );
+    }
+
+    CATCH_SECTION("Internal IDs reported by the delete") {
+        sweep_consolidation_failures(
+            base,
+            live,
+            deleted,
+            [](Index& index, const DeleteResponse& response) {
+                index.consolidate_edges_of(response);
+            }
+        );
+    }
+}
+
+CATCH_TEST_CASE(
+    "Concurrent index prune_to above the max degree", "[concurrent][exceptions]"
+) {
+    constexpr size_t kHuge = std::numeric_limits<size_t>::max();
+    const auto base = random_points(63, 1);
+
+    CATCH_SECTION("Set") {
+        // A reserve of this size throws, so every consolidation and add would fail.
+        auto index = build(base);
+        index->set_prune_to(kHuge);
+        CATCH_REQUIRE(index->get_prune_to() == kMaxDegree);
+        index->delete_entries(std::vector<size_t>{1, 5, 9});
+        index->consolidate();
+        index->add_points(random_points(1, 2), std::vector<size_t>{63});
+        CATCH_REQUIRE(index->has_id(63));
+    }
+
+    CATCH_SECTION("Loaded") {
+        // Assembled from parts, as a load does, with a value that no save writes.
+        auto data = Data(base.size(), kDim, Data::allocator_type{kBlocking});
+        for (size_t i = 0; i < base.size(); ++i) {
+            data.set_datum(i, base.get_datum(i));
+        }
+        auto config = svs::index::vamana::VamanaIndexParameters{
+            0,
+            svs::index::vamana::VamanaBuildParameters{
+                1.2f, kMaxDegree, 2 * kMaxDegree, 64, kHuge, true},
+            svs::index::vamana::VamanaSearchParameters{}};
+        auto index = Index{
+            config,
+            std::move(data),
+            Graph(base.size(), kMaxDegree, Graph::allocator_type{kBlocking}),
+            Distance{},
+            std::vector<cc::SlotMetadata>(base.size(), cc::SlotMetadata::Valid),
+            svs::IDTranslator(svs::IDTranslator::Identity(base.size())),
+            CallingThreadPool{kPoolSize}};
+        CATCH_REQUIRE(index.get_prune_to() == kMaxDegree);
+    }
 }
