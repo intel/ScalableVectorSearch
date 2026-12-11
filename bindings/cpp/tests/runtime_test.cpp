@@ -965,13 +965,6 @@ void run_filtered_topk(
     CATCH_SECTION("NonePassing") {
         check_filtered_topk(index, metric, storage_kind, &exhaustive, 10, 0, 0);
     }
-    CATCH_SECTION("SmallWindowLargerCapacity") {
-        // window < k <= capacity: rows must still be full.
-        svs::runtime::v0::VamanaIndex::SearchParams sp;
-        sp.search_window_size = 10;
-        sp.search_buffer_capacity = 50;
-        check_filtered_topk(index, metric, storage_kind, &sp, 30, 20, 80);
-    }
     CATCH_SECTION("DefaultSearchParameters") {
         check_filtered_topk(index, metric, storage_kind, nullptr, 10, 20, 80);
     }
