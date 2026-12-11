@@ -215,7 +215,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-9. Faiss (include/svs/quantization/pq/pq.h, https://github.com/facebookresearch/faiss)
+9. Faiss (include/svs/quantization/pq/pq.h, include/svs/core/kmeans_emeans.h,
+   https://github.com/facebookresearch/faiss)
 
 Portions of the listed files may be derived from Faiss.
 
