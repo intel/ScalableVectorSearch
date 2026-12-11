@@ -106,7 +106,7 @@ protocol changes with the same bounds as their baseline configurations.
 | Configuration | Repair and observable property |
 | --- | --- |
 | AtomicFallback | The fallback allocator claims the slot by CAS. Each reservation has one owner. |
-| GuardedPublication | The final publication loop and each successful deletion hold the live-count mutex through accounting. A size sample taken outside those critical sections equals the number of Valid slots. Only the winning deletion reports success. SizeSample exercises the same count invariant against the original ordering. |
+| GuardedPublication | The final publication loop and each successful deletion hold the live-count mutex through accounting. A size sample taken outside those critical sections equals the number of Valid slots. Only the winning deletion reports success. SizeSample reproduces the intermediate repair that credited two still-Pending entries before publication. |
 | SerialCleanup | Two cleaners may request the same target. One cleaner owns selection through reclamation, preserving the incoming-edge invariant. |
 | PinnedCandidate | Reclamation waits for a builder that holds shared storage across snapshot, scoring and backlink insertion. A chosen candidate has initialized data at scoring. |
 | PinnedRead | Reclamation drains active readers and builders. An iterator drops cached candidates on the next entry after reclamation, represented by clearing its paused cache. |

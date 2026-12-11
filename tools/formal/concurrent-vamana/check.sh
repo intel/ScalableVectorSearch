@@ -44,7 +44,8 @@ check() {
 
 # The first query excludes every positive write count below the wrap bound.
 # The second must find a wrap at the bound, keeping the exclusion non-vacuous.
-if [[ $(z3 SequenceWrap.smt2) != $'unsat\nsat' ]]; then
+z3 SequenceWrap.smt2 > "$logs/SequenceWrap.log"
+if [[ $(<"$logs/SequenceWrap.log") != $'unsat\nsat' ]]; then
     echo 'Unexpected result for the 64-bit sequence counter' >&2
     exit 1
 fi

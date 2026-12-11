@@ -15,7 +15,7 @@ limitations under the License.
 *)
 --------------------------- MODULE Publication ------------------------------
 EXTENDS Naturals, FiniteSets
-CONSTANTS Width, BatchSize, Workers, Guarded
+CONSTANTS Width, BatchSize, Workers, Guarded, EarlyCredit
 ASSUME /\ Width \in Nat /\ BatchSize \in 1..(2^Width - 1)
        /\ IsFiniteSet(Workers)
 Slots == 1..BatchSize
@@ -30,10 +30,11 @@ Publishing == published > 0 /\ ~counted
 CanSample == ~Guarded \/ (~Publishing /\ ~Debiting)
 SizeSampleExact == CanSample => count = published - Cardinality(deleted)
 
-Publish == /\ (~Guarded \/ ~Debiting)
+Publish == /\ (~EarlyCredit \/ counted)
+           /\ (~Guarded \/ ~Debiting)
             /\ published < BatchSize /\ published' = published + 1
            /\ UNCHANGED <<counted, deleted, count, phase, target, won>>
-Credit == /\ published = BatchSize /\ ~counted
+Credit == /\ (EarlyCredit \/ published = BatchSize) /\ ~counted
           /\ counted' = TRUE /\ count' = (count + BatchSize) % Modulus
           /\ UNCHANGED <<published, deleted, phase, target, won>>
 \* Translator mappings already exist at entry to this projection. Once past
