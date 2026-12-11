@@ -239,6 +239,11 @@ class MutableVamanaIndex {
     // Wrapped in unique_ptr because std::atomic is not movable.
     std::unique_ptr<std::atomic<size_t>> num_valid_{
         std::make_unique<std::atomic<size_t>>(0)};
+    // Sum of the Valid vectors, as reconstruct_accessor returns them, so a deleted
+    // anchor's successor needs no pass over the data. Matches num_valid_ while no writer
+    // runs. valid_sum_mutex_ is a leaf lock.
+    std::vector<double> valid_sum_;
+    std::unique_ptr<std::mutex> valid_sum_mutex_{std::make_unique<std::mutex>()};
     // Protects translator access: exclusive for writes (add/consolidate/compact),
     // shared for reads (delete/search). Wrapped in unique_ptr for movability.
     std::unique_ptr<std::shared_mutex> translator_mutex_{
@@ -321,6 +326,7 @@ class MutableVamanaIndex {
         , first_reusable_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , translator_()
         , num_valid_{std::make_unique<std::atomic<size_t>>(data_.size())}
+        , valid_sum_(data_.dimensions(), 0.0)
         , distance_{std::move(distance_function)}
         , threadpool_{threads::as_threadpool(std::move(threadpool_proto))}
         , search_parameters_{vamana::construct_default_search_parameters(data_)}
@@ -334,6 +340,7 @@ class MutableVamanaIndex {
             throw ANNEXCEPTION("Graph node count does not match external IDs size");
         }
         translator_.insert(external_ids, threads::UnitRange<Idx>(0, external_ids.size()));
+        sum_valid_vectors();
     }
 
   public:
@@ -480,6 +487,7 @@ class MutableVamanaIndex {
         , first_reusable_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , translator_{std::move(translator)}
         , num_valid_{std::make_unique<std::atomic<size_t>>(0)}
+        , valid_sum_(data_.dimensions(), 0.0)
         , distance_{distance_function}
         , threadpool_{std::move(threadpool)}
         , search_parameters_{config.search_parameters}
@@ -547,6 +555,7 @@ class MutableVamanaIndex {
             }
         }
 
+        sum_valid_vectors();
         graph_.enable_reverse_edges();
         graph_.rebuild_reverse_edges(threadpool_);
     }
@@ -603,15 +612,16 @@ class MutableVamanaIndex {
     /// @brief Return the bytes allocated by each index component.
     ///
     /// Reports the capacity-based bytes reserved by the graph adjacency lists, the vector
-    /// data, and the dynamic metadata (per-slot status, entry-point list, and the
-    /// external/internal ID translation tables). Capacity-based accounting includes the
-    /// block over-allocation so integrators can report the true memory footprint.
+    /// data, and the dynamic metadata (per-slot status, vector sum, entry-point list, and
+    /// the external/internal ID translation tables). Capacity-based accounting includes
+    /// the block over-allocation so integrators can report the true memory footprint.
     MemoryBreakdown get_memory_breakdown() const {
         MemoryBreakdown usage{};
         usage.graph_bytes = svs::data::dataset_allocated_bytes(graph_.get_data());
         usage.data_bytes = svs::data::dataset_allocated_bytes(data_);
 
         size_t metadata_bytes = status_.capacity() * sizeof(SlotMetadata);
+        metadata_bytes += valid_sum_.capacity() * sizeof(double);
         metadata_bytes +=
             entry_point_.capacity() * sizeof(typename entry_point_type::value_type);
         metadata_bytes += translator_.get_memory_usage();
@@ -1148,6 +1158,10 @@ class MutableVamanaIndex {
             }
         }
 
+        // Allocated before any slot is reserved, so a throw here leaves no Pending slot.
+        auto accessor = extensions::reconstruct_accessor(data_);
+        auto added = svs::utils::CountSum(data_.dimensions());
+
         // Phase 1: reserve slots (Empty->Pending). Pending means
         // "reserved by an in-flight add"
         std::vector<size_t> slots{};
@@ -1238,6 +1252,9 @@ class MutableVamanaIndex {
         // reserved against other writers (Empty-slot scan skips Pending).
         copy_points(points, slots);
         clear_lists(slots);
+        for (auto s : slots) {
+            added.add(accessor(data_, s));
+        }
 
         // Publish only initialized slots: another insertion may immediately use one
         // as a candidate or backlink parent. Batch insertions do not use this registry.
@@ -1315,6 +1332,12 @@ class MutableVamanaIndex {
                 .store(SlotMetadata::Valid, std::memory_order_release);
         }
         num_valid_->fetch_add(slots.size(), std::memory_order_acq_rel);
+        {
+            std::lock_guard lock{*valid_sum_mutex_};
+            for (size_t j = 0, jmax = valid_sum_.size(); j < jmax; ++j) {
+                valid_sum_[j] += added.sums[j];
+            }
+        }
 
         return slots;
     }
@@ -1357,6 +1380,17 @@ class MutableVamanaIndex {
         }
 
         size_t deleted = 0;
+        // Allocated before any slot changes; the guard merges even if a later push throws.
+        auto accessor = extensions::reconstruct_accessor(data_);
+        auto removed = svs::utils::CountSum(data_.dimensions());
+        auto merge_removed = lib::make_scope_guard([&]() noexcept {
+            if (removed.count != 0) {
+                std::lock_guard sum_lock{*valid_sum_mutex_};
+                for (size_t j = 0, jmax = valid_sum_.size(); j < jmax; ++j) {
+                    valid_sum_[j] -= removed.sums[j];
+                }
+            }
+        });
         for (auto i : ids) {
             if (!translator_.has_external(i)) {
                 continue; // Already deleted + consolidated, or never existed.
@@ -1365,7 +1399,7 @@ class MutableVamanaIndex {
             if (is_deleted(internal)) {
                 continue; // Already soft-deleted, translator entry not yet consolidated.
             }
-            delete_entry(internal);
+            delete_entry(internal, accessor, removed);
             ++deleted;
             if (response != nullptr) {
                 response->internal_ids.push_back(internal);
@@ -1377,13 +1411,21 @@ class MutableVamanaIndex {
         return deleted;
     }
 
-    void delete_entry(size_t i) {
+  private:
+    // On Valid -> Deleted, adds the slot's vector to `removed`.
+    template <typename Accessor>
+    void delete_entry(size_t i, Accessor& accessor, svs::utils::CountSum& removed) {
         auto& meta = getindex(status_, i);
         auto ref = std::atomic_ref<SlotMetadata>(meta);
         // Wait without the node lock: the Pending insertion needs it to finish.
         while (ref.load(std::memory_order_acquire) == SlotMetadata::Pending) {
             svs::detail::pause();
         }
+        // Decode only a Valid slot, before the transition: a throw then changes nothing.
+        if (ref.load(std::memory_order_acquire) != SlotMetadata::Valid) {
+            return;
+        }
+        const auto datum = accessor(data_, i);
         // For non-anchor parents, a backlink commits before this transition or
         // observes Deleted under the same lock and retries its Pending insertion.
         auto node_lock = graph_.lock_node(lib::narrow_cast<Idx>(i));
@@ -1395,9 +1437,11 @@ class MutableVamanaIndex {
                 std::memory_order_relaxed
             )) {
             num_valid_->fetch_sub(1, std::memory_order_acq_rel);
+            removed.add(datum);
         }
     }
 
+  public:
     bool is_deleted(size_t i) const {
         // True only for slots that have been soft-deleted. Pending (in-flight
         // add) and Empty are NOT deleted: consolidate must not prune them out
@@ -1436,20 +1480,67 @@ class MutableVamanaIndex {
     }
 
   private:
+    // Constructors only: it reads status_ and writes valid_sum_ without locks.
+    void sum_valid_vectors() {
+        threads::SequentialTLS<svs::utils::CountSum> partials{
+            svs::utils::CountSum(valid_sum_.size()), threadpool_.size()};
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{status_.size()},
+            [&](const auto& is, uint64_t tid) {
+                auto accessor = extensions::reconstruct_accessor(data_);
+                auto& partial = partials.at(tid);
+                for (auto i : is) {
+                    if (status_[i] == SlotMetadata::Valid) {
+                        partial.add(accessor(data_, i));
+                    }
+                }
+            }
+        );
+        partials.visit([&](const auto& partial) {
+            for (size_t j = 0, jmax = valid_sum_.size(); j < jmax; ++j) {
+                valid_sum_[j] += partial.sums[j];
+            }
+        });
+    }
+
     // The caller holds compact_mutex_ exclusive.
     void retire_deleted_anchor() {
-        // All users of the old anchor have drained. A live medoid can now be
-        // selected without a candidate-lifetime race or a Pending-slot scan.
+        // All users of the old anchor have drained, and it is still traversable: one search
+        // from it finds a Valid slot near the mean, with no candidate-lifetime race.
         const Idx anchor = entry_point();
         if (anchor != NO_ENTRY && is_deleted(anchor)) {
             Idx successor = NO_ENTRY;
             if (size() != 0) {
-                std::function<bool(size_t)> valid = [&](size_t i) {
-                    return status_[i] == SlotMetadata::Valid;
-                };
-                successor = lib::narrow_cast<Idx>(
-                    extensions::compute_entry_point(data_, threadpool_, valid)
+                const auto count = static_cast<double>(size());
+                auto mean = std::vector<float>(valid_sum_.size());
+                for (size_t j = 0, jmax = mean.size(); j < jmax; ++j) {
+                    mean[j] = static_cast<float>(valid_sum_[j] / count);
+                }
+                // Not search(): it takes the storage lock that the caller holds exclusive.
+                auto scratch = scratchspace();
+                // The default capacity is 0; sort() would then drop the deleted seed.
+                if (scratch.buffer.target_capacity() < 1) {
+                    scratch.buffer.change_maxsize(1);
+                }
+                extensions::single_search(
+                    data_,
+                    scratch.buffer,
+                    scratch.scratch,
+                    std::span<const float>(mean),
+                    greedy_search_closure(scratch.prefetch_parameters),
+                    *this
                 );
+                if (scratch.buffer.size() != 0) {
+                    successor = scratch.buffer[0].id();
+                } else {
+                    std::function<bool(size_t)> valid = [&](size_t i) {
+                        return status_[i] == SlotMetadata::Valid;
+                    };
+                    successor = lib::narrow_cast<Idx>(
+                        extensions::compute_entry_point(data_, threadpool_, valid)
+                    );
+                }
             }
             std::atomic_ref<Idx>(entry_point_[0])
                 .store(successor, std::memory_order_release);

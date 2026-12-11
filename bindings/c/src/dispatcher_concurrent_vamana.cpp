@@ -397,6 +397,8 @@ svs::index::vamana::MemoryBreakdown dispatch_concurrent_vamana_memory_estimate(
         num_vectors * (sizeof(std::vector<index_type>) + sizeof(cc::SpinLock) +
                        build_params.graph_max_degree * sizeof(index_type));
     breakdown.reverse_edges_bytes = reverse_edges_bytes + reverse_edges_bytes / 4;
+    // The index keeps the sum of its Valid vectors: one double per dimension.
+    breakdown.metadata_bytes += dimension * sizeof(double);
     return breakdown;
 }
 
