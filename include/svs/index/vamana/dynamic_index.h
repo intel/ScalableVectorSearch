@@ -886,7 +886,8 @@ class MutableVamanaIndex {
     ///     container implementing forward iteration.
     /// @param reuse_empty A flag that determines whether to scan from slot zero for empty
     /// entries. The default path starts at the first known empty slot, which is lowered by
-    /// consolidation and restored when loading an index. When enabled, scan from the beginning.
+    /// consolidation and restored when loading an index. When enabled, scan from the
+    /// beginning.
     ///
     template <data::ImmutableMemoryDataset Points, class ExternalIds>
     std::vector<size_t> add_points(
