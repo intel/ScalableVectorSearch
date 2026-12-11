@@ -78,6 +78,8 @@ struct Index {
     virtual svs::index::vamana::MemoryBreakdown get_memory_breakdown() const = 0;
     virtual svs::index::vamana::VamanaSearchParameters get_search_parameters() const = 0;
     virtual size_t size() const = 0;
+    // Every ID a search can return, in no particular order.
+    virtual std::vector<size_t> get_all_ids() const = 0;
 };
 
 using DeleteResponse = svs::index::vamana::DeleteResponse;

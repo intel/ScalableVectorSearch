@@ -588,7 +588,6 @@ A search cut short fails, and its results are valid:
 | the cancel interface, during the search | `SVS_ERROR_CANCELLED` | neighbors found so far |
 | the cancel interface, already set at call start | `SVS_ERROR_CANCELLED` | empty, nothing searched |
 | the filter hit rate, during the search | `SVS_ERROR_FILTER_TOO_STRICT` | neighbors found so far |
-| the filter hit rate, in the pre-search sample | `SVS_ERROR_FILTER_TOO_STRICT` | empty, nothing searched |
 
 If both stop a search, `SVS_ERROR_CANCELLED` is reported. An invalid call reports its own
 error, even when the cancel interface already returns true. The filter hit rate is
@@ -623,19 +622,34 @@ static svs_id_filter_t my_filter = SVS_MAKE_INTERFACE(user_state, my_filter_ops)
 Both searches apply the filter inside the index's graph search and return the neighbors
 they find; a topk search may return fewer than `k`.
 
-Providing a non-zero `filter_rate` lets the search check the observed hit rate
-against it: first on a sample of the index IDs, before the search starts, and then on
-the IDs the search asks the filter about, counted over all queries of the call. If the
-observed hit rate ends up lower than the reported estimate, the search stops and fails
+A non-zero `filter_rate` is the lowest hit rate at which the caller wants a graph
+search: below it, a greedy search with the filter would run too long, and an exhaustive
+search over the IDs that pass the filter is the better choice. The search checks the
+observed hit rate against it, on the IDs the search asks the filter about, counted over
+all queries of the call. The hit rate is judged once the filter was asked `max(k, 200, 1 / filter_rate)`
+times for each query searched at a time (`max_results` in place of `k` for a range
+search, 0 without a limit): enough to fill a row and to tell the hit rate from chance. If
+the observed hit rate is lower than the reported estimate, the search stops and fails
 with `SVS_ERROR_FILTER_TOO_STRICT`. The results are valid and hold, per query, the
-neighbors found so far; all rows are empty if the sample alone revealed the hit rate.
+neighbors found so far. A search that ends before the hit rate is judged did not run
+long, and succeeds.
 
-The sample of a topk search holds `max(k, 200, 1 / filter_rate)` IDs. The sample of a
-range search holds `max(200, 1 / filter_rate)` IDs and is skipped when that is more than
-1000 IDs, that is for a `filter_rate` below 0.001: such an estimate is checked during
-the search only. During a range search the hit rate is judged once the filter was asked
-`max(max_results, 200, 1 / filter_rate)` times for each query searched at a time, enough
-to fill a row and to tell the hit rate from chance.
+A filter that passes far fewer IDs than its estimate is only found out during the
+search, after that number of checks. To skip a search that would fail, check the
+estimate first: pass a random choice of `max(200, 1 / filter_rate)` IDs from
+`svs_index_get_all_ids()` to the inline helper `svs_id_filter_hit_rate_sufficient()`:
+
+```c
+size_t size = 0;
+svs_index_get_size(index, &size, err);
+size_t* ids = malloc(size * sizeof(size_t));
+svs_index_get_all_ids(index, ids, size, &size, err);
+// ... pick `n` of them at random into `sample` ...
+if (!svs_id_filter_hit_rate_sufficient(&my_filter, sample, n)) {
+    // The filter is too strict for a graph search: search exhaustively instead.
+}
+free(ids);
+```
 
 The observed hit rate is compared with `filter_rate` as it is, so `filter_rate` should be
 a lower bound of the hit rate expected, not its exact value.
@@ -735,8 +749,8 @@ for full signatures, parameters, and Doxygen documentation.
 | **Memory estimation** | `svs_index_builder_estimate_memory`, `svs_index_builder_estimate_memory_dynamic[_ex]`, `svs_index_builder_estimate_search_memory`, `svs_index_builder_estimate_search_memory_dynamic[_ex]`, `svs_index_builder_get_default_blocksize_bytes` |
 | **Index lifecycle** | `svs_index_build`, `svs_index_build_dynamic[_ex]`, `svs_index_convert`, `svs_index_convert_dynamic[_ex]`, `svs_index_load`, `svs_index_load_dynamic[_ex]`, `svs_index_load_stream`, `svs_index_load_stream_dynamic[_ex]`, `svs_index_save`, `svs_index_save_stream`, `svs_index_free` |
 | **Dynamic ops** | `svs_index_dynamic_{add_points,delete_points,has_id,consolidate,compact,get_sync_kind}` |
-| **Introspection** | `svs_index_get_num_threads` / `set_num_threads`, `svs_index_get_search_params`, `svs_index_get_distance`, `svs_index_reconstruct`, `svs_index_get_memory_usage`, `svs_index_get_memory_breakdown` |
-| **Search** | `svs_index_search_topk` (+ deprecated `svs_index_search`), `svs_index_search_range`, `svs_search_results_row`, `svs_search_results_free` |
+| **Introspection** | `svs_index_get_num_threads` / `set_num_threads`, `svs_index_get_search_params`, `svs_index_get_distance`, `svs_index_reconstruct`, `svs_index_get_memory_usage`, `svs_index_get_memory_breakdown`, `svs_index_get_size`, `svs_index_get_all_ids` |
+| **Search** | `svs_index_search_topk` (+ deprecated `svs_index_search`), `svs_index_search_range`, `svs_search_results_row`, `svs_search_results_free`, `svs_id_filter_hit_rate_sufficient` |
 
 ### Conventions
 

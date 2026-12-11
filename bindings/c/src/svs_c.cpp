@@ -1569,6 +1569,34 @@ extern "C" bool svs_index_get_size(
     );
 }
 
+extern "C" bool svs_index_get_all_ids(
+    svs_index_h index,
+    size_t* out_ids,
+    size_t ids_capacity,
+    size_t* out_size,
+    svs_error_h out_err /*=NULL*/
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            EXPECT_ARG_NOT_NULL(out_size);
+            INVALID_ARGUMENT_IF(
+                out_ids == nullptr && ids_capacity > 0,
+                "out_ids is NULL but ids_capacity is not 0"
+            );
+            const auto ids = index->impl->get_all_ids();
+            *out_size = ids.size();
+            INVALID_ARGUMENT_IF(
+                ids.size() > ids_capacity, "ids_capacity is smaller than the index size"
+            );
+            std::copy(ids.begin(), ids.end(), out_ids);
+            return true;
+        },
+        out_err
+    );
+}
+
 namespace {
 // The cancel interface of `search_params` as a search predicate. The first `true` is
 // latched so every search thread stops, and so the call can report it.
