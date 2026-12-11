@@ -26,6 +26,8 @@
 #   HEADER_SUBDIR  header root inside the tarball (default include/svs/runtime)
 #   SUPPRESSIONS   suppression file (default unset, i.e. suppress nothing); a
 #                  path that does not exist is an error, not an empty rule set
+#   CONTRACT_PACK  abicheck contract pack (default .github/abi-contract-pack.yml
+#                  next to this script; empty disables it)
 #   POLICY         abicheck policy (default strict_abi)
 #   DEPTH          abicheck --depth (default unset, i.e. abicheck's 'headers');
 #                  'binary' is the escape hatch for a header set too large to parse
@@ -48,6 +50,7 @@ HEADER_SUBDIR="${HEADER_SUBDIR:-include/svs/runtime}"
 SUPPRESSIONS="${SUPPRESSIONS-}"
 POLICY="${POLICY:-strict_abi}"
 DEPTH="${DEPTH:-}"
+CONTRACT_PACK="${CONTRACT_PACK-$(dirname "$0")/../abi-contract-pack.yml}"
 REPORT="${REPORT:-abi-report.md}"
 WORKDIR="${WORKDIR:-abi-work}"
 
@@ -88,6 +91,9 @@ echo "Comparing $LIBRARY: [$OLD_LABEL] -> [$NEW_LABEL]"
 
 suppress_args=()
 [ -n "$SUPPRESSIONS" ] && suppress_args=(--suppress "$SUPPRESSIONS")
+
+pack_args=()
+[ -n "$CONTRACT_PACK" ] && pack_args=(--pack "$CONTRACT_PACK")
 
 # Left unset by default so .abicheck.yml stays the single place that sets depth.
 depth_args=()
@@ -143,6 +149,7 @@ abicheck compare \
     --policy "$POLICY" \
     "${depth_args[@]}" \
     "${suppress_args[@]}" \
+    "${pack_args[@]}" \
     --output markdown=- | tee "$REPORT" || rc=$?
 
 # Only 2, 4 and 5 are findings. Anything else -- an unparseable header, a

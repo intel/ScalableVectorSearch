@@ -15,17 +15,13 @@
 # ABI check suppression rules for the SVS C++ runtime bindings.
 #
 # Every rule below drops libstdc++ template instantiations that leak into
-# libsvs_runtime.so's exports -- 66 of 138 symbols. All 72 survivors name an svs type,
-# so the compared surface is SVS's own. Re-check with nm after a toolchain bump.
-#
-# The leak is not a missing -fvisibility=hidden (bindings/cpp/CMakeLists.txt sets it);
-# it tracks the build path -- linking the prebuilt LTO archive exports 138 symbols,
-# compiling svs in-tree exports 276. Only a linker version script closes that gap.
+# libsvs_runtime.so's exports despite -fvisibility=hidden; only a linker version
+# script would keep them out. Re-check with nm after a toolchain bump.
 
 version: 1
 suppressions:
-  - symbol_pattern: "^_ZNSt.*"
-    reason: "C++ standard library symbols (leaked template instantiations)"
+  - symbol_pattern: "^_ZNK?St.*"
+    reason: "C++ standard library symbols (leaked template instantiations); K is a const member"
     label: "stdlib"
 
   - symbol_pattern: "^_ZSt.*"
@@ -36,8 +32,8 @@ suppressions:
     reason: "RTTI/vtable/VTT for std:: types (thread::_State_impl, future); mangles _ZT[VIST], not _ZNSt"
     label: "stdlib"
 
-  - symbol_pattern: "^_ZZNSt9once_flag18_Prepare_execution.*"
-    reason: "std::call_once local statics; _ZZ-mangled in function scope, libstdc++ entities instantiated over svs types"
+  - symbol_pattern: "^_ZZNSt.*"
+    reason: "Function-local statics of std:: functions (call_once, to_chars tables); _ZZ-mangled, not _ZNSt"
     label: "stdlib"
 
 # No __gnu_cxx RTTI rule: the obvious `^_ZT[VIST].*__gnu_cxx.*` is unanchored, so it
