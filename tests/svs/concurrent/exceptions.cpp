@@ -702,3 +702,104 @@ CATCH_TEST_CASE(
         CATCH_REQUIRE(index.get_prune_to() == kMaxDegree);
     }
 }
+
+namespace {
+
+struct SplitIds {
+    std::vector<size_t> live;
+    std::vector<size_t> deleted;
+};
+
+// IDs 1, 5, 9, ... below `n` are to be deleted. Compaction then moves slots from the end
+// into their holes.
+SplitIds split_ids(size_t n) {
+    auto ids = SplitIds{};
+    for (size_t id = 0; id < n; ++id) {
+        if (id % 4 == 1) {
+            ids.deleted.push_back(id);
+        } else {
+            ids.live.push_back(id);
+        }
+    }
+    return ids;
+}
+
+// After a failed compaction no slot has moved, and the index is valid and searchable.
+void check_failed_compaction(Index& index, const Points& base, const SplitIds& ids) {
+    CATCH_REQUIRE(index.status_snapshot().size() == base.size());
+    CATCH_REQUIRE(index.view_graph().reverse_edges()->recording());
+    check_consolidation(index, base, ids.live, ids.deleted, false);
+}
+
+// After a finished compaction only the live slots are left.
+void check_finished_compaction(Index& index, const Points& base, const SplitIds& ids) {
+    CATCH_REQUIRE(index.status_snapshot().size() == ids.live.size());
+    check_consolidation(index, base, ids.live, ids.deleted, true);
+}
+
+} // namespace
+
+CATCH_TEST_CASE("Concurrent index compact heap failures", "[concurrent][exceptions]") {
+    const auto base = random_points(63, 1);
+    const auto ids = split_ids(base.size());
+
+    // Fail the n-th heap allocation of `compact()` for n = 1, 2, ..., each time on a fresh
+    // index, until the compaction makes fewer than n allocations.
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_INFO("failing heap allocation " << n);
+        auto index = build(base);
+        index->delete_entries(ids.deleted);
+        bool threw = false;
+        bool failed = false;
+        {
+            auto failure = FailNthAllocation(n);
+            try {
+                index->compact();
+            } catch (const std::bad_alloc&) { threw = true; }
+            failed = failure.failed();
+        }
+        if (!threw) {
+            // Either the compaction handled the failure itself, or it never reached
+            // allocation n.
+            check_finished_compaction(*index, base, ids);
+            if (!failed) {
+                return;
+            }
+            continue;
+        }
+        check_failed_compaction(*index, base, ids);
+
+        // A later compaction succeeds.
+        index->compact();
+        check_finished_compaction(*index, base, ids);
+    }
+    CATCH_FAIL("compact did not stop failing");
+}
+
+CATCH_TEST_CASE("Concurrent index compact pool failures", "[concurrent][exceptions]") {
+    const auto base = random_points(63, 1);
+    const auto ids = split_ids(base.size());
+
+    // Fail each `parallel_for` call of the compaction in turn, until it makes fewer calls.
+    for (size_t call = 1;; ++call) {
+        CATCH_INFO("failing parallel_for call " << call);
+        auto index = build(base);
+        index->delete_entries(ids.deleted);
+        index->set_threadpool(FailingPool{kPoolSize, call});
+        bool threw = false;
+        try {
+            index->compact();
+        } catch (const InjectedFailure&) { threw = true; }
+        // The checks search, so they must not reach the failing call.
+        index->set_threadpool(CallingThreadPool{kPoolSize});
+        if (!threw) {
+            check_finished_compaction(*index, base, ids);
+            break;
+        }
+        check_failed_compaction(*index, base, ids);
+
+        // A later compaction succeeds.
+        index->compact();
+        check_finished_compaction(*index, base, ids);
+    }
+}

@@ -1583,6 +1583,8 @@ class MutableVamanaIndex {
     ///
     /// @brief Compact the data and the graph.
     ///
+    /// If this call throws, no slot has moved, and a later call can compact again.
+    ///
     /// @param batch_size Not used. Kept so that existing calls still compile.
     ///
     void compact([[maybe_unused]] Idx batch_size = 1'000) {
@@ -1673,6 +1675,11 @@ class MutableVamanaIndex {
         // edges.
         auto new_in_id = [&](Idx m) { return m < new_size ? m : new_ids.at(m); };
 
+        // A throw before the finishing steps undoes the moves.
+        auto undo = lib::make_dismissable_scope_guard([&]() noexcept {
+            undo_moves(moves, new_size);
+        });
+
         // Compact the data.
         data_.compact(lib::as_const_span(moves), threadpool_);
 
@@ -1745,6 +1752,7 @@ class MutableVamanaIndex {
                 }
             }
         );
+        undo.dismiss();
 
         ///// Finishing steps.
         {
@@ -1778,6 +1786,33 @@ class MutableVamanaIndex {
 
         reverse_edges->set_recording(true);
         ++compaction_epoch_;
+    }
+
+    // Undoes the graph and R writes of compact_locked() before its finishing steps, with no
+    // allocation and no pool. Nothing pointed at a hole before, so every hole ID found was
+    // written there. `moves` is sorted by hole.
+    void undo_moves(std::span<const std::pair<Idx, Idx>> moves, size_t new_size) noexcept {
+        auto* reverse_edges = graph_.reverse_edges();
+        auto old_id_of = [&](Idx id) {
+            auto it = std::lower_bound(
+                moves.begin(),
+                moves.end(),
+                id,
+                [](const auto& move, Idx hole) { return move.second < hole; }
+            );
+            return it != moves.end() && it->second == id ? it->first : id;
+        };
+        for (const auto& move : moves) {
+            graph_.clear_node(move.second);
+            reverse_edges->reset_node(move.second);
+        }
+        for (size_t i = 0; i < new_size; ++i) {
+            graph_.remap_node(lib::narrow_cast<Idx>(i), old_id_of);
+        }
+        for (size_t i = 0, imax = graph_.n_nodes(); i < imax; ++i) {
+            reverse_edges->remap(lib::narrow_cast<Idx>(i), old_id_of);
+        }
+        reverse_edges->set_recording(true);
     }
 
   public:
