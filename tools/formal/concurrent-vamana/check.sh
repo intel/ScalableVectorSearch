@@ -51,6 +51,13 @@ if [[ $(<"$logs/SequenceWrap.log") != $'unsat\nsat' ]]; then
 fi
 printf 'PASS  SequenceWrap.smt2\n'
 
+z3 ScanProgress.smt2 > "$logs/ScanProgress.log"
+if [[ $(<"$logs/ScanProgress.log") != $'sat\nunsat' ]]; then
+    echo 'Unexpected scan progress result' >&2
+    exit 1
+fi
+printf 'PASS  ScanProgress.smt2\n'
+
 for model in CompactionGate ConcurrentIndex; do
     lean -DwarningAsError=true "$model.lean"
     printf 'PASS  %s.lean\n' "$model"

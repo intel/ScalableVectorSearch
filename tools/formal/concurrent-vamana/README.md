@@ -40,6 +40,11 @@ TLA2TOOLS_JAR=/path/to/tla2tools.jar ./check.sh
 `TRACE` means TLC violated the named invariant and recorded a counterexample.
 Z3 checks the 64-bit counter separately with bit-vector arithmetic. The solver
 must return `unsat` below the wrap bound and `sat` at the bound.
+For exhaustive search, `ScanProgress.smt2` checks a growing dataset. The old
+loop guard allows an active iteration to revisit the same offset (for example,
+one row at entry and two after an append). With the snapshot guard every active
+iteration reduces the remaining row count. This integer model assumes positive
+batch size, representable endpoint addition and completion of each individual batch.
 The runner checks the TLC exit code and invariant name. To examine a proposed
 fix, run its configuration directly. Once the old counterexample disappears,
 run the surrounding positive checks and update the expected result in
