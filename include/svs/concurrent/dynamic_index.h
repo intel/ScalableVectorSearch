@@ -1211,7 +1211,7 @@ class MutableVamanaIndex {
         } catch (...) {
             // Release the reserved slots back to Empty.
             for (auto s : slots) {
-                // An Empty slot has an empty list. A grown slot holds garbage.
+                // A grown slot holds garbage.
                 graph_.clear_node(lib::narrow_cast<Idx>(s));
                 std::atomic_ref<SlotMetadata>(status_[s])
                     .store(SlotMetadata::Empty, std::memory_order_release);
@@ -1506,6 +1506,12 @@ class MutableVamanaIndex {
             }
         }
 
+        for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
+            if (status_[i] == SlotMetadata::Empty) {
+                graph_.clear_node(lib::narrow_cast<Idx>(i));
+            }
+        }
+
         compact_locked(listed);
     }
 
@@ -1535,6 +1541,10 @@ class MutableVamanaIndex {
         // Consolidate first, under the same exclusive lock. This folds any
         // outstanding soft-deletes (including the old anchor) into the graph.
         consolidate_locked(ids_deleted);
+        for (auto id : ids_empty) {
+            graph_.clear_node(id);
+        }
+
         compact_locked(ids_empty);
         // No Empty slots are left.
         first_empty_->store(status_.size(), std::memory_order_release);
@@ -1760,8 +1770,12 @@ class MutableVamanaIndex {
         // If this snapshot is NO_ENTRY, an overlapping election can only
         // publish a new Pending slot, which cannot belong to `deleted`.
         const Idx anchor = entry_point();
+        // A freed slot keeps a stale list: never repair it, and drop edges to it.
         auto should_remove = [&](size_t i) {
-            return i != anchor && deleted.contains(lib::narrow_cast<Idx>(i));
+            const auto state =
+                std::atomic_ref<SlotMetadata>(status_[i]).load(std::memory_order_acquire);
+            return state == SlotMetadata::Empty ||
+                   (i != anchor && deleted.contains(lib::narrow_cast<Idx>(i)));
         };
 
         // Perform graph consolidation over the in-neighbors of `deleted`, discovered via
@@ -1799,9 +1813,7 @@ class MutableVamanaIndex {
             size_t min_freed = std::numeric_limits<size_t>::max();
             for (auto i : deleted) {
                 if (i != anchor && status_[i] == SlotMetadata::Deleted) {
-                    // An Empty slot has an empty list. Clear it first: once the slot
-                    // is Empty, an add may reuse it.
-                    graph_.clear_node(i);
+                    // Keep the list for concurrent walks; compaction or reuse clears it.
                     std::atomic_ref<SlotMetadata>(status_[i])
                         .store(SlotMetadata::Empty, std::memory_order_release);
                     min_freed = std::min(min_freed, static_cast<size_t>(i));
