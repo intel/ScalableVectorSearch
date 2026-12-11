@@ -55,11 +55,52 @@ IndexVamana::IndexVamana(const IndexBuilder& builder, svs::Vamana&& index)
     this->index.set_search_parameters(params);
 }
 
+// The core search marks empty slots with the largest size_t.
+static_assert(
+    invalid_id == svs::index::vamana::concurrent::no_external_id,
+    "Empty-slot marker differs from the core's"
+);
+
+namespace {
+// Move the entries that hold a real ID to the front of each row (IDs and distances
+// together, as the CSR exporter consumes each row's counted prefix) and set the per-row
+// found counts. Slots left empty (fewer than k live points, a concurrent consolidation or
+// a cancelled search) hold `invalid_id`.
+void compact_found(
+    svs::QueryResult<size_t>& results, std::vector<size_t>& found_per_query
+) {
+    for (size_t i = 0; i < results.n_queries(); ++i) {
+        size_t found = 0;
+        for (size_t j = 0; j < results.n_neighbors(); ++j) {
+            const auto id = results.index(i, j);
+            if (id == invalid_id) {
+                continue;
+            }
+            if (found != j) {
+                results.index(i, found) = id;
+                results.distance(i, found) = results.distance(i, j);
+            }
+            ++found;
+        }
+        found_per_query[i] = found;
+    }
+}
+// Result of a search that was cancelled before it started: no neighbors for any query.
+std::pair<svs::QueryResult<size_t>, std::vector<size_t>>
+cancelled_before_start(size_t num_queries, size_t num_neighbors) {
+    auto results = svs::QueryResult<size_t>(num_queries, num_neighbors);
+    set_empty_result(results);
+    return {std::move(results), std::vector<size_t>(num_queries, 0)};
+}
+} // namespace
+
 std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
     svs::data::ConstSimpleDataView<float> queries,
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
-    const IDFilterInterface* id_filter
+    const IDFilterInterface* id_filter,
+    const lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped
 ) {
     auto vamana_search_params =
         std::static_pointer_cast<AlgorithmVamana::SearchParams>(search_params);
@@ -70,10 +111,16 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
         vamana_search_params->apply_to(params);
     }
 
+    // Checked after the arguments are validated, so an invalid call reports its own error.
+    if (cancel()) {
+        return cancelled_before_start(queries.size(), num_neighbors);
+    }
+
     if (id_filter == nullptr) {
-        index.search(results.view(), queries, params);
-        // assuming all neighbors found
-        return {results, std::vector<size_t>(queries.size(), num_neighbors)};
+        index.search(results.view(), queries, params, cancel);
+        auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
+        compact_found(results, found_neighbors_per_query);
+        return {std::move(results), std::move(found_neighbors_per_query)};
     }
 
     std::mt19937 rng(42);
@@ -84,9 +131,16 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> IndexVamana::search(
         std::max(num_neighbors, params.buffer_config_.get_search_window_size());
 
     auto found_neighbors_per_query = filtered_topk_search(
-        index, results, queries, batch_hint, id_filter, sample_generator
+        index,
+        results,
+        queries,
+        batch_hint,
+        id_filter,
+        sample_generator,
+        cancel,
+        hit_rate_stopped
     );
-    return {results, found_neighbors_per_query};
+    return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
 void IndexVamana::set_num_threads(size_t num_threads) {
@@ -119,7 +173,9 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
     svs::data::ConstSimpleDataView<float> queries,
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
-    const IDFilterInterface* id_filter
+    const IDFilterInterface* id_filter,
+    const lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped
 ) {
     auto lock = read_lock();
     auto vamana_search_params =
@@ -131,28 +187,15 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
         vamana_search_params->apply_to(params);
     }
 
+    // Checked after the arguments are validated, so an invalid call reports its own error.
+    if (cancel()) {
+        return cancelled_before_start(queries.size(), num_neighbors);
+    }
+
     if (id_filter == nullptr) {
-        index.search(results.view(), queries, params);
+        index.search(results.view(), queries, params, cancel);
         auto found_neighbors_per_query = std::vector<size_t>(queries.size(), num_neighbors);
-        if (sync_kind == SVS_SYNC_KIND_FINE_GRAIN) {
-            // Consolidation can erase buffered IDs before translation. The CSR exporter
-            // consumes each row's counted prefix, so move IDs and distances together.
-            for (size_t i = 0; i < results.n_queries(); ++i) {
-                size_t found = 0;
-                for (size_t j = 0; j < results.n_neighbors(); ++j) {
-                    const auto id = results.index(i, j);
-                    if (id == svs::index::vamana::concurrent::no_external_id) {
-                        continue;
-                    }
-                    if (found != j) {
-                        results.index(i, found) = id;
-                        results.distance(i, found) = results.distance(i, j);
-                    }
-                    ++found;
-                }
-                found_neighbors_per_query[i] = found;
-            }
-        }
+        compact_found(results, found_neighbors_per_query);
         return {std::move(results), std::move(found_neighbors_per_query)};
     }
 
@@ -179,16 +222,23 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> DynamicIndexVamana::sea
                 return id;
             }
         }
-        return static_cast<size_t>(-1); // Return an invalid ID if no valid ID is found
+        return invalid_id; // Return an invalid ID if no valid ID is found
     };
 
     auto batch_hint =
         std::max(num_neighbors, params.buffer_config_.get_search_window_size());
 
     auto found_neighbors_per_query = filtered_topk_search(
-        index, results, queries, batch_hint, id_filter, sample_generator
+        index,
+        results,
+        queries,
+        batch_hint,
+        id_filter,
+        sample_generator,
+        cancel,
+        hit_rate_stopped
     );
-    return {results, found_neighbors_per_query};
+    return {std::move(results), std::move(found_neighbors_per_query)};
 }
 
 size_t DynamicIndexVamana::add_points(
@@ -247,6 +297,20 @@ void DynamicIndexVamana::consolidate() {
     index.consolidate();
 }
 
+size_t DynamicIndexVamana::delete_points(
+    std::span<const size_t> /*ids*/, DeleteResponse& /*response*/
+) {
+    throw not_implemented(
+        "Reporting internal IDs is only supported by FINE GRAIN dynamic indices."
+    );
+}
+
+size_t DynamicIndexVamana::consolidate_edges_of(const DeleteResponse& /*response*/) {
+    throw not_implemented(
+        "Consolidating internal IDs is only supported by FINE GRAIN dynamic indices."
+    );
+}
+
 void DynamicIndexVamana::compact(size_t batchsize) {
     auto lock = write_lock();
     // Ensure the index is consolidated before compacting.
@@ -281,7 +345,9 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::
     svs::data::ConstSimpleDataView<float> queries,
     size_t num_neighbors,
     const std::shared_ptr<Algorithm::SearchParams>& search_params,
-    const IDFilterInterface* id_filter
+    const IDFilterInterface* id_filter,
+    const lib::DefaultPredicate& cancel,
+    std::atomic<bool>* hit_rate_stopped
 ) {
     assert(sync_kind == SVS_SYNC_KIND_FINE_GRAIN);
     if (queries.size() > 1) {
@@ -289,7 +355,9 @@ std::pair<svs::QueryResult<size_t>, std::vector<size_t>> ConcurrentIndexVamana::
             "FINE GRAIN dynamic index only supports searching one query at a time."
         );
     }
-    return DynamicIndexVamana::search(queries, num_neighbors, search_params, id_filter);
+    return DynamicIndexVamana::search(
+        queries, num_neighbors, search_params, id_filter, cancel, hit_rate_stopped
+    );
 }
 
 size_t ConcurrentIndexVamana::add_points(
@@ -318,6 +386,30 @@ size_t ConcurrentIndexVamana::delete_points(std::span<const size_t> ids) {
     }
     auto lock = read_lock();
     return delete_points_unlocked(ids);
+}
+
+size_t ConcurrentIndexVamana::delete_points(
+    std::span<const size_t> ids, DeleteResponse& response
+) {
+    assert(sync_kind == SVS_SYNC_KIND_FINE_GRAIN);
+    if (ids.size() > 1) {
+        throw not_implemented(
+            "FINE GRAIN dynamic index only supports deleting one point at a time."
+        );
+    }
+    auto lock = read_lock();
+    return index.delete_points(ids, response);
+}
+
+size_t ConcurrentIndexVamana::consolidate_edges_of(const DeleteResponse& response) {
+    assert(sync_kind == SVS_SYNC_KIND_FINE_GRAIN);
+    if (response.internal_ids.size() > 1) {
+        throw not_implemented("FINE GRAIN dynamic index only supports consolidate_edges_of "
+                              "for point at a time.");
+    }
+    auto lock = read_lock();
+    // The index skips the consolidation if it was compacted since the delete.
+    return index.consolidate_edges_of(response);
 }
 
 } // namespace svs::c_runtime

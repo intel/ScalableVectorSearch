@@ -166,10 +166,13 @@ svs::DynamicVamana copy_dynamic_vamana_index(
         allocator_type{block_params, allocator_builder.build<value_type>()};
     auto data = dst_builder.build(src_data, pool, data_allocator);
 
+    const bool reset_prefetch =
+        prefetch_estimate_differs(src_index_impl->view_data(), data);
+
     auto graph_allocator = typename DstFlavor::graph_allocator_type{
         block_params, allocator_builder.build_for_graph<uint32_t>()};
 
-    return DstFlavor::assemble(
+    auto index = DstFlavor::assemble(
         config,
         std::move(data),
         src_index_impl->view_graph(),
@@ -181,6 +184,10 @@ svs::DynamicVamana copy_dynamic_vamana_index(
         graph_allocator,
         std::move(logger)
     );
+    if (reset_prefetch) {
+        index.experimental_reset_performance_parameters();
+    }
+    return index;
 }
 
 template <typename SrcFlavor, typename DstFlavor>

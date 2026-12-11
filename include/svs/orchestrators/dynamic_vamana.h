@@ -44,7 +44,13 @@ class DynamicVamanaInterface : public VamanaInterface {
     ) = 0;
 
     virtual void delete_points(std::span<const size_t> ids) = 0;
+    // The response operations below are provided by the concurrent index only.
+    // Like delete_points; also fills `response` and returns how many were deleted.
+    virtual size_t
+    delete_points(std::span<const size_t> ids, index::vamana::DeleteResponse& response) = 0;
     virtual void consolidate() = 0;
+    // Consolidates incomming connections in `response`.
+    virtual size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) = 0;
     virtual void compact(size_t batchsize = 1'000'000) = 0;
 
     // ID inspection.
@@ -85,6 +91,25 @@ class DynamicVamanaImpl : public VamanaImpl<QueryTypes, Impl, DynamicVamanaInter
 
     void delete_points(std::span<const size_t> ids) override { impl().delete_entries(ids); }
     void consolidate() override { impl().consolidate(); }
+    size_t delete_points(
+        std::span<const size_t> ids, index::vamana::DeleteResponse& response
+    ) override {
+        if constexpr (requires { impl().delete_entries(ids, &response); }) {
+            return impl().delete_entries(ids, &response);
+        } else {
+            throw ANNEXCEPTION("Reporting internal IDs is not supported by this index type."
+            );
+        }
+    }
+    size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) override {
+        if constexpr (requires { impl().consolidate_edges_of(response); }) {
+            return impl().consolidate_edges_of(response);
+        } else {
+            throw ANNEXCEPTION(
+                "Consolidating internal IDs is not supported by this index type."
+            );
+        }
+    }
     void compact(size_t batchsize) override { impl().compact(batchsize); }
 
     // ID inspection.
@@ -158,6 +183,10 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     ///
     /// @param search_window_size The new search window size.
     ///
+    /// If the search window size is less than the number of neighbors requested in a
+    /// search, it is temporarily set to the number of neighbors for that search. The stored
+    /// value is not changed.
+    ///
     DynamicVamana& set_search_window_size(size_t search_window_size) {
         auto parameters = get_search_parameters();
         parameters.buffer_config_ = {search_window_size};
@@ -176,6 +205,10 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     DynamicVamana& consolidate() {
         impl_->consolidate();
         return *this;
+    }
+
+    size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) {
+        return impl_->consolidate_edges_of(response);
     }
 
     DynamicVamana& compact(size_t batchsize = 1'000'000) {
@@ -197,6 +230,11 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     DynamicVamana& delete_points(std::span<const size_t> ids) {
         impl_->delete_points(ids);
         return *this;
+    }
+
+    size_t
+    delete_points(std::span<const size_t> ids, index::vamana::DeleteResponse& response) {
+        return impl_->delete_points(ids, response);
     }
 
     // Accessors

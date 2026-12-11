@@ -25,6 +25,7 @@
 #include "svs/lib/boundscheck.h"
 #include "svs/lib/concurrency/atomic_span.h"
 #include "svs/lib/concurrency/seqlock.h"
+#include "svs/lib/misc.h"
 #include "svs/lib/saveload.h"
 #include "svs/lib/segmented_vector.h"
 #include "svs/lib/threads.h"
@@ -257,13 +258,44 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
     }
 
     /// Replace under an already-held source lock, without acquiring it twice.
+    ///
+    /// `eligible` is checked for each new neighbor after its reverse edge is recorded,
+    /// and a rejected neighbor is dropped. A consolidation of that neighbor then either
+    /// finds `i` in its reverse edges, or this check sees the deletion. The default
+    /// accepts all neighbors.
+    template <typename Eligible = lib::ReturnsTrueType>
     void replace_node(
         Idx i,
         std::span<const Idx> new_neighbors,
-        [[maybe_unused]] const std::unique_lock<SpinLock>& lock
+        const std::unique_lock<SpinLock>& lock,
+        const Eligible& eligible = {}
+    ) {
+        if (try_replace_node(i, new_neighbors, lock, eligible)) {
+            return;
+        }
+        // Insertions still need their other neighbors when a new one is deleted.
+        const auto count = std::min<size_t>(max_degree_, new_neighbors.size());
+        std::vector<Idx> kept{};
+        for (Idx dst : new_neighbors.first(count)) {
+            if (has_edge(i, dst) || eligible(dst)) {
+                kept.push_back(dst);
+            }
+        }
+        try_replace_node_locked(i, lib::as_const_span(kept));
+    }
+
+    /// Attempt to publish `new_neighbors` under the source node's `lock`. If `eligible`
+    /// rejects a new neighbor after its reverse edge is recorded, return false with the
+    /// outgoing list of `i` intact so a consolidation can walk the original edges again.
+    template <typename Eligible>
+    [[nodiscard]] bool try_replace_node(
+        Idx i,
+        std::span<const Idx> new_neighbors,
+        [[maybe_unused]] const std::unique_lock<SpinLock>& lock,
+        const Eligible& eligible
     ) {
         assert(lock.owns_lock() && lock.mutex() == &node_locks_[i]);
-        replace_node_locked(i, new_neighbors);
+        return try_replace_node_locked(i, new_neighbors, eligible);
     }
 
     ///
@@ -496,10 +528,13 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
 
     template <typename Span> void replace_node_impl(Idx i, const Span& new_neighbors) {
         std::lock_guard lock{node_locks_[i]};
-        replace_node_locked(i, new_neighbors);
+        try_replace_node_locked(i, new_neighbors);
     }
 
-    template <typename Span> void replace_node_locked(Idx i, const Span& new_neighbors) {
+    template <typename Span, typename Eligible = lib::ReturnsTrueType>
+    bool try_replace_node_locked(
+        Idx i, const Span& new_neighbors, const Eligible& eligible = {}
+    ) {
         std::span<Idx> raw_data = data_.get_datum(i);
 
         // Clamp the number of elements to copy to the maximum out degree to correctly
@@ -509,7 +544,9 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
 
         // [Exact list]
         // std::vector<Idx> edges_to_remove;
-        if (reverse_edges_) {
+        // These scans only feed record() and the `eligible` check, so they run only
+        // while recording.
+        if (reverse_edges_ && reverse_edges_->recording()) {
             Idx old_size = relaxed_load(raw_data[0]);
             old_size = std::min(old_size, max_degree_);
 
@@ -530,12 +567,15 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                 return false;
             };
 
+            bool rejected = false;
             for (Idx k = 0; k < elements_to_copy; ++k) {
                 Idx dst = new_neighbors[k];
                 if (in_old(dst))
                     continue;
 
                 reverse_edges_->record(i, dst);
+                // The check must come after record(): see replace_node().
+                rejected = rejected || !eligible(dst);
                 // [Exact list]
                 // Commented lines with [Exact list] mark
                 // can be used to maintain exact reverse_edges list
@@ -548,6 +588,9 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                 // }
             }
 
+            if (rejected) {
+                return false;
+            }
             for (Idx j = 0; j < old_size; ++j) {
                 Idx dst = relaxed_load(raw_data[1 + j]);
                 if (in_new(dst))
@@ -579,6 +622,7 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         // for (Idx idx : edges_to_remove) {
         //     reverse_edges_->remove(i, idx);
         // }
+        return true;
     }
 
     // Recover the graph's base allocator instance for the reverse-edge index, unwrapping

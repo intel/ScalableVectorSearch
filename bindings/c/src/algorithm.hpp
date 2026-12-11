@@ -18,16 +18,22 @@
 #include "svs/c/svs_c.h"
 
 #include <svs/index/vamana/build_params.h>
+#include <svs/index/vamana/greedy_search.h>
 #include <svs/index/vamana/search_params.h>
 #include <svs/orchestrators/vamana.h>
 
 #include <memory>
+#include <optional>
 
 namespace svs::c_runtime {
 
 struct Algorithm {
     struct SearchParams {
         svs_algorithm_type type;
+        // Set by svs_search_params_set_cancel(); polled by searches. The operations table
+        // is copied, `cancel_self` is owned by the caller.
+        bool (*cancel_fn)(void*) = nullptr;
+        void* cancel_self = nullptr;
         SearchParams(svs_algorithm_type type)
             : type(type) {}
         virtual ~SearchParams() = default;
@@ -45,21 +51,33 @@ struct Algorithm {
 
 struct AlgorithmVamana : public Algorithm {
     struct SearchParams : public Algorithm::SearchParams {
-        size_t search_window_size;
+        svs::index::vamana::SearchBufferConfig buffer_config;
+        // Unset unless read from an index or set by the caller. When unset, apply_to()
+        // leaves the searched index's own settings in place.
+        std::optional<svs::index::vamana::GreedySearchPrefetchParameters> prefetch;
+
         SearchParams(size_t search_window_size)
             : Algorithm::SearchParams{SVS_ALGORITHM_TYPE_VAMANA}
-            , search_window_size(search_window_size) {}
+            , buffer_config(search_window_size) {}
+
+        explicit SearchParams(const svs::index::vamana::VamanaSearchParameters& params)
+            : Algorithm::SearchParams{SVS_ALGORITHM_TYPE_VAMANA}
+            , buffer_config(params.buffer_config_)
+            , prefetch(svs::index::vamana::GreedySearchPrefetchParameters{
+                  params.prefetch_lookahead_, params.prefetch_step_}) {}
 
         svs::index::vamana::VamanaSearchParameters get_search_parameters() const {
             svs::index::vamana::VamanaSearchParameters params;
-            params.buffer_config_ =
-                svs::index::vamana::SearchBufferConfig{search_window_size};
+            params.buffer_config_ = buffer_config;
             return params;
         }
 
         void apply_to(svs::index::vamana::VamanaSearchParameters& params) const {
-            params.buffer_config_ =
-                svs::index::vamana::SearchBufferConfig{search_window_size};
+            params.buffer_config_ = buffer_config;
+            if (prefetch) {
+                params.prefetch_lookahead_ = prefetch->lookahead;
+                params.prefetch_step_ = prefetch->step;
+            }
         }
     };
 
