@@ -765,3 +765,91 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(result.index(0, 0) == ids[slot]);
     CATCH_REQUIRE(result.distance(0, 0) == 0.0f);
 }
+
+CATCH_TEST_CASE(
+    "Concurrent exhaustive search ranks live external IDs after mutation",
+    "[concurrent][exhaustive]"
+) {
+    const std::vector<float> rows{0, 4, 11, 21, 38, 60};
+    const std::vector<size_t> ids{4, 1, 5, 0, 2, 3};
+    auto index = build_index(rows, 1, ids, 2);
+    const auto queries = make_dataset({9, 39}, 1);
+    std::unordered_set<size_t> live(ids.begin(), ids.end());
+    std::vector<float> coordinate(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+        coordinate[ids[i]] = rows[i];
+
+    auto check = [&]<typename I>() {
+        const size_t k = 5;
+        svs::QueryResult<I> out(2, k);
+        index->exhaustive_search(queries.cview(), k, out.view());
+        auto truth = ground_truth(coordinate, live, {9, 39}, 1, k);
+        for (size_t q = 0; q < 2; ++q) {
+            for (size_t j = 0; j < truth[q].size(); ++j) {
+                const auto id = truth[q][j];
+                CATCH_REQUIRE(out.index(q, j) == id);
+                const float delta = queries.get_datum(q)[0] - coordinate[id];
+                CATCH_REQUIRE(out.distance(q, j) == delta * delta);
+            }
+            for (size_t j = truth[q].size(); j < k; ++j)
+                CATCH_REQUIRE(out.index(q, j) == std::numeric_limits<I>::max());
+        }
+    };
+    check.template operator()<size_t>();
+    const std::array<size_t, 2> removed{1, 2};
+    CATCH_REQUIRE(index->delete_entries(removed) == removed.size());
+    for (auto id : removed)
+        live.erase(id);
+    check.template operator()<size_t>();
+    index->consolidate();
+    index->compact();
+    check.template operator()<uint32_t>();
+    const auto narrow_marker = std::numeric_limits<uint32_t>::max();
+    if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+        CATCH_REQUIRE(
+            index->replace_external_id(5, narrow_marker) == cc::ReplaceExternalIdResult::Ok
+        );
+        svs::QueryResult<uint32_t> narrow(2, 5);
+        CATCH_REQUIRE_THROWS_AS(
+            index->exhaustive_search(queries.cview(), 5, narrow.view()), svs::ANNException
+        );
+    }
+    const auto wrong_dimensions = make_dataset({1, 2}, 2);
+    svs::QueryResult<size_t> single(1, 1);
+    CATCH_REQUIRE_THROWS_AS(
+        index->exhaustive_search(wrong_dimensions.cview(), 1, single.view()),
+        svs::ANNException
+    );
+    CATCH_REQUIRE_THROWS_AS(
+        index->exhaustive_search(queries.cview(), 1, single.view()), svs::ANNException
+    );
+    svs::QueryResult<size_t> empty(2, 0);
+    index->exhaustive_search(queries.cview(), 0, empty.view());
+    CATCH_REQUIRE_THROWS_AS(
+        index->exhaustive_search(queries.cview(), 1, empty.view()), svs::ANNException
+    );
+}
+
+CATCH_TEST_CASE("Flat scan finishes when its dataset grows", "[concurrent][exhaustive]") {
+    cc::SegmentedBlockedData<float> data(1, 1);
+    const auto queries = make_dataset({1}, 1);
+    data.set_datum(0, queries.get_datum(0));
+    std::function<void()> after_job;
+    auto flat = svs::index::flat::temporary_flat_index(
+        data,
+        svs::distance::DistanceL2{},
+        InlinePool{&after_job, std::this_thread::get_id()}
+    );
+    after_job = [&] { data.resize(2); };
+    // Bound the old loop: it kept polling after reaching its original stop.
+    size_t polls = 0;
+    const size_t poll_limit = 16;
+    svs::QueryResult<size_t> out(1, 1);
+    flat.search(out.view(), queries.cview(), flat.get_search_parameters(), [&] {
+        return ++polls == poll_limit;
+    });
+    CATCH_REQUIRE(data.size() == 2);
+    CATCH_REQUIRE(polls < poll_limit);
+    CATCH_REQUIRE(out.index(0, 0) == 0);
+    CATCH_REQUIRE(out.distance(0, 0) == 0.0f);
+}

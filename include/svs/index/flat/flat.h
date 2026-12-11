@@ -339,7 +339,8 @@ class FlatIndex {
         scratch.prepare();
 
         size_t start = 0;
-        while (start < data_.size()) {
+        // A grow-stable dataset may append rows while this scan is in progress.
+        while (start < data_max_size) {
             // Check if request to cancel the search
             if (cancel()) {
                 scratch.cleanup();

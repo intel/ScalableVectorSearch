@@ -1057,6 +1057,8 @@ class MutableVamanaIndex {
     ///
     /// Perform an exhaustive search on the current state of the index.
     /// Useful to understand how well the graph search is doing after index mutation.
+    /// Missing neighbors use the maximum result ID. Live external IDs must fit
+    /// in the result type and be distinct from that marker.
     ///
     template <typename QueryType, typename I>
     void exhaustive_search(
@@ -1064,20 +1066,64 @@ class MutableVamanaIndex {
         size_t num_neighbors,
         QueryResultView<I> result
     ) {
+        if (result.n_queries() != queries.size() || result.n_neighbors() != num_neighbors) {
+            throw ANNEXCEPTION(
+                "Expected a {} by {} result, got {} by {}!",
+                queries.size(),
+                num_neighbors,
+                result.n_queries(),
+                result.n_neighbors()
+            );
+        }
+        if (queries.dimensions() != dimensions()) {
+            throw ANNEXCEPTION(
+                "Expected {} query dimensions, got {}!", dimensions(), queries.dimensions()
+            );
+        }
+        if (num_neighbors == 0 || queries.size() == 0) {
+            return;
+        }
+
         auto storage_lock = lock_storage_shared();
         const size_t slots = status_.size();
-        auto temp_index = temporary_flat_index(
+        auto temp_index = flat::temporary_flat_index(
             data_, distance_, threads::ThreadPoolReferenceWrapper(threadpool_)
         );
-        temp_index.search(queries, num_neighbors, result, [&](size_t i) {
-            return i < slots &&
-                   std::atomic_ref<SlotMetadata>(status_[i])
-                           .load(std::memory_order_acquire) == SlotMetadata::Valid;
-        });
-
-        // After the search procedure, the indices in `results` are internal.
-        // Perform one more pass to convert these to external ids.
-        translate_to_external(result.indices());
+        auto scan = [&](QueryResultView<size_t> out) {
+            temp_index.search(
+                out,
+                queries,
+                temp_index.get_search_parameters(),
+                lib::Returns(lib::Const<false>()),
+                [&](size_t i) {
+                    return i < slots &&
+                           std::atomic_ref<SlotMetadata>(status_[i])
+                                   .load(std::memory_order_acquire) == SlotMetadata::Valid;
+                }
+            );
+            translate_to_external(out.indices());
+        };
+        if constexpr (std::is_same_v<I, size_t>) {
+            scan(result);
+        } else {
+            // Keep physical IDs full-width through translation. The caller's ID
+            // width constrains the external IDs, independently of the slot numbers.
+            Matrix<size_t> ids{make_dims(queries.size(), num_neighbors)};
+            scan({ids.view(), result.distances()});
+            for (size_t q = 0; q < queries.size(); ++q) {
+                for (size_t j = 0; j < num_neighbors; ++j) {
+                    const size_t id = ids.at(q, j);
+                    if (id == std::numeric_limits<I>::max() && id != no_external_id) {
+                        throw ANNEXCEPTION(
+                            "External ID {} equals the missing-neighbor marker!", id
+                        );
+                    }
+                    result.index(q, j) = id == no_external_id
+                                             ? std::numeric_limits<I>::max()
+                                             : lib::narrow<I>(id);
+                }
+            }
+        }
     }
 
     ///
