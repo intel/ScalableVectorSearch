@@ -35,9 +35,8 @@
 namespace svs_test {
 
 // With no writer running, R(n) must hold exactly the in-neighbors of n, repeats included.
-template <typename Index> void check_exact_reverse_edges(const Index& index) {
-    using Idx = typename Index::internal_id_type;
-    const auto& graph = index.view_graph();
+template <typename Graph> void check_exact_reverse_edges(const Graph& graph) {
+    using Idx = typename Graph::index_type;
     const auto* reverse_edges = graph.reverse_edges();
     CATCH_REQUIRE(reverse_edges != nullptr);
 

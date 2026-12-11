@@ -283,7 +283,7 @@ void check_unchanged(
     const auto status = index.status_snapshot();
     CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
     CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(true));
-    svs_test::check_exact_reverse_edges(index);
+    svs_test::check_exact_reverse_edges(index.view_graph());
 
     const auto results = search(index, points);
     for (size_t q = 0; q < ids.size(); ++q) {
@@ -308,7 +308,7 @@ void check_recovery(
     index.consolidate();
     index.compact();
     CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(false));
-    svs_test::check_exact_reverse_edges(index);
+    svs_test::check_exact_reverse_edges(index.view_graph());
 
     std::stringstream stream;
     index.save(stream);
@@ -517,7 +517,7 @@ CATCH_TEST_CASE(
     const auto status = index->status_snapshot();
     CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
     CATCH_REQUIRE_NOTHROW(index->debug_check_size());
-    svs_test::check_exact_reverse_edges(*index);
+    svs_test::check_exact_reverse_edges(index->view_graph());
 
     // The failed IDs can be added again.
     index->add_points(failed_points, failed_ids);
@@ -527,5 +527,5 @@ CATCH_TEST_CASE(
     index->consolidate();
     index->compact();
     CATCH_REQUIRE_NOTHROW(index->debug_check_invariants(false));
-    svs_test::check_exact_reverse_edges(*index);
+    svs_test::check_exact_reverse_edges(index->view_graph());
 }

@@ -725,8 +725,10 @@ CATCH_TEST_CASE(
         indices.size() * (sizeof(ExternalId) + sizeof(InternalId)) +
         svs::lib::SegmentedVector<ExternalId>(indices.size()).capacity() *
             sizeof(ExternalId);
-    const size_t expected_metadata_bytes =
-        expected_status_bytes + sizeof(InternalId) + expected_translator_bytes;
+    // The running sum of the Valid vectors holds one double per dimension.
+    const size_t expected_metadata_bytes = expected_status_bytes + sizeof(InternalId) +
+                                           expected_translator_bytes +
+                                           index.dimensions() * sizeof(double);
 
     // The reverse-edge index holds one in-neighbor list plus one lock per slot, so its
     // directory overhead is deterministic. The payload is not: the index records every
@@ -752,4 +754,92 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(breakdown.total() == expected_total_bytes);
     const size_t usage = index.get_memory_breakdown().total();
     CATCH_REQUIRE(usage == expected_total_bytes);
+}
+
+// A deleted anchor's successor is the Valid slot nearest the running mean. After deletes
+// and adds, it must be among the points nearest the true mean.
+CATCH_TEST_CASE(
+    "Concurrent MutableVamana anchor successor after compaction",
+    "[concurrent][graph_index][dynamic_index]"
+) {
+    const size_t num_threads = 2;
+    using Distance = svs::distance::DistanceL2;
+
+    auto base = data_segmented_f32();
+    const size_t n = base.size();
+    std::vector<size_t> indices(n);
+    std::iota(indices.begin(), indices.end(), 0);
+
+    svs::index::vamana::VamanaBuildParameters parameters{1.2, 64, 10, 20, 10, true};
+    auto index =
+        cc::MutableVamanaIndex(parameters, base.copy(), indices, Distance(), num_threads);
+
+    size_t max_closer = 0;
+    CATCH_SECTION("Default search parameters") {
+        // Window and capacity 0: the search runs with a beam of 1, which only gets near
+        // the mean.
+        max_closer = n / 100;
+    }
+    CATCH_SECTION("Search window 30") {
+        index.set_search_parameters(index.get_search_parameters().buffer_config({30}));
+        max_closer = 10;
+    }
+
+    // Delete the anchor and every point whose first component is at least its own, so
+    // the mean moves. Re-add every 4th of them under new IDs, so adds count too.
+    const auto anchor = index.entry_point();
+    const float threshold = base.get_datum(anchor)[0];
+    std::vector<size_t> to_delete;
+    for (size_t i = 0; i < n; ++i) {
+        if (base.get_datum(i)[0] >= threshold) {
+            to_delete.push_back(i);
+        }
+    }
+    CATCH_REQUIRE(index.delete_entries(to_delete) == to_delete.size());
+
+    const size_t num_readded = (to_delete.size() + 3) / 4;
+    auto points =
+        svs::data::SimpleData<float, svs::Dynamic>(num_readded, base.dimensions());
+    std::vector<size_t> new_ids(num_readded);
+    for (size_t r = 0; r < num_readded; ++r) {
+        points.set_datum(r, base.get_datum(to_delete[4 * r]));
+        new_ids[r] = n + r;
+    }
+    index.add_points(points, new_ids);
+    index.compact();
+
+    // Compaction leaves only Valid slots, so every row counts toward the mean.
+    const auto& data = index.view_data();
+    const size_t num_slots = data.size();
+    CATCH_REQUIRE(num_slots == index.size());
+    auto mean = std::vector<double>(data.dimensions(), 0.0);
+    for (size_t i = 0; i < num_slots; ++i) {
+        const auto row = data.get_datum(i);
+        for (size_t j = 0; j < mean.size(); ++j) {
+            mean[j] += row[j];
+        }
+    }
+    for (auto& m : mean) {
+        m /= static_cast<double>(num_slots);
+    }
+    auto distance_to_mean = [&](size_t i) {
+        const auto row = data.get_datum(i);
+        double sum = 0;
+        for (size_t j = 0; j < mean.size(); ++j) {
+            const double diff = row[j] - mean[j];
+            sum += diff * diff;
+        }
+        return sum;
+    };
+
+    const size_t successor = index.entry_point();
+    CATCH_REQUIRE(successor < num_slots);
+    const double successor_distance = distance_to_mean(successor);
+    size_t closer = 0;
+    for (size_t i = 0; i < num_slots; ++i) {
+        if (distance_to_mean(i) < successor_distance) {
+            ++closer;
+        }
+    }
+    CATCH_REQUIRE(closer < max_closer);
 }
