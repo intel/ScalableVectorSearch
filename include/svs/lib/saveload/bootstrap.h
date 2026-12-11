@@ -253,10 +253,9 @@ class BinaryBlobSaver : private BinaryBlobSerializer {
 
     SaveTable save(const SaveContext& ctx) const {
         auto path = ctx.generate_name("binary_blob", "bin");
-        size_t bytes_written = 0;
         {
             auto ostream = lib::open_write(path);
-            bytes_written += lib::write_binary(ostream, data_);
+            lib::write_binary(ostream, data_);
         }
 
         return SaveTable(

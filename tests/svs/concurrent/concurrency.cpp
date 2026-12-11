@@ -43,6 +43,9 @@
 // catch2
 #include "catch2/catch_test_macros.hpp"
 
+// third-party
+#include "tsl/robin_set.h"
+
 // stl
 #include <algorithm>
 #include <atomic>
@@ -189,6 +192,47 @@ void add_batch(
         batch_ids[i] = first + i;
     }
     index.add_points(batch, batch_ids);
+}
+
+// With no writer running, R(n) must hold exactly the in-neighbors of n, repeats included.
+void check_exact_reverse_edges(const ConcurrentGraph& graph) {
+    const auto* reverse_edges = graph.reverse_edges();
+    CATCH_REQUIRE(reverse_edges != nullptr);
+
+    const size_t num_nodes = graph.n_nodes();
+    std::vector<std::vector<size_t>> expected(num_nodes);
+    size_t out_of_range = 0;
+    for (size_t src = 0; src < num_nodes; ++src) {
+        for (auto dst : graph.get_node(svs::lib::narrow_cast<Idx>(src))) {
+            if (dst < num_nodes) {
+                expected[dst].push_back(src);
+            } else {
+                ++out_of_range;
+            }
+        }
+    }
+
+    size_t mismatches = 0;
+    size_t first_mismatch = num_nodes;
+    auto unused = tsl::robin_set<size_t>{};
+    std::vector<size_t> actual;
+    for (size_t dst = 0; dst < num_nodes; ++dst) {
+        actual.clear();
+        // collect() calls the filter once per entry, so rejecting each one lists R(dst).
+        reverse_edges->collect(svs::lib::narrow_cast<Idx>(dst), unused, [&](size_t m) {
+            actual.push_back(m);
+            return true;
+        });
+        std::sort(actual.begin(), actual.end());
+        std::sort(expected[dst].begin(), expected[dst].end());
+        if (actual != expected[dst]) {
+            ++mismatches;
+            first_mismatch = std::min(first_mismatch, dst);
+        }
+    }
+    CATCH_INFO("first mismatching node: " << first_mismatch);
+    CATCH_REQUIRE(out_of_range == 0);
+    CATCH_REQUIRE(mismatches == 0);
 }
 
 } // namespace
@@ -455,6 +499,127 @@ CATCH_TEST_CASE(
     const double recall = recall_at_k(results, truth);
     CATCH_INFO("post-consolidate recall@" << kNumNeighbors << " = " << recall);
     CATCH_REQUIRE(recall > 0.85);
+}
+
+CATCH_TEST_CASE(
+    "Rejected graph replacements keep reverse edges exact", "[concurrent][graphs]"
+) {
+    ConcurrentGraph graph(6, 4);
+    graph.enable_reverse_edges();
+    const std::vector<Idx> original{1, 2};
+    const std::vector<Idx> proposed{2, 3, 4, 5};
+    graph.replace_node(0, original);
+    const auto eligible = [](Idx dst) { return dst != 4; };
+    auto lock = graph.lock_node(0);
+
+    CATCH_REQUIRE_FALSE(graph.try_replace_node(0, proposed, lock, eligible));
+    auto row = graph.get_node(0);
+    CATCH_REQUIRE(std::equal(row.begin(), row.end(), original.begin(), original.end()));
+    check_exact_reverse_edges(graph);
+
+    graph.replace_node(0, proposed, lock, eligible);
+    const std::vector<Idx> kept{2, 3, 5};
+    row = graph.get_node(0);
+    CATCH_REQUIRE(std::equal(row.begin(), row.end(), kept.begin(), kept.end()));
+    check_exact_reverse_edges(graph);
+}
+
+// Inserts, deletes, and repairs run at once. Two threads repair the same slots, so
+// repairs of one slot overlap. The reverse lists must match the forward rows once they
+// finish, and again after partial and full compaction.
+CATCH_TEST_CASE(
+    "Concurrent MutableVamanaIndex exact reverse edges", "[concurrent][index]"
+) {
+    const size_t total = kInitialPoints + kIncrementalPoints;
+    auto base = random_vectors(total, kDim, 13579);
+
+    std::vector<size_t> initial_ids(kInitialPoints);
+    std::iota(initial_ids.begin(), initial_ids.end(), 0);
+    auto initial_slice = std::vector<float>(
+        base.begin(), base.begin() + static_cast<long>(kInitialPoints * kDim)
+    );
+    auto index = build_index(initial_slice, kDim, initial_ids, kBuildThreads);
+    check_exact_reverse_edges(index->view_graph());
+
+    std::atomic<size_t> writers_running{0};
+    std::atomic<size_t> exceptions{0};
+
+    constexpr size_t kInserters = 2;
+    constexpr size_t kBatch = 100;
+    const size_t per_inserter = kIncrementalPoints / kInserters;
+    auto inserter = [&](size_t w) {
+        try {
+            const size_t begin = kInitialPoints + w * per_inserter;
+            for (size_t offset = 0; offset < per_inserter; offset += kBatch) {
+                const size_t n = std::min(kBatch, per_inserter - offset);
+                add_batch(*index, base, begin + offset, n);
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("inserter threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+        writers_running.fetch_sub(1);
+    };
+
+    // Both repairers run the same rounds. Each round deletes a stride of the original IDs.
+    constexpr size_t kRepairers = 2;
+    constexpr size_t kRounds = 10;
+    auto repairer = [&] {
+        try {
+            for (size_t round = 0; round < kRounds; ++round) {
+                std::vector<size_t> to_delete;
+                for (size_t id = round; id < kInitialPoints; id += 40) {
+                    to_delete.push_back(id);
+                }
+                index->delete_entries(to_delete);
+                index->consolidate(to_delete);
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("repairer threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+        writers_running.fetch_sub(1);
+    };
+
+    // Full consolidations overlap the targeted ones until the other writers finish.
+    auto consolidator = [&] {
+        try {
+            while (writers_running.load() != 0) {
+                index->consolidate();
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("consolidator threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+    };
+
+    std::vector<std::thread> threads;
+    writers_running.store(kInserters + kRepairers);
+    for (size_t w = 0; w < kInserters; ++w) {
+        threads.emplace_back(inserter, w);
+    }
+    for (size_t r = 0; r < kRepairers; ++r) {
+        threads.emplace_back(repairer);
+    }
+    threads.emplace_back(consolidator);
+    for (auto& t : threads) {
+        t.join();
+    }
+    CATCH_REQUIRE(exceptions.load() == 0);
+    check_exact_reverse_edges(index->view_graph());
+
+    // Partial compaction fills only the listed holes.
+    std::vector<size_t> to_delete;
+    for (size_t id = kRounds; id < kInitialPoints; id += 40) {
+        to_delete.push_back(id);
+    }
+    auto response = svs::index::vamana::DeleteResponse{};
+    index->delete_entries(to_delete, &response);
+    index->compact();
+    check_exact_reverse_edges(index->view_graph());
+
+    index->compact();
+    check_exact_reverse_edges(index->view_graph());
 }
 
 // The batch iterator holds a cursor across calls. This checks it works at all, and that it

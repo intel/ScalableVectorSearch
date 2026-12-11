@@ -729,8 +729,8 @@ CATCH_TEST_CASE(
         expected_status_bytes + sizeof(InternalId) + expected_translator_bytes;
 
     // The reverse-edge index holds one in-neighbor list plus one lock per slot, so its
-    // directory overhead is deterministic. The payload is not: the index only records
-    // *asymmetric* in-edges, whose count depends on the (thread-order dependent) graph,
+    // directory overhead is deterministic. The payload is not: the index records every
+    // in-edge, whose count depends on the (thread-order dependent) graph,
     // and the per-node lists are `std::vector`s with an implementation-defined growth
     // policy. So pin the directory and require a non-empty payload on top of it.
     using ReverseList = typename ConcurrentGraph::reverse_edges_type::list_type;

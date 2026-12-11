@@ -1110,6 +1110,7 @@ class MutableVamanaIndex {
     /// @param reuse_empty A flag that determines whether to reuse empty entries that may
     /// exist after deletion and consolidation. When enabled, scan from the beginning to
     /// find and fill these empty entries when adding new points.
+    /// Deprecated: do not use it.
     ///
     template <data::ImmutableMemoryDataset Points, class ExternalIds>
     std::vector<size_t> add_points(
@@ -1135,13 +1136,25 @@ class MutableVamanaIndex {
         // exclusive and so will block until every in-flight add finishes.
         auto compact_lock = lock_storage_shared();
 
+        // Reject live IDs before any slot is reserved: a rolled-back slot stays Empty
+        // until compaction.
+        {
+            std::shared_lock lock{*translator_mutex_};
+            for (auto e : external_ids) {
+                if (translator_.has_external(e) &&
+                    !is_deleted(translator_.get_internal(e))) {
+                    throw ANNEXCEPTION("Index already contains external ID {}!", e);
+                }
+            }
+        }
+
         // Phase 1: reserve slots (Empty->Pending). Pending means
         // "reserved by an in-flight add"
         std::vector<size_t> slots{};
         slots.reserve(num_points);
 
-        // Pre-allocation tail mark, restored on rollback so tail slots we consumed
-        // are not stranded above first_empty_.
+        // Pre-allocation tail mark. A rollback does not restore it: that could bring
+        // slots freed by consolidation back into reach of the append path.
         size_t first_empty_before = first_empty_->load(std::memory_order_acquire);
 
         if (reuse_empty) {
@@ -1211,12 +1224,9 @@ class MutableVamanaIndex {
         } catch (...) {
             // Release the reserved slots back to Empty.
             for (auto s : slots) {
-                // A grown slot holds garbage.
-                graph_.clear_node(lib::narrow_cast<Idx>(s));
                 std::atomic_ref<SlotMetadata>(status_[s])
                     .store(SlotMetadata::Empty, std::memory_order_release);
             }
-            detail::atomic_min(*first_empty_, first_empty_before);
             if (!slots.empty()) {
                 detail::atomic_min(*first_reusable_, slots.front());
             }
@@ -1448,74 +1458,6 @@ class MutableVamanaIndex {
 
   public:
     ///
-    /// @brief Move slots from the end into the listed empty slots, then shrink.
-    ///
-    /// Listed Deleted slots are consolidated first. A deleted entry point is
-    /// replaced by a new medoid, old entry point is consolidated.
-    /// Other listed slots are skipped.
-    ///
-    /// @param ids Internal IDs. An ID outside the index throws.
-    ///     `delete_entries()` can report them.
-    ///
-    template <std::ranges::input_range Ids> void compact(Ids&& ids) {
-        auto save_lock = lock_save_shared();
-        std::lock_guard gatekeeper_lock{*compact_gatekeeper_};
-        std::lock_guard compact_lock{*compact_mutex_};
-
-        const size_t num_slots = status_.size();
-        auto listed = std::set<Idx>{};
-        auto deleted = tsl::robin_set<Idx>{};
-        for (auto i : ids) {
-            const auto id = static_cast<size_t>(i);
-            if (id >= num_slots) {
-                throw ANNEXCEPTION(
-                    "Internal ID {} is out of range: the index has {} slots!", id, num_slots
-                );
-            }
-            if (status_[id] != SlotMetadata::Valid)
-                listed.insert(lib::narrow_cast<Idx>(id));
-
-            if (is_deleted(id))
-                deleted.insert(lib::narrow_cast<Idx>(id));
-        }
-
-        if (listed.empty())
-            return;
-
-        // Process entry point
-        const Idx old_anchor = entry_point();
-        retire_deleted_anchor();
-        const Idx new_anchor = entry_point();
-        if (old_anchor != new_anchor) {
-            // Entry point was moved.
-            // Consolidate the old one
-            deleted.insert(old_anchor);
-        }
-
-        if (!deleted.empty())
-            consolidate_locked(deleted);
-
-        auto it = listed.begin();
-        while (it != listed.end()) {
-            if ((*first_empty_ == *it) && (*first_reusable_ == *it)) {
-                first_empty_->store(*it + 1, std::memory_order_release);
-                first_reusable_->store(*it + 1, std::memory_order_release);
-                it++;
-            } else {
-                break;
-            }
-        }
-
-        for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
-            if (status_[i] == SlotMetadata::Empty) {
-                graph_.clear_node(lib::narrow_cast<Idx>(i));
-            }
-        }
-
-        compact_locked(listed);
-    }
-
-    ///
     /// @brief Compact the data and the graph.
     ///
     /// @param batch_size Not used. Kept so that existing calls still compile.
@@ -1541,10 +1483,6 @@ class MutableVamanaIndex {
         // Consolidate first, under the same exclusive lock. This folds any
         // outstanding soft-deletes (including the old anchor) into the graph.
         consolidate_locked(ids_deleted);
-        for (auto id : ids_empty) {
-            graph_.clear_node(id);
-        }
-
         compact_locked(ids_empty);
         // No Empty slots are left.
         first_empty_->store(status_.size(), std::memory_order_release);
@@ -1594,38 +1532,62 @@ class MutableVamanaIndex {
             return it->second;
         };
 
-        // The reverse edges are rebuilt at the end.
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{ids_empty.size()},
+            [&](const auto& is, uint64_t /*tid*/) {
+                for (auto i : is) {
+                    graph_.clear_node(ids_empty[i]);
+                }
+            }
+        );
+
+        // Graph writes below must not change R: this pass updates R for the moves itself.
         auto* reverse_edges = graph_.reverse_edges();
         assert(reverse_edges != nullptr);
         reverse_edges->set_recording(false);
+        // An in-neighbor at or above new_size is moved: a dropped slot is Empty and has no
+        // edges.
+        auto new_in_id = [&](Idx m) { return m < new_size ? m : new_ids.at(m); };
 
         // Compact the data.
         data_.compact(lib::as_const_span(moves), threadpool_);
 
         // Remap connections.
+        threads::SequentialTLS<tsl::robin_set<Idx>> targets(threadpool_.size());
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{moves.size()},
-            [&](const auto& is, uint64_t /*tid*/) {
+            [&](const auto& is, uint64_t tid) {
                 std::vector<Idx> buffer{};
                 auto in_neighbors = tsl::robin_set<size_t>{};
+                auto& thread_targets = targets.at(tid);
                 for (auto i : is) {
                     // Not a structured binding: clang 15 cannot capture one in a lambda.
                     const Idx old_id = moves[i].first;
                     const Idx new_id = moves[i].second;
 
                     buffer.clear();
-                    in_neighbors.clear();
                     for (auto dst : graph_.get_node(old_id)) {
                         buffer.push_back(new_id_of(old_id, dst));
-                        if (graph_.has_edge(dst, old_id)) {
-                            in_neighbors.insert(dst);
-                        }
                     }
                     graph_.replace_node(new_id, buffer);
 
+                    // Only this move reads R(old_id) and writes R(new_id). A target that
+                    // is still Empty is another move's hole, whose copy fills its list.
+                    // The other targets are mapped after this loop.
+                    reverse_edges->copy_mapped(old_id, new_id, new_in_id);
+                    for (auto dst : buffer) {
+                        if (status_[dst] != SlotMetadata::Empty) {
+                            thread_targets.insert(dst);
+                        }
+                    }
+
+                    // Every entry of R(old_id) points at it. A moved in-neighbor maps its
+                    // own list when it is copied.
+                    in_neighbors.clear();
                     reverse_edges->collect(old_id, in_neighbors, [&](size_t j) {
-                        return !graph_.has_edge(lib::narrow_cast<Idx>(j), old_id);
+                        return j >= new_size;
                     });
                     for (auto j : in_neighbors) {
                         buffer.clear();
@@ -1643,6 +1605,20 @@ class MutableVamanaIndex {
                             graph_.replace_node(src, lib::as_const_span(buffer), lock);
                         }
                     }
+                }
+            }
+        );
+
+        // Many moved nodes can point at one target, so each target's list is mapped once.
+        auto all_targets = tsl::robin_set<Idx>{};
+        targets.visit([&](const auto& ids) { all_targets.insert(ids.begin(), ids.end()); });
+        const auto target_ids = std::vector<Idx>(all_targets.begin(), all_targets.end());
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{target_ids.size()},
+            [&](const auto& is, uint64_t /*tid*/) {
+                for (auto i : is) {
+                    reverse_edges->remap(target_ids[i], new_in_id);
                 }
             }
         );
@@ -1677,9 +1653,7 @@ class MutableVamanaIndex {
             }
         }
 
-        // Re-derive the reverse-edge index from the fully remapped graph.
         reverse_edges->set_recording(true);
-        graph_.rebuild_reverse_edges(threadpool_);
         ++compaction_epoch_;
     }
 
