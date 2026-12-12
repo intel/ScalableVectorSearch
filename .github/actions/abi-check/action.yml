@@ -1,0 +1,150 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Check a native bindings package
+description: Compare a build with the same package from the base commit.
+
+inputs:
+  workflow:
+    description: File name of the workflow that builds the package on main.
+    required: true
+  artifact:
+    description: Name of the Actions artifact and stem of its tarball.
+    required: true
+  library:
+    description: Shared library basename in the package.
+    required: true
+  headers:
+    description: Directory of public headers relative to the package root.
+    required: true
+  suppressions:
+    description: Optional abicheck suppressions file.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Download the exact base build
+      id: baseline
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        WORKFLOW: ${{ inputs.workflow }}
+        ARTIFACT: ${{ inputs.artifact }}
+      run: |
+        if [[ -z "$BASE_SHA" ]]; then
+          # A manual run on main compares to its first parent.
+          if [[ "$GITHUB_REF" == "refs/heads/$BASE_BRANCH" ]]; then
+            BASE_SHA=$(git rev-parse HEAD^)
+          else
+            BASE_SHA=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE_BRANCH" --jq .commit.sha)
+          fi
+        fi
+
+        producer=
+        for attempt in {1..12}; do
+          runs=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs" \
+            -f branch="$BASE_BRANCH" -f head_sha="$BASE_SHA" -F per_page=100 \
+            --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | [.id, .status] | @tsv')
+          pending=false
+          while read -r run status; do
+            [[ -n "$run" && "$run" != "$GITHUB_RUN_ID" ]] || continue
+            producer=${producer:-$run}
+            # The package is uploaded before the producer's tests finish.
+            if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir abi-work/baseline; then
+              printf 'label=%s@%.12s\n' "$BASE_BRANCH" "$BASE_SHA" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [[ "$status" == completed ]] || pending=true
+          done <<< "$runs"
+          if [[ "$pending" != true || "$attempt" == 12 ]]; then
+            break
+          fi
+          sleep 15
+        done
+        if [[ -n "$producer" ]]; then
+          echo "::error::No $ARTIFACT artifact for $BASE_BRANCH@$BASE_SHA. Check producer run https://github.com/$GITHUB_REPOSITORY/actions/runs/$producer."
+        else
+          echo "::error::No $WORKFLOW run for $BASE_BRANCH@$BASE_SHA. The ABI check needs a build for that exact base."
+        fi
+        exit 1
+
+    - name: Download this build
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: abi-work/current
+
+    - name: Stage libraries and headers
+      id: package
+      shell: bash
+      env:
+        ARTIFACT: ${{ inputs.artifact }}
+        LIBRARY: ${{ inputs.library }}
+        HEADERS: ${{ inputs.headers }}
+      run: |
+        for side in baseline current; do
+          root="abi-work/$side"
+          tar -xzf "$root/$ARTIFACT.tar.gz" -C "$root"
+          library="$root/lib/$LIBRARY"
+          if [[ ! -f "$library" ]]; then
+            library=$(find "$root" -type f \( -name "$LIBRARY" -o -name "$LIBRARY.*" \) -print -quit)
+          fi
+          if [[ -z "$library" || ! -d "$root/$HEADERS" ]]; then
+            echo "::error::$side package must contain $LIBRARY and $HEADERS."
+            exit 1
+          fi
+          printf '%s-library=%s\n' "$side" "$library" >> "$GITHUB_OUTPUT"
+        done
+
+        # Matching include roots keep the two compiler profiles comparable.
+        old=abi-work/baseline/include
+        new=abi-work/current/include
+        old_include=$old
+        new_include=$new
+        for dir in "$old"/*-[0-9]*/; do
+          [[ -d "$dir" ]] || continue
+          name=$(basename "$dir")
+          [[ -d "$new/$name" ]] || continue
+          old_include+=" $old/$name"
+          new_include+=" $new/$name"
+        done
+        printf 'old-include=%s\nnew-include=%s\n' "$old_include" "$new_include" >> "$GITHUB_OUTPUT"
+
+    - name: Compare ABI
+      # Pin abicheck main for the integration trial. Replace with the next release.
+      uses: abicheck/abicheck@66ad987589113049949f09b77e169e3f20f2dbc6
+      with:
+        python-version: '3.12'
+        dependency-source: none
+        compiler: clang++-18
+        old-library: ${{ steps.package.outputs.baseline-library }}
+        new-library: ${{ steps.package.outputs.current-library }}
+        old-header: abi-work/baseline/${{ inputs.headers }}
+        new-header: abi-work/current/${{ inputs.headers }}
+        old-include: ${{ steps.package.outputs.old-include }}
+        new-include: ${{ steps.package.outputs.new-include }}
+        old-label: ${{ steps.baseline.outputs.label }}
+        new-label: ${{ github.event.pull_request.number && format('PR {0}', github.event.pull_request.number) || github.ref_name }}
+        format: markdown
+        policy: strict_abi
+        suppress: ${{ inputs.suppressions }}
+        extra-args: --pack .github/abi-contract-pack.yml
+        fail-on-breaking: ${{ !contains(github.event.pull_request.labels.*.name, 'API/ABI breaking change') }}
+        fail-on-api-break: ${{ !contains(github.event.pull_request.labels.*.name, 'API/ABI breaking change') }}
+        add-job-summary: 'true'
+        pr-comment: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        pr-comment-key: ${{ inputs.artifact }}

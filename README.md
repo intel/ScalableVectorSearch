@@ -79,6 +79,16 @@ See [Roadmap](https://intel.github.io/ScalableVectorSearch/roadmap.html) for upc
 
 [SVS documentation](https://intel.github.io/ScalableVectorSearch) includes getting started tutorials with [installation instructions for Python](https://intel.github.io/ScalableVectorSearch/start.html#installation) and [C++](https://intel.github.io/ScalableVectorSearch/start_cpp.html#building) and step-by-step search examples, an API reference, as well as several guides and benchmark comparisons.
 
+### ABI checks for native bindings
+
+The C API and C++ Runtime CI jobs compare their packages with the build of the
+pull request's exact base commit. The job summary reports the findings. If the
+PR has the `API/ABI breaking change` label when the workflow starts,
+compatibility breaks are allowed while analysis and build errors still fail the
+check. If the base package is missing, check the producer run linked in the
+error. If there is no producer run, start a fresh PR workflow against a base
+with a published build.
+
 ## References
 Reference to cite when you use SVS in a research paper:
 

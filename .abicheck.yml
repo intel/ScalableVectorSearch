@@ -1,0 +1,57 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# abicheck configuration for both native bindings workflows.
+
+# Use Clang for AST analysis of the C++20 public headers.
+#
+# The options reproduce build assumptions the headers make but do not state. One
+# fixed set applied to BOTH sides on purpose: abicheck fingerprints compiler +
+# macros + includes and refuses to compare (rc=16) if the two sides disagree.
+#
+#   -fsized-deallocation   svs::lib::Allocator calls the sized+aligned
+#                          `::operator delete`, which clang leaves off by default.
+#   -DSPDLOG_FMT_EXTERNAL  the shipped spdlog has no fmt/bundled/.
+#   -DSVS_*                svs/lib/preprocessor.h static_asserts each is 0 or 1.
+#   -DSVS_VERSION_*        svs/lib/version.h needs them defined; 0/0/0 because they
+#                          are constructor arguments, not types, so they cannot
+#                          move the ABI and must match on both sides anyway.
+compile:
+  frontend: clang
+  std: c++20
+  options: [-include, cstddef, -fsized-deallocation, -DSPDLOG_FMT_EXTERNAL,
+            -DSVS_CHECK_BOUNDS=0, -DSVS_ENABLE_NUMA=0, -DSVS_INITIALIZE_LOGGER=1,
+            -DSVS_VERSION_MAJOR=0, -DSVS_VERSION_MINOR=0, -DSVS_VERSION_PATCH=0]
+
+# Scope the compared surface to what we publish, and collapse the std/gnu_cxx
+# template-instantiation noise that leaks past --exclude-libs,ALL.
+scope:
+  public: true
+  collapse_versioned_symbols: true
+  # These umbrellas reject direct inclusion. IVF also needs unshipped MKL headers.
+  # Vendored headers are reached through the includes in the public headers.
+  exclude_headers:
+    - svs/core/core.h
+    - svs/lib/lib.h
+    - svs/index/ivf/*
+    - svs/extensions/ivf/*
+    - svs/orchestrators/*ivf*
+    - eve-*/*
+    - fmt/*
+    - spdlog/*
+    - tsl/*
+    - toml++/*
+
+suppression:
+  require_justification: true

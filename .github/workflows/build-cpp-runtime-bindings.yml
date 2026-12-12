@@ -28,9 +28,9 @@ on:
 permissions:
   contents: read
 
-# This allows a subsequently queued workflow run to interrupt previous runs
+# A main build can serve as the exact ABI baseline for the next commit.
 concurrency:
-  group: '${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}'
+  group: '${{ github.workflow }} @ ${{ github.event_name == ''push'' && github.sha || github.event.pull_request.head.label || github.head_ref || github.ref }}'
   cancel-in-progress: true
 
 jobs:
@@ -73,7 +73,8 @@ jobs:
         with:
           name: svs-cpp-runtime-bindings${{ matrix.suffix }}
           path: svs-cpp-runtime-bindings${{ matrix.suffix }}.tar.gz
-          retention-days: 7  # Reduce retention due to size
+          # Extend main retention for ABI comparison; keep PR builds short-lived.
+          retention-days: ${{ github.ref == 'refs/heads/main' && 30 || 7 }}
 
       - name: Upload conda package artifacts
         uses: actions/upload-artifact@v7
@@ -137,3 +138,27 @@ jobs:
             -e ENABLE_LVQ_LEANVEC=${{ matrix.enable_lvq_leanvec }} \
             svs-manylinux228:latest \
             /bin/bash .github/scripts/test-faiss.sh
+
+  abi-check:
+    name: ABI check against main
+    needs: build-cpp-runtime-bindings
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The public-only variant builds from the same headers.
+      - uses: ./.github/actions/abi-check
+        with:
+          workflow: build-cpp-runtime-bindings.yml
+          artifact: svs-cpp-runtime-bindings
+          library: libsvs_runtime.so
+          headers: include/svs/runtime
+          suppressions: .github/abi-suppressions.yml

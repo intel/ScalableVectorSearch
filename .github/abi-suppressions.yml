@@ -1,0 +1,46 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ABI check suppression rules for the SVS C++ runtime bindings.
+#
+# Every rule below drops libstdc++ template instantiations that leak into
+# libsvs_runtime.so's exports despite -fvisibility=hidden; only a linker version
+# script would keep them out. Re-check with nm after a toolchain bump.
+
+version: 1
+suppressions:
+  - symbol_pattern: "^_ZNK?St.*"
+    reason: "C++ standard library symbols (leaked template instantiations); K is a const member"
+    label: "stdlib"
+
+  - symbol_pattern: "^_ZSt.*"
+    reason: "C++ standard library functions"
+    label: "stdlib"
+
+  - symbol_pattern: "^_ZT[VIST]N?St.*"
+    reason: "RTTI/vtable/VTT for std:: types (thread::_State_impl, future); mangles _ZT[VIST], not _ZNSt"
+    label: "stdlib"
+
+  - symbol_pattern: "^_ZZNSt.*"
+    reason: "Function-local statics of std:: functions (call_once, to_chars tables); _ZZ-mangled, not _ZNSt"
+    label: "stdlib"
+
+# No __gnu_cxx RTTI rule: the obvious `^_ZT[VIST].*__gnu_cxx.*` is unanchored, so it
+# only matches std:: types taking __gnu_cxx::_Lock_policy as a template argument, which
+# the rules above already cover. Nothing for fmt/spdlog/tsl/toml++ or __cxa_*: the
+# vendored deps ship as static archives that -Wl,--exclude-libs,ALL keeps out, and
+# __cxa_* are imports, never defined here.
+#
+# svs::...detail... is deliberately not suppressed: users reach it through template
+# instantiation, so a vtable or layout change there is a real break.
