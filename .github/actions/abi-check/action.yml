@@ -33,7 +33,7 @@ runs:
       if: github.event_name == 'pull_request'
       id: pr-base
       # Pin abicheck main for the integration trial. Replace both pins with the next release.
-      uses: abicheck/abicheck/actions/fetch-base-artifact@e3d476245946ce3d0e99439acc7ae53f58e258bb
+      uses: abicheck/abicheck/actions/fetch-base-artifact@bc3a43588cc41e781bdad21dc29b5d3236b811a7
       with:
         python-version: '3.12'
         workflow: ${{ inputs.workflow }}
@@ -105,7 +105,7 @@ runs:
         path: abi-work/current
 
     - name: Compare ABI
-      uses: abicheck/abicheck@e3d476245946ce3d0e99439acc7ae53f58e258bb
+      uses: abicheck/abicheck@bc3a43588cc41e781bdad21dc29b5d3236b811a7
       with:
         python-version: '3.12'
         dependency-source: none
