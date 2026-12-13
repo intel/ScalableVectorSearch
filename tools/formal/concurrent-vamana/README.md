@@ -37,7 +37,7 @@ TLA2TOOLS_JAR=/path/to/tla2tools.jar ./check.sh
 ```
 
 `PASS` means the checker completed the specified proof or finite search.
-`TRACE` means TLC violated the named invariant and recorded a counterexample.
+`TRACE` means TLC violated the named invariant or temporal property and recorded a counterexample.
 Z3 checks the 64-bit counter separately with bit-vector arithmetic. The solver
 must return `unsat` below the wrap bound and `sat` at the bound.
 For exhaustive search, `ScanProgress.smt2` checks a growing dataset. The old
@@ -45,7 +45,7 @@ loop guard allows an active iteration to revisit the same offset (for example,
 one row at entry and two after an append). With the snapshot guard every active
 iteration reduces the remaining row count. This integer model assumes positive
 batch size, representable endpoint addition and completion of each individual batch.
-The runner checks the TLC exit code and invariant name. To examine a proposed
+The runner checks the TLC exit code and the name of the violated property. To examine a proposed
 fix, run its configuration directly. Once the old counterexample disappears,
 run the surrounding positive checks and update the expected result in
 `check.sh`. For example, the two commands below compare the current allocator
@@ -195,3 +195,25 @@ The history checker exits with a failure if a recorded history has no legal orde
 Real scheduling varies between runs. Each Relacy executable exits successfully only
 when the positive model passes and its deliberately weakened controls produce the
 expected diagnostic. The publication models cover a single use of a slot.
+
+## Independent cleanup progress
+
+[CleanupProgress.tla](CleanupProgress.tla) composes two instances of EdgeCleanup.
+Each deleted slot starts with one live incoming edge from a distinct source.
+Cleaner A takes the reverse list for X. Cleaner B requests Y, or both X and Y.
+The safety runs let both callers advance. The progress runs pause A immediately
+before pruning X and check that B eventually removes the incoming edge to Y.
+Weak fairness applies to the remaining enabled steps, so scheduling alone
+cannot starve B. Returning from the entire call is outside this progress property.
+
+| Protocol | No edge to a freed slot | Progress on independent Y, disjoint / overlapping batch |
+| --- | --- | --- |
+| Uncoordinated | Counterexample | Pass / pass |
+| Call-wide mutex | Pass | Counterexample / counterexample |
+| One cleaner per target | Pass | Pass / pass |
+
+The ownership variant assumes B can process an available target while another
+target in its batch is claimed. It specifies a candidate protocol. Slot reuse,
+compaction, shared incoming sources and throughput are outside this projection.
+The C++ regression in #524 pauses A before its pruning job and observes the actual
+incoming edge to Y after B's pruning job.

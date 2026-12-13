@@ -32,8 +32,11 @@ check() {
     if [[ -z "$invariant" && "$status" -eq 0 ]] &&
        grep -Fq 'Model checking completed. No error has been found.' "$log"; then
         printf 'PASS  %s\n' "$config"
-    elif [[ -n "$invariant" && "$status" -eq 12 ]] &&
+    elif [[ -n "$invariant" && ${4:-} != temporal && "$status" -eq 12 ]] &&
          grep -Fxq "Error: Invariant $invariant is violated." "$log"; then
+        printf 'TRACE %s (%s)\n' "$config" "$invariant"
+    elif [[ ${4:-} == temporal && "$status" -eq 13 ]] &&
+         grep -Fxq "Error: Temporal property $invariant was violated." "$log"; then
         printf 'TRACE %s (%s)\n' "$config" "$invariant"
     else
         tail -20 "$log" >&2
@@ -92,3 +95,14 @@ check BuildNeighbors PinnedCandidate
 check ConcurrentIndex PinnedRead
 check DeleteTicket StampedTicket
 check NodeRead WideCounter
+
+
+check CleanupProgress UnsafeBatchCleanup NoDanglingEdge
+check CleanupProgress SerialBatchCleanup
+check CleanupProgress OwnedBatchCleanup
+check CleanupProgress UnsafeDisjointProgress
+check CleanupProgress UnsafeOverlapProgress
+check CleanupProgress SerialDisjointProgress IndependentPruned temporal
+check CleanupProgress SerialOverlapProgress IndependentPruned temporal
+check CleanupProgress OwnedDisjointProgress
+check CleanupProgress OwnedOverlapProgress

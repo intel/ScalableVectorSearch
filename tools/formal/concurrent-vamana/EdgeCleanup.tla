@@ -22,6 +22,10 @@ VARIABLES dst, writer, edge, reverse, cleanup, work
 vars == <<dst, writer, edge, reverse, cleanup, work>>
 Init == /\ dst = "valid" /\ writer = "start" /\ edge = FALSE /\ reverse = FALSE
         /\ cleanup = [c \in Cleaners |-> "idle"] /\ work = {}
+\* Reachable after a writer publishes the incoming edge and the target is deleted.
+\* Used to compose independent target rows in CleanupProgress.
+DeletedWithIncoming == /\ dst = "deleted" /\ writer = "end" /\ edge = TRUE /\ reverse = TRUE
+                       /\ cleanup = [c \in Cleaners |-> "idle"] /\ work = {}
 Register == /\ writer = "start" /\ writer' = "check" /\ reverse' = TRUE
             /\ UNCHANGED <<dst, edge, cleanup, work>>
 Check == /\ writer = "check" /\ writer' = IF dst = "valid" THEN "publish" ELSE "end"
