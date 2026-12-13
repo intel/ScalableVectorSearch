@@ -853,3 +853,85 @@ CATCH_TEST_CASE("Flat scan finishes when its dataset grows", "[concurrent][exhau
     CATCH_REQUIRE(out.index(0, 0) == 0);
     CATCH_REQUIRE(out.distance(0, 0) == 0.0f);
 }
+
+// Execute each pruning batch on its caller so the test can hold the first cleaner
+// after reverse-edge collection and observe the second cleaner's actual edge update.
+namespace {
+struct CleanupTestPool {
+    static inline thread_local std::function<void()> before_batch, after_batch;
+    size_t size() const { return 1; }
+    void parallel_for(std::function<void(size_t)> run, size_t n) {
+        if (before_batch)
+            std::exchange(before_batch, {})();
+        for (size_t i = 0; i < n; ++i)
+            run(i);
+        if (after_batch)
+            after_batch();
+    }
+};
+} // namespace
+
+CATCH_TEST_CASE(
+    "Independent graph cleanup progresses while another cleaner is paused",
+    "[concurrent][cleanup_progress]"
+) {
+    // Two disjoint incoming edges: 0 -> 1 and 2 -> 3. Neither target is the anchor.
+    const std::array<size_t, 4> ids{100, 101, 102, 103};
+    ConcurrentGraph graph(4, 3);
+    graph.add_edge(0, 1);
+    graph.add_edge(2, 3);
+    ConcurrentData data(4, 1);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const std::array row{static_cast<float>(i)};
+        data.set_datum(i, std::span(row));
+    }
+    ConcurrentIndex index(
+        std::move(graph), std::move(data), Idx{0}, Distance{}, ids, CleanupTestPool{}
+    );
+    CATCH_REQUIRE(index.delete_entries(std::array{ids[1], ids[3]}) == 2);
+    std::vector<size_t> targets{ids[3]};
+    CATCH_SECTION("Disjoint targets") {}
+    CATCH_SECTION("One target already being cleaned") { targets.push_back(ids[1]); }
+
+    using namespace std::chrono_literals;
+    CATCH_CAPTURE(targets);
+    std::promise<void> collected, resume, started, pruned;
+    auto resume_signal = resume.get_future();
+    std::future<size_t> first, second;
+    // Release the first worker even if an assertion or thread launch fails.
+    auto release =
+        svs::lib::make_dismissable_scope_guard([&]() noexcept { resume.set_value(); });
+    first = std::async(std::launch::async, [&] {
+        CleanupTestPool::before_batch = [&] {
+            collected.set_value();
+            resume_signal.wait();
+        };
+        return index.consolidate(std::array{ids[1]});
+    });
+    CATCH_REQUIRE(collected.get_future().wait_for(5s) == std::future_status::ready);
+    second = std::async(std::launch::async, [&] {
+        bool signaled = false;
+        CleanupTestPool::after_batch = [&] {
+            if (!signaled && index.view_graph().get_node(2).size() == 0) {
+                signaled = true;
+                pruned.set_value();
+            }
+        };
+        started.set_value();
+        return index.consolidate(targets);
+    });
+    CATCH_REQUIRE(started.get_future().wait_for(5s) == std::future_status::ready);
+    const auto progress = pruned.get_future().wait_for(5s);
+    // A still owns the reverse-edge work for slot 1, whose incoming edge remains.
+    const bool retained = index.is_deleted(1);
+    release.dismiss();
+    resume.set_value();
+    const size_t first_count = first.get();
+    const size_t second_count = second.get();
+    CATCH_CHECK(first_count == 1);
+    CATCH_CHECK(second_count == 1);
+    CATCH_CHECK(retained);
+    CATCH_CHECK(index.view_graph().get_node(0).size() == 0);
+    CATCH_CHECK(index.view_graph().get_node(2).size() == 0);
+    CATCH_CHECK(progress == std::future_status::ready);
+}
