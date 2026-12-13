@@ -22,6 +22,12 @@ inputs:
   artifact:
     description: Name of the Actions artifact and stem of its tarball.
     required: true
+  publisher-job:
+    description: Name of the job that publishes the package on main.
+    required: true
+  publisher-step:
+    description: Name of the step that uploads the package in that job.
+    required: true
   suppressions:
     description: Optional abicheck suppressions file.
     default: ''
@@ -29,73 +35,41 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Download the PR base build
-      if: github.event_name == 'pull_request'
-      id: pr-base
-      # Pin abicheck main for the integration trial. Replace both pins with the next release.
-      uses: abicheck/abicheck/actions/fetch-base-artifact@bc3a43588cc41e781bdad21dc29b5d3236b811a7
+    - name: Resolve the manual base
+      if: github.event_name == 'workflow_dispatch'
+      id: manual-base
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        if [[ "$GITHUB_REF" == "refs/heads/$BASE_BRANCH" ]]; then
+          sha=$(git rev-parse HEAD^)
+        else
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE_BRANCH" --jq .commit.sha)
+        fi
+        printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+    - name: Download the exact base build
+      id: baseline
+      # Pin upstream abicheck for the integration trial. Replace both pins with the next release.
+      uses: abicheck/abicheck/actions/fetch-base-artifact@8c6791ca6b119aaadeda3f80f106e8a9f6d3074b
       with:
         python-version: '3.12'
         workflow: ${{ inputs.workflow }}
         artifact-name: ${{ inputs.artifact }}
+        base-sha: ${{ github.event_name == 'push' && github.event.before || steps.manual-base.outputs.sha }}
+        publisher-jobs: ${{ inputs.publisher-job }}
+        publisher-step: ${{ inputs.publisher-step }}
         wait-timeout: '180'
 
-    - name: Require the PR base build
-      if: github.event_name == 'pull_request' && steps.pr-base.outputs.outcome != 'resolved' && steps.pr-base.outputs.outcome != 'base_failed'
+    - name: Require the base build
+      if: steps.baseline.outputs.outcome != 'resolved'
       shell: bash
       env:
-        BASE_MESSAGE: ${{ steps.pr-base.outputs.message }}
+        BASE_MESSAGE: ${{ steps.baseline.outputs.message }}
       run: |
         printf '::error::%s\n' "$BASE_MESSAGE"
-        exit 1
-
-    - name: Download the base build by SHA
-      # Push and dispatch supply their own base. For PRs, tests can fail after the base package is uploaded.
-      if: github.event_name != 'pull_request' || steps.pr-base.outputs.outcome == 'base_failed'
-      id: branch-base
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
-        BASE_SHA: ${{ steps.pr-base.outputs.base-sha || github.event.before }}
-        WORKFLOW: ${{ inputs.workflow }}
-        ARTIFACT: ${{ inputs.artifact }}
-      run: |
-        if [[ -z "$BASE_SHA" ]]; then
-          # A manual run on main compares to its first parent.
-          if [[ "$GITHUB_REF" == "refs/heads/$BASE_BRANCH" ]]; then
-            BASE_SHA=$(git rev-parse HEAD^)
-          else
-            BASE_SHA=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE_BRANCH" --jq .commit.sha)
-          fi
-        fi
-
-        producer=
-        for attempt in {1..12}; do
-          runs=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs" \
-            -f branch="$BASE_BRANCH" -f head_sha="$BASE_SHA" -F per_page=100 \
-            --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | [.id, .status] | @tsv')
-          pending=false
-          while read -r run status; do
-            [[ -n "$run" && "$run" != "$GITHUB_RUN_ID" ]] || continue
-            producer=${producer:-$run}
-            # The package is uploaded before the producer's tests finish.
-            if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir abi-work/baseline; then
-              printf 'label=%s@%.12s\n' "$BASE_BRANCH" "$BASE_SHA" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            [[ "$status" == completed ]] || pending=true
-          done <<< "$runs"
-          if [[ "$pending" != true || "$attempt" == 12 ]]; then
-            break
-          fi
-          sleep 15
-        done
-        if [[ -n "$producer" ]]; then
-          echo "::error::No $ARTIFACT artifact for $BASE_BRANCH@$BASE_SHA. Check producer run https://github.com/$GITHUB_REPOSITORY/actions/runs/$producer."
-        else
-          echo "::error::No $WORKFLOW run for $BASE_BRANCH@$BASE_SHA. The ABI check needs a build for that exact base."
-        fi
         exit 1
 
     - name: Download this build
@@ -105,16 +79,15 @@ runs:
         path: abi-work/current
 
     - name: Compare ABI
-      uses: abicheck/abicheck@bc3a43588cc41e781bdad21dc29b5d3236b811a7
+      uses: abicheck/abicheck@8c6791ca6b119aaadeda3f80f106e8a9f6d3074b
       with:
         python-version: '3.12'
         dependency-source: none
         compiler: clang++-18
-        old-library: ${{ steps.pr-base.outputs.artifact-path || 'abi-work/baseline' }}/${{ inputs.artifact }}.tar.gz
+        old-library: ${{ steps.baseline.outputs.artifact-path }}/${{ inputs.artifact }}.tar.gz
         new-library: abi-work/current/${{ inputs.artifact }}.tar.gz
-        old-label: ${{ steps.pr-base.outputs.base-sha && format('{0}@{1}', github.base_ref, steps.pr-base.outputs.base-sha) || steps.branch-base.outputs.label }}
+        old-label: ${{ format('{0}@{1}', github.base_ref || github.event.repository.default_branch, steps.baseline.outputs.base-sha) }}
         new-label: ${{ github.event.pull_request.number && format('PR {0}', github.event.pull_request.number) || github.ref_name }}
-        format: markdown
         policy: strict_abi
         suppress: ${{ inputs.suppressions }}
         build-config: .abicheck.yml

@@ -159,4 +159,6 @@ jobs:
         with:
           workflow: build-cpp-runtime-bindings.yml
           artifact: svs-cpp-runtime-bindings
+          publisher-job: Build and unit tests for C++ runtime bindings (with static library, ON, ON)
+          publisher-step: Upload cpp runtime bindings artifacts
           suppressions: .github/abi-suppressions.yml

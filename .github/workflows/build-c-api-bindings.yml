@@ -147,3 +147,5 @@ jobs:
         with:
           workflow: build-c-api-bindings.yml
           artifact: svs-c-api
+          publisher-job: Build and unit tests for C API (with static library)
+          publisher-step: Upload C API bindings artifacts
