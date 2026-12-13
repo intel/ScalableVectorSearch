@@ -55,3 +55,7 @@ scope:
 
 suppression:
   require_justification: true
+
+# Packaged binaries lack DWARF, so some symbol findings have incomplete evidence.
+contract:
+  unresolved: warn

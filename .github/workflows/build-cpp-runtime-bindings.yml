@@ -159,6 +159,4 @@ jobs:
         with:
           workflow: build-cpp-runtime-bindings.yml
           artifact: svs-cpp-runtime-bindings
-          library: libsvs_runtime.so
-          headers: include/svs/runtime
           suppressions: .github/abi-suppressions.yml

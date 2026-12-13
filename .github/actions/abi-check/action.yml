@@ -22,12 +22,6 @@ inputs:
   artifact:
     description: Name of the Actions artifact and stem of its tarball.
     required: true
-  library:
-    description: Shared library basename in the package.
-    required: true
-  headers:
-    description: Directory of public headers relative to the package root.
-    required: true
   suppressions:
     description: Optional abicheck suppressions file.
     default: ''
@@ -35,13 +29,35 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Download the exact base build
-      id: baseline
+    - name: Download the PR base build
+      if: github.event_name == 'pull_request'
+      id: pr-base
+      # Pin abicheck main for the integration trial. Replace both pins with the next release.
+      uses: abicheck/abicheck/actions/fetch-base-artifact@e3d476245946ce3d0e99439acc7ae53f58e258bb
+      with:
+        python-version: '3.12'
+        workflow: ${{ inputs.workflow }}
+        artifact-name: ${{ inputs.artifact }}
+        wait-timeout: '180'
+
+    - name: Require the PR base build
+      if: github.event_name == 'pull_request' && steps.pr-base.outputs.outcome != 'resolved' && steps.pr-base.outputs.outcome != 'base_failed'
+      shell: bash
+      env:
+        BASE_MESSAGE: ${{ steps.pr-base.outputs.message }}
+      run: |
+        printf '::error::%s\n' "$BASE_MESSAGE"
+        exit 1
+
+    - name: Download the base build by SHA
+      # Push and dispatch supply their own base. For PRs, tests can fail after the base package is uploaded.
+      if: github.event_name != 'pull_request' || steps.pr-base.outputs.outcome == 'base_failed'
+      id: branch-base
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
+        BASE_SHA: ${{ steps.pr-base.outputs.base-sha || github.event.before }}
         WORKFLOW: ${{ inputs.workflow }}
         ARTIFACT: ${{ inputs.artifact }}
       run: |
@@ -88,63 +104,21 @@ runs:
         name: ${{ inputs.artifact }}
         path: abi-work/current
 
-    - name: Stage libraries and headers
-      id: package
-      shell: bash
-      env:
-        ARTIFACT: ${{ inputs.artifact }}
-        LIBRARY: ${{ inputs.library }}
-        HEADERS: ${{ inputs.headers }}
-      run: |
-        for side in baseline current; do
-          root="abi-work/$side"
-          tar -xzf "$root/$ARTIFACT.tar.gz" -C "$root"
-          library="$root/lib/$LIBRARY"
-          if [[ ! -f "$library" ]]; then
-            library=$(find "$root" -type f \( -name "$LIBRARY" -o -name "$LIBRARY.*" \) -print -quit)
-          fi
-          if [[ -z "$library" || ! -d "$root/$HEADERS" ]]; then
-            echo "::error::$side package must contain $LIBRARY and $HEADERS."
-            exit 1
-          fi
-          printf '%s-library=%s\n' "$side" "$library" >> "$GITHUB_OUTPUT"
-        done
-
-        # Matching include roots keep the two compiler profiles comparable.
-        old=abi-work/baseline/include
-        new=abi-work/current/include
-        old_include=$old
-        new_include=$new
-        for dir in "$old"/*-[0-9]*/; do
-          [[ -d "$dir" ]] || continue
-          name=$(basename "$dir")
-          [[ -d "$new/$name" ]] || continue
-          old_include+=" $old/$name"
-          new_include+=" $new/$name"
-        done
-        printf 'old-include=%s\nnew-include=%s\n' "$old_include" "$new_include" >> "$GITHUB_OUTPUT"
-
     - name: Compare ABI
-      # Pin abicheck main for the integration trial. Replace with the next release.
-      uses: abicheck/abicheck@66ad987589113049949f09b77e169e3f20f2dbc6
+      uses: abicheck/abicheck@e3d476245946ce3d0e99439acc7ae53f58e258bb
       with:
         python-version: '3.12'
         dependency-source: none
         compiler: clang++-18
-        old-library: ${{ steps.package.outputs.baseline-library }}
-        new-library: ${{ steps.package.outputs.current-library }}
-        old-header: abi-work/baseline/${{ inputs.headers }}
-        new-header: abi-work/current/${{ inputs.headers }}
-        old-include: ${{ steps.package.outputs.old-include }}
-        new-include: ${{ steps.package.outputs.new-include }}
-        old-label: ${{ steps.baseline.outputs.label }}
+        old-library: ${{ steps.pr-base.outputs.artifact-path || 'abi-work/baseline' }}/${{ inputs.artifact }}.tar.gz
+        new-library: abi-work/current/${{ inputs.artifact }}.tar.gz
+        old-label: ${{ steps.pr-base.outputs.base-sha && format('{0}@{1}', github.base_ref, steps.pr-base.outputs.base-sha) || steps.branch-base.outputs.label }}
         new-label: ${{ github.event.pull_request.number && format('PR {0}', github.event.pull_request.number) || github.ref_name }}
         format: markdown
         policy: strict_abi
         suppress: ${{ inputs.suppressions }}
-        extra-args: --pack .github/abi-contract-pack.yml
+        build-config: .abicheck.yml
         fail-on-breaking: ${{ !contains(github.event.pull_request.labels.*.name, 'API/ABI breaking change') }}
         fail-on-api-break: ${{ !contains(github.event.pull_request.labels.*.name, 'API/ABI breaking change') }}
-        add-job-summary: 'true'
         pr-comment: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         pr-comment-key: ${{ inputs.artifact }}

@@ -147,5 +147,3 @@ jobs:
         with:
           workflow: build-c-api-bindings.yml
           artifact: svs-c-api
-          library: libsvs_c_api.so
-          headers: include/svs/c
