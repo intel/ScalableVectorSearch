@@ -48,6 +48,8 @@ struct StreamArchiver : Archiver<StreamArchiver> {
         read_size(is, tablesize);
 
         std::stringstream ss;
+        // Rethrow a failed allocation: by default the stream only sets badbit.
+        ss.exceptions(std::ios::badbit);
         read_from_istream(is, ss, tablesize);
 
         return toml::parse(ss);
@@ -55,6 +57,8 @@ struct StreamArchiver : Archiver<StreamArchiver> {
 
     static void write_table(std::ostream& os, const toml::table& table) {
         std::stringstream ss;
+        // As in read_table().
+        ss.exceptions(std::ios::badbit);
         ss << table << "\n";
 
         // The best way to get the table size is a c++20 feature:

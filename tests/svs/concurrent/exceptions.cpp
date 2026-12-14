@@ -803,3 +803,83 @@ CATCH_TEST_CASE("Concurrent index compact pool failures", "[concurrent][exceptio
         check_finished_compaction(*index, base, ids);
     }
 }
+
+namespace {
+
+// Loads an index that `Index::save(std::ostream&)` wrote.
+Index load_index(std::istream& stream) {
+    svs::lib::detail::Deserializer::build(stream);
+    return cc::auto_dynamic_assemble(
+        stream,
+        [&]() -> Graph { return Graph::load(stream); },
+        [&]() -> Data { return svs::lib::load_from_stream<Data>(stream); },
+        Distance{},
+        CallingThreadPool{kPoolSize}
+    );
+}
+
+} // namespace
+
+// A failed allocation reaches the caller as `std::bad_alloc`, so the C API returns
+// SVS_ERROR_OUT_OF_MEMORY. A save that returns has written the whole index.
+CATCH_TEST_CASE(
+    "Concurrent index save and load heap failures", "[concurrent][exceptions]"
+) {
+    const auto base = random_points(63, 1);
+    auto index = build(base);
+    index->delete_entries(std::vector<size_t>{1, 5, 9});
+
+    CATCH_SECTION("Save") {
+        for (size_t n = 1; n < kMaxAllocations; ++n) {
+            CATCH_INFO("failing heap allocation " << n);
+            auto stream = std::stringstream{};
+            // The caller's stream reports its own failed allocations the same way.
+            stream.exceptions(std::ios::badbit);
+            bool threw = false;
+            bool failed = false;
+            {
+                auto failure = FailNthAllocation(n);
+                try {
+                    index->save(stream);
+                } catch (const std::bad_alloc&) { threw = true; }
+                failed = failure.failed();
+            }
+            if (threw) {
+                continue;
+            }
+            CATCH_REQUIRE(load_index(stream).size() == index->size());
+            if (!failed) {
+                return;
+            }
+        }
+        CATCH_FAIL("save did not stop failing");
+    }
+
+    CATCH_SECTION("Load") {
+        auto saved = std::stringstream{};
+        index->save(saved);
+        const auto bytes = saved.str();
+        for (size_t n = 1; n < kMaxAllocations; ++n) {
+            CATCH_INFO("failing heap allocation " << n);
+            auto stream = std::stringstream{bytes};
+            bool threw = false;
+            bool failed = false;
+            size_t size = 0;
+            {
+                auto failure = FailNthAllocation(n);
+                try {
+                    size = load_index(stream).size();
+                } catch (const std::bad_alloc&) { threw = true; }
+                failed = failure.failed();
+            }
+            if (threw) {
+                continue;
+            }
+            CATCH_REQUIRE(size == index->size());
+            if (!failed) {
+                return;
+            }
+        }
+        CATCH_FAIL("load did not stop failing");
+    }
+}
