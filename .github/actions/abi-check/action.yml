@@ -52,8 +52,7 @@ runs:
 
     - name: Download the exact base build
       id: baseline
-      # Pin upstream abicheck for the integration trial. Replace both pins with the next release.
-      uses: abicheck/abicheck/actions/fetch-base-artifact@8c6791ca6b119aaadeda3f80f106e8a9f6d3074b
+      uses: abicheck/abicheck/actions/fetch-base-artifact@e7b6296f1870a751dcc6588674e6b8129cdd2685 # v0.10.0
       with:
         python-version: '3.12'
         workflow: ${{ inputs.workflow }}
@@ -79,7 +78,7 @@ runs:
         path: abi-work/current
 
     - name: Compare ABI
-      uses: abicheck/abicheck@8c6791ca6b119aaadeda3f80f106e8a9f6d3074b
+      uses: abicheck/abicheck@e7b6296f1870a751dcc6588674e6b8129cdd2685 # v0.10.0
       with:
         python-version: '3.12'
         dependency-source: none
