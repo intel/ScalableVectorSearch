@@ -883,3 +883,85 @@ CATCH_TEST_CASE(
         CATCH_FAIL("load did not stop failing");
     }
 }
+
+namespace {
+
+// A failure left slots but no live point and no entry point. The index saves and loads,
+// and the IDs can then be added.
+void check_reload(Index& index, const Points& points, std::span<const size_t> ids) {
+    CATCH_REQUIRE(index.size() == 0);
+    CATCH_REQUIRE(index.status_snapshot().size() != 0);
+    CATCH_REQUIRE(index.entry_point() == Index::NO_ENTRY);
+
+    auto stream = std::stringstream{};
+    index.save(stream);
+    auto loaded = load_index(stream);
+    CATCH_REQUIRE(loaded.size() == 0);
+    loaded.add_points(points, ids);
+    const auto results = search(loaded, points);
+    for (size_t q = 0; q < ids.size(); ++q) {
+        CATCH_REQUIRE(loaded.has_id(ids[q]));
+        CATCH_REQUIRE(returns(results, q, ids[q]));
+    }
+}
+
+// Fails each `parallel_for` call of `operation` in turn, each time on a fresh index from
+// `setup`, until the operation makes fewer calls.
+template <typename Setup, typename Operation>
+void sweep_reload_without_entry(
+    const Setup& setup,
+    const Operation& operation,
+    const Points& points,
+    std::span<const size_t> ids
+) {
+    size_t failures = 0;
+    for (size_t call = 1;; ++call) {
+        CATCH_INFO("failing parallel_for call " << call);
+        auto index = setup();
+        index->set_threadpool(FailingPool{kPoolSize, call});
+        bool threw = false;
+        try {
+            operation(*index);
+        } catch (const InjectedFailure&) { threw = true; }
+        index->set_threadpool(CallingThreadPool{kPoolSize});
+        if (!threw) {
+            break;
+        }
+        ++failures;
+        check_reload(*index, points, ids);
+    }
+    CATCH_REQUIRE(failures != 0);
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "Concurrent index reload with no live point and no entry point",
+    "[concurrent][exceptions]"
+) {
+    CATCH_SECTION("First add to an empty index") {
+        // The add fails before its slot becomes the entry point.
+        const auto points = random_points(1, 2);
+        const auto ids = std::vector<size_t>{0};
+        sweep_reload_without_entry(
+            [] { return build(Points(0, kDim)); },
+            [&](Index& index) { index.add_points(points, ids); },
+            points,
+            ids
+        );
+    }
+
+    CATCH_SECTION("Compaction after deleting every point") {
+        // The compaction retires the last anchor before its first parallel_for call.
+        const auto base = random_points(2, 1);
+        const auto ids = std::vector<size_t>{0, 1};
+        auto setup = [&] {
+            auto index = build(base);
+            index->delete_entries(ids);
+            return index;
+        };
+        sweep_reload_without_entry(
+            setup, [](Index& index) { index.compact(); }, base, ids
+        );
+    }
+}

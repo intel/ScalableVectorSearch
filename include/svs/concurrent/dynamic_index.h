@@ -551,7 +551,9 @@ class MutableVamanaIndex {
         first_reusable_->store(first_reusable);
         if (n != 0) {
             const auto ep = entry_point_[0];
-            if (ep >= n || status[ep] == SlotMetadata::Empty) {
+            // A failed add or compaction can leave no Valid slot and no entry point.
+            const bool no_live_entry = ep == NO_ENTRY && num_valid == 0;
+            if (!no_live_entry && (ep >= n || status[ep] == SlotMetadata::Empty)) {
                 throw ANNEXCEPTION("Entry point {} is not an occupied slot", ep);
             }
         }
