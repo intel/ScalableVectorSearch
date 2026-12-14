@@ -28,7 +28,7 @@ on:
 permissions:
   contents: read
 
-# A main build can serve as the exact ABI baseline for the next commit.
+# Push runs keyed by SHA so main builds are never cancelled: each is the ABI baseline for PRs based on it.
 concurrency:
   group: '${{ github.workflow }} @ ${{ github.event_name == ''push'' && github.sha || github.event.pull_request.head.label || github.head_ref || github.ref }}'
   cancel-in-progress: true
