@@ -858,6 +858,104 @@ CATCH_TEST_CASE("FilterStopEarlyExit", "[runtime][filtered_search]") {
 }
 
 namespace {
+// Builds an FP32 L2 index of `n` vectors with labels 0..n-1.
+template <typename Index>
+Index* build_fp32_index(const std::vector<float>& data, size_t n) {
+    Index* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = Index::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+    if constexpr (std::is_base_of_v<svs::runtime::v0::DynamicVamanaIndex, Index>) {
+        std::vector<size_t> labels(n);
+        std::iota(labels.begin(), labels.end(), 0);
+        status = index->add(n, labels.data(), data.data());
+    } else {
+        status = index->add(n, data.data());
+    }
+    CATCH_REQUIRE(status.ok());
+    return index;
+}
+
+// filter_stop > 0 with the pre-search sample off: only the hit rate seen during the
+// search can give up, and only once enough ids were checked.
+template <typename Index> void run_filter_stop_during_search() {
+    const int nq = 5;
+    const int k = 5;
+    auto search = [&](Index* index,
+                      svs::runtime::v0::IDFilter& filter,
+                      const std::vector<float>& queries,
+                      float filter_stop) {
+        svs::runtime::v0::VamanaIndex::SearchParams params;
+        params.search_window_size = 100;
+        params.filter_estimate_batch = false;
+        if (filter_stop > 0) {
+            params.filter_stop = filter_stop;
+        }
+        std::vector<float> distances(nq * k);
+        std::vector<size_t> labels(nq * k);
+        auto status = index->search(
+            nq, queries.data(), k, distances.data(), labels.data(), &params, &filter
+        );
+        CATCH_REQUIRE(status.ok());
+        return std::make_pair(labels, distances);
+    };
+
+    // The rate is judged after at least 200 checks per concurrent query: the index must
+    // be larger than the shared test data for the search to check that many.
+    const size_t n = 2000;
+    const auto data = create_test_data(n, test_d, 456);
+    Index* index = build_fp32_index<Index>(data, n);
+    // 10% of the ids pass.
+    test_utils::IDFilterRange filter(0, n / 10);
+
+    CATCH_SECTION("Hit rate below filter_stop gives up during the search") {
+        const auto [labels, distances] = search(index, filter, data, 0.5f);
+        for (int i = 0; i < nq * k; ++i) {
+            CATCH_REQUIRE(!svs::runtime::v0::is_specified(labels[i]));
+            CATCH_REQUIRE(distances[i] == std::numeric_limits<float>::infinity());
+        }
+    }
+
+    CATCH_SECTION("Hit rate above filter_stop returns the results without filter_stop") {
+        const auto stopped = search(index, filter, data, 0.01f);
+        const auto unstopped = search(index, filter, data, 0.0f);
+        CATCH_REQUIRE(stopped.first == unstopped.first);
+        CATCH_REQUIRE(stopped.second == unstopped.second);
+        CATCH_REQUIRE(svs::runtime::v0::is_specified(stopped.first[0]));
+    }
+
+    CATCH_SECTION("Searches checking too few ids do not give up") {
+        const auto& small_data = get_test_data();
+        Index* small_index = build_fp32_index<Index>(small_data, test_n);
+        test_utils::IDFilterRange small_filter(0, test_n / 10);
+        const auto [labels, distances] =
+            search(small_index, small_filter, small_data, 0.5f);
+        CATCH_REQUIRE(svs::runtime::v0::is_specified(labels[0]));
+        Index::destroy(small_index);
+    }
+
+    Index::destroy(index);
+}
+} // namespace
+
+CATCH_TEST_CASE("FilterStopDuringSearch", "[runtime][filtered_search]") {
+    run_filter_stop_during_search<svs::runtime::v0::DynamicVamanaIndex>();
+}
+
+CATCH_TEST_CASE(
+    "FilterStopDuringSearchStatic", "[runtime][filtered_search][static_vamana]"
+) {
+    run_filter_stop_during_search<svs::runtime::v0::VamanaIndex>();
+}
+
+namespace {
 // Searches `index` with a filter admitting ids in [min_id, max_id) and checks the
 // in-graph filtered search contract: every returned label passes the filter and is not
 // in `removed`, each row returns min(k, number of passing ids) entries, and unfilled

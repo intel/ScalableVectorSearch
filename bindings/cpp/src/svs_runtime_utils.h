@@ -21,10 +21,12 @@
 
 #include <svs/core/data.h>
 #include <svs/core/distance.h>
+#include <svs/core/filter.h>
 #include <svs/core/query_result.h>
 #include <svs/extensions/vamana/scalar.h>
 #include <svs/lib/exception.h>
 #include <svs/lib/float16.h>
+#include <svs/lib/misc.h>
 #include <svs/orchestrators/dynamic_vamana.h>
 #include <svs/quantization/scalar/scalar.h>
 
@@ -480,6 +482,59 @@ inline void normalize_filtered_padding(
             }
         }
     }
+}
+
+// Top-k search with the filter applied inside the graph search (no batch iterator).
+// When `filter_stop > 0` the search gives up and every row is returned empty if the hit
+// rate falls below `filter_stop`: either that of a sample of ids taken before the search
+// (when `filter_estimate_batch`), or that of the ids the search checks, over all queries
+// of the call and judged once enough ids were checked.
+template <typename Index, typename SearchParams, typename IsValid>
+void filtered_topk_search(
+    Index& index,
+    svs::QueryResultView<size_t> result,
+    svs::data::ConstSimpleDataView<float> queries,
+    SearchParams sp,
+    const IDFilter& filter,
+    float filter_stop,
+    bool filter_estimate_batch,
+    IsValid is_valid
+) {
+    const size_t k = result.n_neighbors();
+    // Keep the iterator path's effective window: at least k results are looked for even
+    // when the requested window is smaller than k.
+    if (sp.buffer_config_.get_search_window_size() < k) {
+        sp.buffer_config({k, std::max(k, sp.buffer_config_.get_total_capacity())});
+    }
+    if (filter_stop <= 0.0f) {
+        index.filtered_search(
+            result, queries, sp, svs::lib::ReturnsFalseType{}, std::cref(filter)
+        );
+        normalize_filtered_padding(result, queries.size(), k);
+        return;
+    }
+    if (filter_estimate_batch) {
+        const auto [sampled, sample_hits] = sample_filter_hits(
+            filter, index.size(), is_valid, sample_size_for_filter_stop(filter_stop)
+        );
+        if (should_stop_filtered_search(sampled, sample_hits, filter_stop)) {
+            pad_empty_results(result, queries.size(), k);
+            return;
+        }
+    }
+    // Queries running side by side start around the same entry points: judge the rate
+    // only after each of them could bring a sample of its own.
+    const auto num_concurrent_queries =
+        std::max<size_t>(std::min(queries.size(), index.get_num_threads()), 1);
+    const auto hit_rate = svs::HitRateFilter{
+        filter,
+        filter_stop,
+        num_concurrent_queries * std::max(k, sample_size_for_filter_stop(filter_stop))};
+    if (!index.filtered_search(result, queries, sp, hit_rate.cancel(), hit_rate.filter())) {
+        pad_empty_results(result, queries.size(), k);
+        return;
+    }
+    normalize_filtered_padding(result, queries.size(), k);
 }
 
 inline svs::threads::ThreadPoolHandle default_threadpool() {
