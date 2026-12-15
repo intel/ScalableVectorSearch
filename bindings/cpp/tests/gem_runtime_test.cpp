@@ -2241,3 +2241,214 @@ CATCH_TEST_CASE(
 
     GemIndex::destroy(gem_index);
 }
+
+namespace {
+// `corpus` rounded to fp16, plus the fp32 widening of those fp16 values: the two inputs
+// the fp16 and fp32 build overloads must turn into the same index.
+struct Fp16Corpus {
+    std::vector<svs::Float16> fp16;
+    TokenCorpus widened;
+};
+
+Fp16Corpus to_fp16(const TokenCorpus& corpus) {
+    Fp16Corpus out;
+    out.fp16.reserve(corpus.tokens.size());
+    out.widened.offsets = corpus.offsets;
+    out.widened.tokens.reserve(corpus.tokens.size());
+    for (float x : corpus.tokens) {
+        out.fp16.emplace_back(x);
+        out.widened.tokens.push_back(static_cast<float>(out.fp16.back()));
+    }
+    return out;
+}
+
+std::string saved_bytes(const GemIndex* index) {
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+    return buffer.str();
+}
+
+std::string saved_bytes(const GemTrainingData* training_data) {
+    std::stringstream buffer;
+    CATCH_REQUIRE(training_data->save(buffer).ok());
+    return buffer.str();
+}
+} // namespace
+
+// One build thread keeps every step deterministic, so the fp16 and fp32 builds must save
+// the same bytes: ids, graph, centroids, router and int8 token store are all in the stream.
+CATCH_TEST_CASE(
+    "GemIndex fp16 build overloads build the index their fp32 widening builds",
+    "[runtime][gem]"
+) {
+    auto corpus = to_fp16(make_corpus(kNumDocs, 0xf160));
+    auto params = small_build_params(true, svs::runtime::GemTokenPrecision::INT8);
+
+    CATCH_SECTION("from scratch") {
+        GemIndex* from_fp16 = nullptr;
+        GemIndex* from_fp32 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp32,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(saved_bytes(from_fp16) == saved_bytes(from_fp32));
+        GemIndex::destroy(from_fp16);
+        GemIndex::destroy(from_fp32);
+    }
+
+    CATCH_SECTION("from a pretrained codebook, with refine") {
+        GemTrainingParameters training_params{};
+        training_params.num_centroids = kNumCentroids;
+        training_params.num_threads = 1;
+        GemTrainingData* trained_fp16 = nullptr;
+        GemTrainingData* trained_fp32 = nullptr;
+        CATCH_REQUIRE(GemTrainingData::build(
+                          &trained_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          training_params
+        )
+                          .ok());
+        CATCH_REQUIRE(GemTrainingData::build(
+                          &trained_fp32,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          training_params
+        )
+                          .ok());
+        CATCH_REQUIRE(saved_bytes(trained_fp16) == saved_bytes(trained_fp32));
+
+        params.codebook_refine_epochs = 2;
+        GemIndex* from_fp16 = nullptr;
+        GemIndex* from_fp32 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          trained_fp32,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp32,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          trained_fp32,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(saved_bytes(from_fp16) == saved_bytes(from_fp32));
+        GemIndex::destroy(from_fp16);
+        GemIndex::destroy(from_fp32);
+        GemTrainingData::destroy(trained_fp16);
+        GemTrainingData::destroy(trained_fp32);
+    }
+
+    CATCH_SECTION("on an injected pool, then search") {
+        GemTrainingParameters training_params{};
+        training_params.num_centroids = kNumCentroids;
+        training_params.num_threads = 1;
+        GemTrainingData* trained = nullptr;
+        CATCH_REQUIRE(GemTrainingData::build(
+                          &trained,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          training_params
+        )
+                          .ok());
+
+        CountingThreadPool pool;
+        GemIndex* from_fp16 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          trained,
+                          pool,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(pool.num_calls > 0);
+        CATCH_REQUIRE(from_fp16->size() == kNumDocs);
+
+        CountingThreadPool scratch_pool;
+        GemIndex* scratch_fp16 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &scratch_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          scratch_pool,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(scratch_pool.num_calls > 0);
+
+        auto queries = make_corpus(5, 0xf161);
+        constexpr size_t k = 10;
+        std::vector<float> distances(5 * k);
+        std::vector<size_t> labels(5 * k);
+        GemSearchParameters search{};
+        search.native_rerank = true;
+        CATCH_REQUIRE(from_fp16
+                          ->search(
+                              5,
+                              queries.tokens.data(),
+                              queries.offsets.data(),
+                              k,
+                              distances.data(),
+                              labels.data(),
+                              &search
+                          )
+                          .ok());
+        for (size_t label : labels) {
+            CATCH_REQUIRE(label < kNumDocs);
+        }
+        GemIndex::destroy(from_fp16);
+        GemIndex::destroy(scratch_fp16);
+        GemTrainingData::destroy(trained);
+    }
+
+    CATCH_SECTION("rejects null training data like the fp32 overload") {
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index,
+            kDim,
+            kNumDocs,
+            corpus.fp16.data(),
+            corpus.widened.offsets.data(),
+            static_cast<const GemTrainingData*>(nullptr),
+            params
+        );
+        CATCH_REQUIRE_FALSE(status.ok());
+        CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+        CATCH_REQUIRE(index == nullptr);
+    }
+}

@@ -96,12 +96,12 @@ GemIndex::~GemIndex() = default;
 namespace {
 // Runs `make_pool` and the precision dispatch inside `runtime_error_wrapper`, so a
 // rejected pool (size 0) or precision returns an error instead of escaping a noexcept API.
-template <typename PoolFactory>
+template <gem_index_detail::GemTokenElement T, typename PoolFactory>
 Status build_with_pool(
     GemIndex** index,
     size_t dim,
     size_t n_docs,
-    const float* tokens,
+    const T* tokens,
     const size_t* offsets,
     PoolFactory&& make_pool,
     const GemBuildParameters& build_params,
@@ -121,6 +121,48 @@ Status build_with_pool(
 }
 } // namespace
 
+namespace {
+svs::threads::ThreadPoolHandle owned_build_pool(size_t num_threads) {
+    size_t n = num_threads == 0 ? static_cast<size_t>(omp_get_max_threads()) : num_threads;
+    return svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(n));
+}
+
+template <gem_index_detail::GemTokenElement T>
+Status build_owned_pool(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const T* tokens,
+    const size_t* offsets,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    auto make_pool = [&] { return owned_build_pool(build_params.num_threads); };
+    return build_with_pool(
+        index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
+    );
+}
+
+template <gem_index_detail::GemTokenElement T>
+Status build_injected_pool(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const T* tokens,
+    const size_t* offsets,
+    ThreadPoolInterface& pool,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    auto make_pool = [&] {
+        return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool));
+    };
+    return build_with_pool(
+        index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
+    );
+}
+} // namespace
+
 Status GemIndex::build(
     GemIndex** index,
     size_t dim,
@@ -130,14 +172,22 @@ Status GemIndex::build(
     const GemBuildParameters& build_params,
     const GemSearchParameters& default_search
 ) noexcept {
-    auto make_pool = [&] {
-        size_t num_threads = build_params.num_threads == 0
-                                 ? static_cast<size_t>(omp_get_max_threads())
-                                 : build_params.num_threads;
-        return svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(num_threads));
-    };
-    return build_with_pool(
-        index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
+    return build_owned_pool(
+        index, dim, n_docs, tokens, offsets, build_params, default_search
+    );
+}
+
+Status GemIndex::build(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const Float16* tokens,
+    const size_t* offsets,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    return build_owned_pool(
+        index, dim, n_docs, tokens, offsets, build_params, default_search
     );
 }
 
@@ -151,23 +201,35 @@ Status GemIndex::build(
     const GemBuildParameters& build_params,
     const GemSearchParameters& default_search
 ) noexcept {
-    auto make_pool = [&] {
-        return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool));
-    };
-    return build_with_pool(
-        index, dim, n_docs, tokens, offsets, make_pool, build_params, default_search
+    return build_injected_pool(
+        index, dim, n_docs, tokens, offsets, pool, build_params, default_search
+    );
+}
+
+Status GemIndex::build(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const Float16* tokens,
+    const size_t* offsets,
+    ThreadPoolInterface& pool,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    return build_injected_pool(
+        index, dim, n_docs, tokens, offsets, pool, build_params, default_search
     );
 }
 
 namespace {
 // Shared by both GemIndex::build(..., training_data, ...) overloads: validates
 // training_data, then builds from its codebook on the pool `make_pool` produces.
-template <typename PoolFactory>
+template <gem_index_detail::GemTokenElement T, typename PoolFactory>
 Status build_with_training_data(
     GemIndex** index,
     size_t dim,
     size_t n_docs,
-    const float* tokens,
+    const T* tokens,
     const size_t* offsets,
     const GemTrainingData* training_data,
     PoolFactory&& make_pool,
@@ -226,12 +288,7 @@ Status GemIndex::build(
     const GemBuildParameters& build_params,
     const GemSearchParameters& default_search
 ) noexcept {
-    auto make_pool = [&] {
-        size_t num_threads = build_params.num_threads == 0
-                                 ? static_cast<size_t>(omp_get_max_threads())
-                                 : build_params.num_threads;
-        return svs::threads::ThreadPoolHandle(svs::threads::DefaultThreadPool(num_threads));
-    };
+    auto make_pool = [&] { return owned_build_pool(build_params.num_threads); };
     return build_with_training_data(
         index,
         dim,
@@ -250,6 +307,57 @@ Status GemIndex::build(
     size_t dim,
     size_t n_docs,
     const float* tokens,
+    const size_t* offsets,
+    const GemTrainingData* training_data,
+    ThreadPoolInterface& pool,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    auto make_pool = [&] {
+        return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool));
+    };
+    return build_with_training_data(
+        index,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        training_data,
+        make_pool,
+        build_params,
+        default_search
+    );
+}
+
+Status GemIndex::build(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const Float16* tokens,
+    const size_t* offsets,
+    const GemTrainingData* training_data,
+    const GemBuildParameters& build_params,
+    const GemSearchParameters& default_search
+) noexcept {
+    auto make_pool = [&] { return owned_build_pool(build_params.num_threads); };
+    return build_with_training_data(
+        index,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        training_data,
+        make_pool,
+        build_params,
+        default_search
+    );
+}
+
+Status GemIndex::build(
+    GemIndex** index,
+    size_t dim,
+    size_t n_docs,
+    const Float16* tokens,
     const size_t* offsets,
     const GemTrainingData* training_data,
     ThreadPoolInterface& pool,
@@ -305,12 +413,12 @@ Status GemIndex::load(GemIndex** index, std::istream& in) noexcept {
 GemTrainingData::~GemTrainingData() = default;
 
 namespace {
-template <typename PoolFactory>
+template <gem_index_detail::GemTokenElement T, typename PoolFactory>
 Status build_training_data_with_pool(
     GemTrainingData** training_data,
     size_t dim,
     size_t n_docs,
-    const float* tokens,
+    const T* tokens,
     const size_t* offsets,
     PoolFactory&& make_pool,
     const GemTrainingParameters& params
@@ -338,14 +446,7 @@ Status GemTrainingData::build(
         n_docs,
         tokens,
         offsets,
-        [&] {
-            size_t num_threads = params.num_threads == 0
-                                     ? static_cast<size_t>(omp_get_max_threads())
-                                     : params.num_threads;
-            return svs::threads::ThreadPoolHandle(
-                svs::threads::DefaultThreadPool(num_threads)
-            );
-        },
+        [&] { return owned_build_pool(params.num_threads); },
         params
     );
 }
@@ -355,6 +456,45 @@ Status GemTrainingData::build(
     size_t dim,
     size_t n_docs,
     const float* tokens,
+    const size_t* offsets,
+    ThreadPoolInterface& pool,
+    const GemTrainingParameters& params
+) noexcept {
+    return build_training_data_with_pool(
+        training_data,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        [&] { return svs::threads::ThreadPoolHandle(InjectedThreadPool(pool)); },
+        params
+    );
+}
+
+Status GemTrainingData::build(
+    GemTrainingData** training_data,
+    size_t dim,
+    size_t n_docs,
+    const Float16* tokens,
+    const size_t* offsets,
+    const GemTrainingParameters& params
+) noexcept {
+    return build_training_data_with_pool(
+        training_data,
+        dim,
+        n_docs,
+        tokens,
+        offsets,
+        [&] { return owned_build_pool(params.num_threads); },
+        params
+    );
+}
+
+Status GemTrainingData::build(
+    GemTrainingData** training_data,
+    size_t dim,
+    size_t n_docs,
+    const Float16* tokens,
     const size_t* offsets,
     ThreadPoolInterface& pool,
     const GemTrainingParameters& params

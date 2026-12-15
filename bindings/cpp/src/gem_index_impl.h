@@ -33,6 +33,7 @@
 #include <svs/index/vamana/index.h>
 #include <svs/lib/float16.h>
 #include <svs/lib/narrow.h>
+#include <svs/lib/peak_rss.h>
 #include <svs/lib/saveload.h>
 #include <svs/lib/threads.h>
 #include <svs/quantization/gem/codebook.h>
@@ -40,6 +41,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <istream>
@@ -176,6 +178,21 @@ inline ConfigHeader read_header(std::istream& in) {
     return header;
 }
 
+// Element types GemIndex::build accepts for tokens. Every build step widens fp16 to fp32
+// on read, so an fp16 buffer and its fp32 widening build the same index.
+template <typename T>
+concept GemTokenElement = std::same_as<T, float> || std::same_as<T, svs::Float16>;
+
+template <GemTokenElement T> constexpr const char* token_dtype_name() {
+    return std::same_as<T, float> ? "fp32" : "fp16";
+}
+
+// Wall clock and peak RSS when a build starts; the caller's tokens are already resident.
+struct BuildStart {
+    std::chrono::steady_clock::time_point time = std::chrono::steady_clock::now();
+    int64_t hwm_kib = svs::lib::peak_rss_kib();
+};
+
 } // namespace gem_index_detail
 
 // GEM runtime implementation: a Vamana graph over per-document centroid-id sets, served
@@ -194,10 +211,11 @@ template <typename Precision> class GemIndexImpl {
     using VIndex = svs::index::vamana::VamanaIndex<Graph, IdSets, Dist>;
     using TokenStore = typename Precision::TokenStore;
 
+    template <gem_index_detail::GemTokenElement T>
     GemIndexImpl(
         size_t dim,
         size_t n_docs,
-        const float* tokens,
+        const T* tokens,
         const size_t* offsets,
         svs::threads::ThreadPoolHandle& pool,
         const GemBuildParameters& build_params,
@@ -207,7 +225,7 @@ template <typename Precision> class GemIndexImpl {
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
         validate_build_inputs(dim, n_docs, build_params);
-        auto build_start = std::chrono::steady_clock::now();
+        gem_index_detail::BuildStart build_start;
 
         auto offsets64 = make_offsets64(offsets, n_docs);
         auto token_view = make_token_view(tokens, offsets64, dim);
@@ -232,10 +250,11 @@ template <typename Precision> class GemIndexImpl {
 
     // As above, but the codebook is already trained, so train_s is 0. A positive
     // codebook_refine_epochs is timed into quantize_timings.refine.
+    template <gem_index_detail::GemTokenElement T>
     GemIndexImpl(
         size_t dim,
         size_t n_docs,
-        const float* tokens,
+        const T* tokens,
         const size_t* offsets,
         svs::threads::ThreadPoolHandle& pool,
         const svs::quantization::gem::PretrainedCodebook& codebook,
@@ -246,7 +265,7 @@ template <typename Precision> class GemIndexImpl {
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
         validate_build_inputs(dim, n_docs, build_params);
-        auto build_start = std::chrono::steady_clock::now();
+        gem_index_detail::BuildStart build_start;
 
         auto offsets64 = make_offsets64(offsets, n_docs);
         auto token_view = make_token_view(tokens, offsets64, dim);
@@ -464,12 +483,12 @@ template <typename Precision> class GemIndexImpl {
         return build_params.qemd_skip_s;
     }
 
-    static svs::data::ConstVectorSetView<float> make_token_view(
-        const float* tokens, const std::vector<uint64_t>& offsets64, size_t dim
-    ) {
+    template <gem_index_detail::GemTokenElement T>
+    static svs::data::ConstVectorSetView<T>
+    make_token_view(const T* tokens, const std::vector<uint64_t>& offsets64, size_t dim) {
         size_t total_tokens = static_cast<size_t>(offsets64.back());
-        return svs::data::ConstVectorSetView<float>(
-            std::span<const float>(tokens, total_tokens * dim),
+        return svs::data::ConstVectorSetView<T>(
+            std::span<const T>(tokens, total_tokens * dim),
             std::span<const uint64_t>(offsets64),
             dim
         );
@@ -478,16 +497,17 @@ template <typename Precision> class GemIndexImpl {
     // Shared tail of both constructors: entry point, router, graph, optional kept
     // tokens, and assembly, driven only by `quantized`/`quantize_timings` so the two
     // constructors differ only in how those are produced (full train vs. a pretrained
-    // codebook).
+    // codebook). `tokens` must stay alive until the kept-token store is built here.
+    template <gem_index_detail::GemTokenElement T>
     void finish_build(
         size_t n_docs,
-        const float* tokens,
+        const T* tokens,
         const std::vector<uint64_t>& offsets64,
         svs::quantization::gem::Quantized quantized,
         const svs::quantization::gem::QuantizeTimings& quantize_timings,
         svs::threads::ThreadPoolHandle& pool,
         const GemBuildParameters& build_params,
-        std::chrono::steady_clock::time_point build_start
+        const gem_index_detail::BuildStart& build_start
     ) {
         auto elapsed_s = [](std::chrono::steady_clock::time_point since) {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
@@ -510,6 +530,7 @@ template <typename Precision> class GemIndexImpl {
             )
         );
         double entry_s = elapsed_s(entry_start);
+        int64_t entry_hwm_kib = svs::lib::peak_rss_kib();
 
         auto router_start = std::chrono::steady_clock::now();
         if (build_params.build_router) {
@@ -523,6 +544,7 @@ template <typename Precision> class GemIndexImpl {
             router_ = std::make_shared<const svs::distance::GemRouter>(std::move(built));
         }
         double router_s = elapsed_s(router_start);
+        int64_t router_hwm_kib = svs::lib::peak_rss_kib();
 
         auto start = build_params.start == GemTransportStart::NorthWest
                          ? svs::distance::TransportStart::NorthWest
@@ -562,6 +584,7 @@ template <typename Precision> class GemIndexImpl {
             svs::HugepageAllocator<uint32_t>()
         );
         double graph_s = elapsed_s(graph_start);
+        int64_t graph_hwm_kib = svs::lib::peak_rss_kib();
 
 #ifdef SVS_GEM_QEMD_COUNT
         // Item 3 step 1 measurement build only; never compiled into a runtime a build
@@ -646,6 +669,7 @@ template <typename Precision> class GemIndexImpl {
             tokens_ = Precision::quantize(tokens, offsets64, dim_, pool);
         }
         double tokens_s = elapsed_s(tokens_start);
+        int64_t tokens_hwm_kib = svs::lib::peak_rss_kib();
 
         auto assemble_start = std::chrono::steady_clock::now();
         // The K*K centroid_table (build-only) is dropped here: `quantized` and
@@ -660,7 +684,8 @@ template <typename Precision> class GemIndexImpl {
         );
         index_->set_search_parameters(make_vamana_search_parameters(default_search_));
         double assemble_s = elapsed_s(assemble_start);
-        double total_s = elapsed_s(build_start);
+        int64_t assemble_hwm_kib = svs::lib::peak_rss_kib();
+        double total_s = elapsed_s(build_start.time);
 
         std::fprintf(
             stderr,
@@ -668,7 +693,10 @@ template <typename Precision> class GemIndexImpl {
             "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
             "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f "
             "qemd_skip_s=%.3f refine_epochs=%zu pair_cache=%d pair_cache_gib=%zu "
-            "pair_cache_hit_rate=%.4f\n",
+            "pair_cache_hit_rate=%.4f token_dtype=%s hwm_start_kib=%lld "
+            "hwm_train_kib=%lld hwm_refine_kib=%lld hwm_assign_kib=%lld "
+            "hwm_ground_kib=%lld hwm_entry_kib=%lld hwm_router_kib=%lld "
+            "hwm_graph_kib=%lld hwm_tokens_kib=%lld hwm_assemble_kib=%lld\n",
             n_docs,
             total_tokens,
             num_centroids_,
@@ -687,7 +715,18 @@ template <typename Precision> class GemIndexImpl {
             build_params.codebook_refine_epochs,
             build_params.qemd_pair_cache ? 1 : 0,
             build_params.qemd_pair_cache_gib,
-            report.pair_cache_hit_rate()
+            report.pair_cache_hit_rate(),
+            gem_index_detail::token_dtype_name<T>(),
+            static_cast<long long>(build_start.hwm_kib),
+            static_cast<long long>(quantize_timings.train_hwm_kib),
+            static_cast<long long>(quantize_timings.refine_hwm_kib),
+            static_cast<long long>(quantize_timings.assign_hwm_kib),
+            static_cast<long long>(quantize_timings.ground_hwm_kib),
+            static_cast<long long>(entry_hwm_kib),
+            static_cast<long long>(router_hwm_kib),
+            static_cast<long long>(graph_hwm_kib),
+            static_cast<long long>(tokens_hwm_kib),
+            static_cast<long long>(assemble_hwm_kib)
         );
         std::fflush(stderr);
     }
@@ -824,10 +863,11 @@ template <typename Precision> class GemIndexImpl {
 // but keeping it explicit avoids depending on centroids never becoming empty).
 class GemTrainingDataImpl {
   public:
+    template <gem_index_detail::GemTokenElement T>
     GemTrainingDataImpl(
         size_t dim,
         size_t n_docs,
-        const float* tokens,
+        const T* tokens,
         const size_t* offsets,
         const GemTrainingParameters& params,
         svs::threads::ThreadPoolHandle& pool
@@ -842,8 +882,8 @@ class GemTrainingDataImpl {
 
         std::vector<uint64_t> offsets64(offsets, offsets + n_docs + 1);
         size_t total_tokens = static_cast<size_t>(offsets64.back());
-        auto token_view = svs::data::ConstVectorSetView<float>(
-            std::span<const float>(tokens, total_tokens * dim),
+        auto token_view = svs::data::ConstVectorSetView<T>(
+            std::span<const T>(tokens, total_tokens * dim),
             std::span<const uint64_t>(offsets64),
             dim
         );

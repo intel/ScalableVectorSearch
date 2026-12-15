@@ -21,7 +21,12 @@
 // svs
 #include "svs/core/data/simple.h"
 #include "svs/core/data/vector_set.h"
+#include "svs/core/data/vector_set_view.h"
+#include "svs/core/kmeans_emeans.h"
+#include "svs/core/kmeans_training.h"
+#include "svs/lib/float16.h"
 #include "svs/lib/threads.h"
+#include "svs/lib/timing.h"
 
 // catch2
 #include "catch2/catch_test_macros.hpp"
@@ -631,5 +636,145 @@ CATCH_TEST_CASE("GEM Codebook - refine from a PretrainedCodebook", "[quantizatio
             gem::quantize_timed(segment_corpus, shared_codebook, parameters, threadpool);
         (void)unrefined;
         CATCH_REQUIRE(zero_timings.refine == 0.0);
+    }
+}
+
+namespace {
+// The refine that copied every token into an fp32 matrix before e-means; kept only here,
+// as the reference the in-place refine must match.
+template <typename Data, typename Pool>
+gem::RefinedCodebook copying_refine(
+    const Data& tokens,
+    const gem::PretrainedCodebook& codebook,
+    const gem::CodebookParameters& parameters,
+    Pool& threadpool
+) {
+    size_t dim = tokens.dimensions();
+    svs::data::SimpleData<float> flat(tokens.total_tokens(), dim);
+    for (size_t p = 0, row = 0; p < tokens.size(); ++p) {
+        auto doc = tokens.get_datum(p);
+        for (size_t t = 0; t < doc.cardinality(); ++t, ++row) {
+            auto token = doc.token(t);
+            for (size_t d = 0; d < dim; ++d) {
+                flat.get_datum(row)[d] = static_cast<float>(token[d]);
+            }
+        }
+    }
+    svs::kmeans::EMeansParameters emeans_params;
+    emeans_params.epochs = parameters.refine_epochs;
+    emeans_params.assignment_chunk = parameters.minibatch_size;
+    std::mt19937 rng(parameters.seed + 2);
+    svs::lib::Timer scratch_timer;
+    auto result = svs::kmeans::emeans_train(
+        emeans_params, flat, codebook.centroids, rng, threadpool, scratch_timer
+    );
+    svs::kmeans::normalize_centroids(result.centroids, threadpool, scratch_timer);
+    return gem::RefinedCodebook{std::move(result.centroids), result.objective};
+}
+
+// `corpus` rounded to fp16, and the fp32 widening of those fp16 values.
+std::pair<svs::data::VectorSetData<svs::Float16>, svs::data::VectorSetData<float>>
+fp16_and_widened(const svs::data::VectorSetData<float>& corpus) {
+    size_t n = corpus.total_tokens();
+    size_t dim = corpus.dimensions();
+    svs::data::SimpleData<svs::Float16> fp16(n, dim);
+    svs::data::SimpleData<float> widened(n, dim);
+    for (size_t t = 0; t < n; ++t) {
+        auto src = corpus.tokens().get_datum(t);
+        for (size_t d = 0; d < dim; ++d) {
+            fp16.get_datum(t)[d] = svs::Float16(src[d]);
+            widened.get_datum(t)[d] = static_cast<float>(fp16.get_datum(t)[d]);
+        }
+    }
+    std::vector<uint64_t> offsets(corpus.offsets().begin(), corpus.offsets().end());
+    return {
+        svs::data::VectorSetData<svs::Float16>(std::move(fp16), offsets),
+        svs::data::VectorSetData<float>(std::move(widened), offsets)};
+}
+
+bool same_matrix(
+    const svs::data::SimpleData<float>& a, const svs::data::SimpleData<float>& b
+) {
+    return a.size() == b.size() && a.dimensions() == b.dimensions() &&
+           std::equal(a.data(), a.data() + a.size() * a.dimensions(), b.data());
+}
+} // namespace
+
+CATCH_TEST_CASE("GEM Codebook - refine reads tokens in place", "[quantization][gem]") {
+    constexpr size_t DIM = 16;
+    constexpr size_t K = 16;
+    constexpr size_t NUM_PASSAGES = 300;
+
+    auto shared_centers = make_random_centers(K, DIM, 0x5151);
+    auto shared_corpus = make_clustered_corpus(
+        shared_centers, K, DIM, std::vector<size_t>(NUM_PASSAGES, 3), 0x5252, 0.1F
+    );
+    gem::CodebookParameters parameters;
+    parameters.num_centroids = K;
+    auto threadpool = svs::threads::as_threadpool(3);
+    auto codebook = gem::pretrain_codebook(shared_corpus, parameters, threadpool);
+
+    auto segment_centers = make_random_centers(K, DIM, 0x5353);
+    std::vector<size_t> cardinalities(NUM_PASSAGES);
+    for (size_t p = 0; p < NUM_PASSAGES; ++p) {
+        cardinalities[p] = 1 + p % 5;
+    }
+    auto segment =
+        make_clustered_corpus(segment_centers, K, DIM, cardinalities, 0x5454, 0.1F);
+    gem::CodebookParameters refine_parameters = parameters;
+    refine_parameters.refine_epochs = 3;
+    // Several assignment chunks per pass, so the in-place path's chunked views are covered.
+    refine_parameters.minibatch_size = 97;
+
+    CATCH_SECTION("matches the copying refine within relative 1e-5") {
+        auto in_place =
+            gem::refine_codebook(segment, codebook, refine_parameters, threadpool);
+        auto copied = copying_refine(segment, codebook, refine_parameters, threadpool);
+        CATCH_REQUIRE(in_place.centroids.size() == copied.centroids.size());
+        for (size_t i = 0; i < K; ++i) {
+            auto a = in_place.centroids.get_datum(i);
+            auto b = copied.centroids.get_datum(i);
+            double diff2 = 0.0;
+            double norm2 = 0.0;
+            for (size_t d = 0; d < DIM; ++d) {
+                double diff = static_cast<double>(a[d]) - static_cast<double>(b[d]);
+                diff2 += diff * diff;
+                norm2 += static_cast<double>(b[d]) * b[d];
+            }
+            CATCH_REQUIRE(std::sqrt(diff2) <= 1e-5 * std::sqrt(norm2));
+        }
+        CATCH_REQUIRE(
+            std::abs(in_place.objective - copied.objective) <=
+            1e-5 * std::abs(copied.objective)
+        );
+    }
+
+    CATCH_SECTION("fp16 tokens refine and quantize as their fp32 widening does") {
+        auto [fp16, widened] = fp16_and_widened(segment);
+
+        auto refined16 =
+            gem::refine_codebook(fp16, codebook, refine_parameters, threadpool);
+        auto refined32 =
+            gem::refine_codebook(widened, codebook, refine_parameters, threadpool);
+        CATCH_REQUIRE(same_matrix(refined16.centroids, refined32.centroids));
+
+        auto q16 = gem::quantize(fp16, codebook, refine_parameters, threadpool);
+        auto q32 = gem::quantize(widened, codebook, refine_parameters, threadpool);
+        CATCH_REQUIRE(same_matrix(q16.centroids, q32.centroids));
+        CATCH_REQUIRE(flatten_ids(q16.ids) == flatten_ids(q32.ids));
+        CATCH_REQUIRE(std::ranges::equal(q16.ids.offsets(), q32.ids.offsets()));
+        CATCH_REQUIRE(q16.coarse_of_fine == q32.coarse_of_fine);
+    }
+
+    CATCH_SECTION("a token view over one buffer is read without a copy") {
+        std::vector<uint64_t> offsets(segment.offsets().begin(), segment.offsets().end());
+        auto view = svs::data::ConstVectorSetView<float>(
+            std::span<const float>(segment.tokens().data(), segment.total_tokens() * DIM),
+            std::span<const uint64_t>(offsets),
+            DIM
+        );
+        auto flat = gem::detail::flat_token_view(view);
+        CATCH_REQUIRE(flat.size() == segment.total_tokens());
+        CATCH_REQUIRE(flat.data() == segment.tokens().data());
     }
 }

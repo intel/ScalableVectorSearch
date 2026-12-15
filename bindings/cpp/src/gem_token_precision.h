@@ -39,6 +39,7 @@
 #include <istream>
 #include <ostream>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -106,8 +107,10 @@ struct Bf16TokenPrecision {
 
     // The flat input buffer is already laid out exactly as the CSR token matrix wants it
     // (same order, same row width), so this is a per-element cast, not a per-document copy.
+    // `T` is float or svs::Float16; fp16 is widened to fp32 first, so both round alike.
+    template <typename T>
     static TokenStore quantize(
-        const float* tokens,
+        const T* tokens,
         const std::vector<uint64_t>& offsets64,
         size_t dim,
         svs::threads::ThreadPoolHandle& pool
@@ -120,7 +123,7 @@ struct Bf16TokenPrecision {
             svs::threads::StaticPartition{total * dim},
             [&](const auto& range, uint64_t /*tid*/) {
                 for (size_t i : range) {
-                    dst[i] = svs::BFloat16(tokens[i]);
+                    dst[i] = svs::BFloat16(static_cast<float>(tokens[i]));
                 }
             }
         );
@@ -181,21 +184,26 @@ struct Int8TokenPrecision {
     static constexpr GemFlatPrecisionTag tag = GemFlatPrecisionTag::INT8;
     static constexpr bool needs_pool = true;
 
-    // Quantizes straight from the caller's buffer: an fp32 copy would double peak memory
-    // (about 305 GB at 8.8M ColBERT documents).
+    // Quantizes straight from the caller's fp32 or fp16 buffer: an fp32 copy would double
+    // peak memory (about 305 GB at 8.8M ColBERT documents).
+    template <typename T>
     static TokenStore quantize(
-        const float* tokens,
+        const T* tokens,
         const std::vector<uint64_t>& offsets64,
         size_t dim,
         svs::threads::ThreadPoolHandle& pool
     ) {
-        auto view = svs::data::ConstVectorSetView<float>(
-            std::span<const float>(tokens, offsets64.back() * dim),
+        auto view = svs::data::ConstVectorSetView<T>(
+            std::span<const T>(tokens, offsets64.back() * dim),
             std::span<const uint64_t>(offsets64),
             dim
         );
         try {
-            return TokenStore::from_fp32(view, pool);
+            if constexpr (std::is_same_v<T, svs::Float16>) {
+                return TokenStore::from_fp16(view, pool);
+            } else {
+                return TokenStore::from_fp32(view, pool);
+            }
         } catch (const svs::ANNException& e) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, e.what()};
         }

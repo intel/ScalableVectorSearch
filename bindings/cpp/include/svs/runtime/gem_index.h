@@ -23,6 +23,13 @@
 #include <iosfwd>
 
 namespace svs {
+// Declared, not included: the fp16 build overloads take only a pointer, so this header
+// stays free of core-library headers. Must match svs/lib/float16.h's declarations.
+namespace float16 {
+class Float16;
+}
+using Float16 = float16::Float16;
+
 namespace runtime {
 SVS_DECLARE_NAMESPACE_VERSION(0) {
 
@@ -60,6 +67,26 @@ struct SVS_RUNTIME_API GemTrainingData {
         size_t dim,
         size_t n_docs,
         const float* tokens,
+        const size_t* offsets,
+        ThreadPoolInterface& pool,
+        const GemTrainingParameters& = {}
+    ) noexcept;
+
+    /// As the two overloads above, with fp16 tokens (`svs::Float16`), widened to fp32 on
+    /// read: the same codebook as their fp32 widening, without an fp32 copy.
+    static Status build(
+        GemTrainingData** training_data,
+        size_t dim,
+        size_t n_docs,
+        const Float16* tokens,
+        const size_t* offsets,
+        const GemTrainingParameters& = {}
+    ) noexcept;
+    static Status build(
+        GemTrainingData** training_data,
+        size_t dim,
+        size_t n_docs,
+        const Float16* tokens,
         const size_t* offsets,
         ThreadPoolInterface& pool,
         const GemTrainingParameters& = {}
@@ -170,6 +197,51 @@ struct SVS_RUNTIME_API GemIndex {
         size_t dim,
         size_t n_docs,
         const float* tokens,
+        const size_t* offsets,
+        const GemTrainingData* training_data,
+        ThreadPoolInterface& pool,
+        const GemBuildParameters& = {},
+        const GemSearchParameters& default_search = {}
+    ) noexcept;
+
+    /// The four overloads above, with fp16 tokens (`svs::Float16`, IEEE binary16, same
+    /// CSR layout). Every step widens a token to fp32 when it reads it, so the index is
+    /// the one their fp32 widening builds, and no fp32 copy of the tokens is made.
+    /// `tokens` is read until build() returns, as in the fp32 overloads.
+    static Status build(
+        GemIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const Float16* tokens,
+        const size_t* offsets,
+        const GemBuildParameters& = {},
+        const GemSearchParameters& default_search = {}
+    ) noexcept;
+    static Status build(
+        GemIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const Float16* tokens,
+        const size_t* offsets,
+        ThreadPoolInterface& pool,
+        const GemBuildParameters& = {},
+        const GemSearchParameters& default_search = {}
+    ) noexcept;
+    static Status build(
+        GemIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const Float16* tokens,
+        const size_t* offsets,
+        const GemTrainingData* training_data,
+        const GemBuildParameters& = {},
+        const GemSearchParameters& default_search = {}
+    ) noexcept;
+    static Status build(
+        GemIndex** index,
+        size_t dim,
+        size_t n_docs,
+        const Float16* tokens,
         const size_t* offsets,
         const GemTrainingData* training_data,
         ThreadPoolInterface& pool,

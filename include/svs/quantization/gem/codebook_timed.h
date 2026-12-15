@@ -19,12 +19,14 @@
 #if SVS_ENABLE_MULTI_VECTOR
 
 // svs
+#include "svs/lib/peak_rss.h"
 #include "svs/lib/threads.h"
 #include "svs/lib/timing.h"
 #include "svs/quantization/gem/codebook.h"
 
 // stl
 #include <chrono>
+#include <cstdint>
 #include <random>
 #include <utility>
 #include <vector>
@@ -33,7 +35,8 @@
 // in the library includes this header; a caller that wants phase timings does.
 namespace svs::quantization::gem {
 
-/// Wall-clock seconds for each phase, measured with std::chrono::steady_clock.
+/// Wall-clock seconds for each phase, measured with std::chrono::steady_clock, and the
+/// process's peak RSS (svs::lib::peak_rss_kib) when a phase ends; -1 for a phase not run.
 struct QuantizeTimings {
     double sample = 0.0;
     double train = 0.0;
@@ -44,6 +47,10 @@ struct QuantizeTimings {
     double coarse = 0.0;
     double total = 0.0;
     std::vector<double> train_iterations;
+    int64_t train_hwm_kib = -1;
+    int64_t refine_hwm_kib = -1;
+    int64_t assign_hwm_kib = -1;
+    int64_t ground_hwm_kib = -1;
 };
 
 namespace detail {
@@ -102,6 +109,7 @@ std::pair<TrainedCodebook, QuantizeTimings> train_codebook_timed(
     timings.normalize =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - normalize_start)
             .count();
+    timings.train_hwm_kib = svs::lib::peak_rss_kib();
 
     timings.total =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - total_start)
@@ -136,6 +144,7 @@ std::pair<Quantized, QuantizeTimings> quantize_timed(
         timings.refine =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - refine_start)
                 .count();
+        timings.refine_hwm_kib = svs::lib::peak_rss_kib();
         objective = result.objective;
         refined = std::move(result.centroids);
         centroids = &refined;
@@ -148,6 +157,7 @@ std::pair<Quantized, QuantizeTimings> quantize_timed(
     timings.assign =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - assign_start)
             .count();
+    timings.assign_hwm_kib = svs::lib::peak_rss_kib();
 
     // Timed with the pairwise table build; neither has its own QuantizeTimings field.
     auto ground_start = std::chrono::steady_clock::now();
@@ -155,6 +165,7 @@ std::pair<Quantized, QuantizeTimings> quantize_timed(
     timings.ground_table =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - ground_start)
             .count();
+    timings.ground_hwm_kib = svs::lib::peak_rss_kib();
 
     timings.total =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - total_start)
@@ -203,6 +214,9 @@ quantize_timed(const Data& tokens, const CodebookParameters& parameters, Pool& t
     timings.refine = assign_timings.refine;
     timings.assign = assign_timings.assign;
     timings.ground_table = assign_timings.ground_table;
+    timings.refine_hwm_kib = assign_timings.refine_hwm_kib;
+    timings.assign_hwm_kib = assign_timings.assign_hwm_kib;
+    timings.ground_hwm_kib = assign_timings.ground_hwm_kib;
     timings.total =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - total_start)
             .count();

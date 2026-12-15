@@ -23,6 +23,7 @@
 #include "svs/core/data/vector_set_view.h"
 #include "svs/lib/exception.h"
 #include "svs/lib/file.h"
+#include "svs/lib/float16.h"
 #include "svs/lib/memory.h"
 #include "svs/lib/narrow.h"
 #include "svs/lib/saveload.h"
@@ -37,6 +38,7 @@
 #include <filesystem>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -195,44 +197,22 @@ class ScaledInt8VectorSetData {
     static ScaledInt8VectorSetData from_fp32(
         ConstVectorSetView<float, Extent> src, Pool& pool, const Alloc& allocator = {}
     ) {
-        size_t dims = src.dimensions();
-        size_t total = src.total_tokens();
-        size_t n_docs = src.size();
-        auto token_matrix = typename tokens_type::tokens_type(total, dims, allocator);
-        auto scales = std::vector<float>(total);
-        auto offsets = std::vector<uint64_t>(n_docs + 1);
-        offsets[0] = 0;
-        for (size_t i = 0; i < n_docs; ++i) {
-            offsets[i + 1] = offsets[i] + src.cardinality(i);
-        }
-        threads::parallel_for(
-            pool,
-            threads::StaticPartition{n_docs},
-            [&](const auto& docs, uint64_t /*tid*/) {
-                for (size_t i : docs) {
-                    auto doc = src.get_datum(i);
-                    size_t first = lib::narrow<size_t>(offsets[i]);
-                    for (size_t j = 0, m = doc.cardinality(); j < m; ++j) {
-                        scales[first + j] = quantization::quantize_token_int8_unchecked(
-                            doc.token(j), token_matrix.get_datum(first + j)
-                        );
-                    }
-                }
-            }
-        );
-        for (size_t t = 0; t < total; ++t) {
-            if (!std::isfinite(scales[t])) {
-                throw ANNEXCEPTION(
-                    "ScaledInt8VectorSetData::from_fp32: token {} has a non-finite "
-                    "component (max |x| = {})",
-                    t,
-                    scales[t]
-                );
-            }
-        }
-        return ScaledInt8VectorSetData(
-            tokens_type(std::move(token_matrix), std::move(offsets)), std::move(scales)
-        );
+        return quantize_from(src, pool, allocator, "from_fp32");
+    }
+
+    ///
+    /// @brief As the fp32 view overload, from borrowed fp16 vector sets. Each token is
+    /// widened to fp32 in a per-thread row buffer, then quantized exactly as `from_fp32`
+    /// quantizes it, so an fp16 input and its fp32 widening give identical bytes.
+    ///
+    /// @throws ANNException naming the first token (by global index) with a NaN or an
+    ///     infinity.
+    ///
+    template <threads::ThreadPool Pool>
+    static ScaledInt8VectorSetData from_fp16(
+        ConstVectorSetView<Float16, Extent> src, Pool& pool, const Alloc& allocator = {}
+    ) {
+        return quantize_from(src, pool, allocator, "from_fp16");
     }
 
     ///
@@ -353,6 +333,69 @@ class ScaledInt8VectorSetData {
     }
 
   private:
+    template <typename T, threads::ThreadPool Pool>
+    static ScaledInt8VectorSetData quantize_from(
+        ConstVectorSetView<T, Extent> src,
+        Pool& pool,
+        const Alloc& allocator,
+        std::string_view caller
+    ) {
+        size_t dims = src.dimensions();
+        size_t total = src.total_tokens();
+        size_t n_docs = src.size();
+        auto token_matrix = typename tokens_type::tokens_type(total, dims, allocator);
+        auto scales = std::vector<float>(total);
+        auto offsets = std::vector<uint64_t>(n_docs + 1);
+        offsets[0] = 0;
+        for (size_t i = 0; i < n_docs; ++i) {
+            offsets[i + 1] = offsets[i] + src.cardinality(i);
+        }
+        threads::parallel_for(
+            pool,
+            threads::StaticPartition{n_docs},
+            [&](const auto& docs, uint64_t /*tid*/) {
+                [[maybe_unused]] std::vector<float> row;
+                if constexpr (!std::is_same_v<T, float>) {
+                    row.resize(dims);
+                }
+                for (size_t i : docs) {
+                    auto doc = src.get_datum(i);
+                    size_t first = lib::narrow<size_t>(offsets[i]);
+                    for (size_t j = 0, m = doc.cardinality(); j < m; ++j) {
+                        auto dst = token_matrix.get_datum(first + j);
+                        if constexpr (std::is_same_v<T, float>) {
+                            scales[first + j] = quantization::quantize_token_int8_unchecked(
+                                doc.token(j), dst
+                            );
+                        } else {
+                            auto token = doc.token(j);
+                            for (size_t d = 0; d < dims; ++d) {
+                                row[d] = static_cast<float>(token[d]);
+                            }
+                            scales[first + j] = quantization::quantize_token_int8_unchecked(
+                                std::span<const float>(row), dst
+                            );
+                        }
+                    }
+                }
+            }
+        );
+        for (size_t t = 0; t < total; ++t) {
+            if (!std::isfinite(scales[t])) {
+                throw ANNEXCEPTION(
+                    "ScaledInt8VectorSetData::{}: token {} has a non-finite component "
+                    "(max |x| = {})",
+                    caller,
+                    t,
+                    scales[t]
+                );
+            }
+        }
+        return ScaledInt8VectorSetData(
+            tokens_type(std::move(token_matrix), std::move(offsets)), std::move(scales)
+        );
+    }
+
     tokens_type tokens_;
     std::vector<float> scales_;
 };

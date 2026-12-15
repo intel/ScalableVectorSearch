@@ -243,37 +243,31 @@ void plain_mean_update(
     );
 }
 
-// Keeps every token: refine fits this segment's exact tokens, not a training subsample.
-template <TokenVectorStore Data, threads::ThreadPool Pool>
-svs::data::SimpleData<float> flatten_all_tokens(const Data& tokens, Pool& threadpool) {
+/// Every token of `tokens` as one row of a non-owning matrix, in document order: refine
+/// fits the segment's exact tokens without copying them (305 GB fp32 at 8.8M documents).
+/// Relies on both TokenVectorStore types keeping one row-major buffer from offset 0;
+/// throws if a store does not.
+template <TokenVectorStore Data>
+svs::data::ConstSimpleDataView<typename Data::element_type>
+flat_token_view(const Data& tokens) {
+    using T = typename Data::element_type;
     size_t dim = tokens.dimensions();
+    size_t total = tokens.total_tokens();
     size_t num_passages = tokens.size();
-    std::vector<uint64_t> offsets(num_passages + 1, 0);
-    for (size_t p = 0; p < num_passages; ++p) {
-        offsets[p + 1] = offsets[p] + tokens.cardinality(p);
-    }
-    auto flat = svs::data::SimpleData<float>(lib::narrow<size_t>(offsets.back()), dim);
-
-    threads::parallel_for(
-        threadpool,
-        threads::StaticPartition{num_passages},
-        [&](auto indices, auto /*tid*/) {
-            std::vector<float> row(dim);
-            for (auto p : indices) {
-                auto doc = tokens.get_datum(p);
-                size_t card = doc.cardinality();
-                size_t base = lib::narrow<size_t>(offsets[p]);
-                for (size_t t = 0; t < card; ++t) {
-                    auto token = doc.token(t);
-                    for (size_t d = 0; d < dim; ++d) {
-                        row[d] = static_cast<float>(token[d]);
-                    }
-                    flat.set_datum(base + t, row);
-                }
-            }
+    const T* base = num_passages == 0 ? nullptr : tokens.get_datum(0).data();
+    for (size_t p = 0, first = 0; p < num_passages; ++p) {
+        auto doc = tokens.get_datum(p);
+        if (doc.cardinality() != 0 && doc.data() != base + first * dim) {
+            throw ANNEXCEPTION(
+                "flat_token_view: document {} does not start at token row {} of one "
+                "contiguous buffer",
+                p,
+                first
+            );
         }
-    );
-    return flat;
+        first += doc.cardinality();
+    }
+    return svs::data::ConstSimpleDataView<T>(base, total, dim);
 }
 
 } // namespace detail
@@ -962,7 +956,9 @@ struct RefinedCodebook {
 };
 
 /// Refine always runs e-means, ignoring parameters.kmeans_algorithm: only
-/// svs::kmeans::emeans_train accepts seeded centroids.
+/// svs::kmeans::emeans_train accepts seeded centroids. E-means reads `tokens` in place and
+/// widens Float16 rows to fp32 as it gathers them, so fp16 and fp32 inputs holding the same
+/// values give the same centroids.
 template <TokenVectorStore Data, threads::ThreadPool Pool>
 RefinedCodebook refine_codebook(
     const Data& tokens,
@@ -973,7 +969,7 @@ RefinedCodebook refine_codebook(
     if (parameters.refine_epochs == 0) {
         throw ANNEXCEPTION("refine_codebook: refine_epochs must be positive, got 0");
     }
-    auto flat = detail::flatten_all_tokens(tokens, threadpool);
+    auto flat = detail::flat_token_view(tokens);
 
     svs::kmeans::EMeansParameters emeans_params;
     emeans_params.epochs = parameters.refine_epochs;
