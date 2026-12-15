@@ -247,10 +247,8 @@ class BatchIteratorBase {
 
     /// @brief Prepares the next batch of neighbors (up to ``batch_size``) from the index.
     /// Handles exceptions gracefully and ensures iterator state consistency.
-    void next(
-        size_t batch_size,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
-    ) {
+    void
+    next(size_t batch_size, const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{}) {
         if (derived().done()) {
             results_.clear();
             return;
@@ -294,7 +292,7 @@ class BatchIteratorBase {
                         RestartInitializer<I>{entry_points, restart_search_copy},
                         parent_->internal_search_builder(),
                         scratchspace_.prefetch_parameters,
-                        cancel
+                        EarlyStop{DefaultStop{}, cancel}
                     );
 
                     if constexpr (Index::needs_id_translation) {
@@ -308,9 +306,7 @@ class BatchIteratorBase {
                 scratchspace_.buffer,
                 scratchspace_.scratch,
                 lib::as_const_span(query_),
-                search_closure,
-                *parent_,
-                cancel
+                search_closure
             );
         });
 
