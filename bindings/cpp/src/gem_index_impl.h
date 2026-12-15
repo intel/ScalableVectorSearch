@@ -513,8 +513,10 @@ template <typename Precision> class GemIndexImpl {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
                 .count();
         };
-        // One line as each phase ends, so a monitor of a many-hour build sees which phase
-        // runs; the SVS_GEM_BUILD_PHASES summary is printed only when the build is done.
+        // quantize_timed (called before finish_build) already ran
+        // train/refine/assign/ground and returns their durations together, so these four
+        // lines print as one batch here, not as each phase ends; a monitor must not read
+        // "refine" here as a live phase.
         auto progress = [](const char* phase, double seconds, int64_t hwm_kib) {
             std::fprintf(
                 stderr,
