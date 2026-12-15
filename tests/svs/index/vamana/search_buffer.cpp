@@ -17,6 +17,7 @@
 // svs
 #include "svs/index/vamana/search_buffer.h"
 #include "svs/index/vamana/dynamic_search_buffer.h"
+#include "svs/index/vamana/greedy_search.h"
 
 // tests
 #include "tests/utils/generators.h"
@@ -954,4 +955,30 @@ CATCH_TEST_CASE("Fuzzing Mutable", "[core][search_buffer]") {
 
     CATCH_SECTION("Less") { run_test(std::less<>()); }
     CATCH_SECTION("Greater") { run_test(std::greater<>()); }
+}
+
+CATCH_TEST_CASE("Search Stop Predicates", "[core][search_buffer]") {
+    using svs::index::vamana::DefaultStop;
+    using svs::index::vamana::EarlyStop;
+
+    auto buffer = svs::index::vamana::MutableBuffer<uint32_t>{10};
+    for (uint32_t i = 0; i < 20; ++i) {
+        buffer.insert({i, svs::lib::narrow_cast<float>(i), true});
+    }
+    CATCH_REQUIRE(!DefaultStop{}(buffer));
+    CATCH_REQUIRE(!EarlyStop{DefaultStop{}, svs::lib::ReturnsFalseType{}}(buffer));
+
+    // The early predicate ends the search whatever the buffer holds.
+    bool stop_now = false;
+    const auto early = [&]() { return stop_now; };
+    CATCH_REQUIRE(!EarlyStop{DefaultStop{}, early}(buffer));
+    stop_now = true;
+    CATCH_REQUIRE(EarlyStop{DefaultStop{}, early}(buffer));
+    stop_now = false;
+
+    // The base predicate still ends the search.
+    while (!buffer.done()) {
+        buffer.next();
+    }
+    CATCH_REQUIRE(EarlyStop{DefaultStop{}, early}(buffer));
 }

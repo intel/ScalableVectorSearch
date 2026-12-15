@@ -22,6 +22,7 @@
 
 #include <svs/concepts/data.h>
 #include <svs/core/distance.h>
+#include <svs/core/filter.h>
 #include <svs/core/query_result.h>
 #include <svs/lib/misc.h>
 #include <svs/lib/neighbor.h>
@@ -75,6 +76,16 @@ inline bool hit_rate_sufficient(size_t total, size_t hits, float filter_rate) {
     return hit_rate >= filter_rate;
 }
 
+/// @brief The number of filter checks to observe before judging the filter hit rate.
+/// @param filter_rate The minimum required filter rate, greater than zero.
+/// @param goal The target number of hits to achieve - usually is K (from TopK).
+/// @param min_sample_size The minimum sample size to consider.
+/// @return The sample size.
+inline size_t hit_rate_sample_size(float filter_rate, size_t goal, size_t min_sample_size) {
+    assert(filter_rate > 0.0f);
+    return std::max({goal, min_sample_size, static_cast<size_t>(1.f / filter_rate)});
+}
+
 /// @brief Estimate the initial batch size for filtered search based on the actual filter
 /// rate by generating sample IDs and filtering them through the ID filter.
 /// @param id_filter The ID filter interface.
@@ -100,8 +111,7 @@ inline size_t estimate_initial_batch_size(
         return std::min(hint, limit);
     }
 
-    auto sample_size =
-        std::max({goal, min_sample_size, static_cast<size_t>(1.f / filter_rate)});
+    auto sample_size = hit_rate_sample_size(filter_rate, goal, min_sample_size);
     assert(sample_size > 0);
     size_t hits = 0;
     for (size_t i = 0; i < sample_size; ++i) {
@@ -155,17 +165,15 @@ inline void set_empty_result(svs::QueryResult<size_t>& result) {
 // Perform a filtered nearest-neighbor search. Results are written into `results`.
 // returns a vector containing the number of neighbors found for each query.
 //
-// A filter that reports no selectivity estimate (`filter_rate() <= 0`) is applied by the
-// index itself during graph traversal, unless a cancel interface is set. Otherwise the
-// search iterates over batches of candidates and keeps only those that pass the filter,
-// estimating the batch size adaptively from the observed hit rate and stopping a query
-// whose hit rate falls below the estimate.
+// The filter is applied by the index itself during graph traversal. If it reports a
+// selectivity estimate (`filter_rate() > 0`), the hit rate is checked on a sample of IDs
+// before the search and on the IDs the search asks the filter about during it.
 //
-// Once `cancel` returns true the search stops. Each row then holds the neighbors accepted
-// so far (the returned count), followed by padding; queries that never started have 0.
-// If `hit_rate_stopped` is not null it is set to true when any query stopped because the
-// observed filter hit rate fell below the filter's filter_rate (including the pre-search
-// sampling exit). It is only ever set, never cleared.
+// The search stops once `cancel` returns true or the hit rate falls below the estimate.
+// Each row then holds the neighbors found so far (the returned count), followed by
+// padding; queries that never started have 0. If `hit_rate_stopped` is not null it is set
+// to true when the hit rate ended the search (including the pre-search sampling exit,
+// which leaves every row empty). It is only ever set, never cleared.
 template <typename IndexType, typename ParamsType>
 std::vector<size_t> filtered_topk_search(
     IndexType& index,
@@ -189,115 +197,82 @@ std::vector<size_t> filtered_topk_search(
     std::vector<size_t> found_neighbors_per_query(queries.size(), 0);
 
     const auto filter_rate = id_filter->filter_rate();
-    // filtered_search() takes no cancel predicate, so a search with a cancel interface
-    // stays on the batch iterator, which polls it.
-    const bool has_cancel =
-        cancel.target<svs::lib::Returns<svs::lib::Const<false>>>() == nullptr;
-    if (filter_rate <= 0.0f && !has_cancel) {
-        // Without an estimate there is no hit rate to size batches from or to enforce.
-        index.filtered_search(results.view(), queries, params, std::cref(*id_filter));
-        for (size_t i = 0; i < results.n_queries(); ++i) {
-            // Callers consume each row's counted prefix, and a concurrent index can
-            // blank an entry in the middle of a row after the search, so move the
-            // neighbors found to the front.
-            size_t found = 0;
-            for (size_t j = 0; j < num_neighbors; ++j) {
-                const auto id = results.index(i, j);
-                if (id == invalid_id) {
-                    continue;
-                }
-                if (found != j) {
-                    results.index(i, found) = id;
-                    results.distance(i, found) = results.distance(i, j);
-                }
-                ++found;
+    if (filter_rate <= 0.0f) {
+        // Without an estimate there is no hit rate to enforce.
+        index.filtered_search(
+            results.view(), queries, params, cancel, std::cref(*id_filter)
+        );
+    } else {
+        const auto initial_batch_hint =
+            std::max(num_neighbors, params.buffer_config_.get_search_window_size());
+        auto initial_batch_size = estimate_initial_batch_size(
+            id_filter,
+            sample_generator,
+            MIN_SAMPLE_SIZE,
+            num_neighbors,
+            initial_batch_hint,
+            index.size()
+        );
+        if (initial_batch_size == 0) {
+            // A zero batch size means that the hit rate of the sampled IDs is below the
+            // estimate and we should not even start the search
+            if (hit_rate_stopped != nullptr) {
+                hit_rate_stopped->store(true, std::memory_order_relaxed);
             }
-            // The index pads with its own sentinel distance; keep the padding of both
-            // search paths identical.
-            pad_result(results, i, found);
-            found_neighbors_per_query[i] = found;
+            set_empty_result(results);
+            return found_neighbors_per_query;
         }
-        return found_neighbors_per_query;
-    }
 
-    // Batched search: we need to estimate the batch size based on the filter rate and
-    // the number of hits
-    const auto index_size = index.size();
-    const auto initial_batch_hint =
-        std::max(num_neighbors, params.buffer_config_.get_search_window_size());
-
-    auto initial_batch_size = estimate_initial_batch_size(
-        id_filter,
-        sample_generator,
-        MIN_SAMPLE_SIZE,
-        num_neighbors,
-        initial_batch_hint,
-        index_size
-    );
-    if (initial_batch_size == 0) {
-        // If the batch size is 0, it means that the filter rate is too low than
-        // expected and we should not even start the search
-        if (hit_rate_stopped != nullptr) {
-            hit_rate_stopped->store(true, std::memory_order_relaxed);
-        }
-        set_empty_result(results);
-        return found_neighbors_per_query;
-    }
-
-    auto search_closure = [&](const auto& range, uint64_t SVS_UNUSED(tid)) {
-        for (auto i : range) {
+        // Queries running side by side start with the same IDs around the entry points:
+        // judge only after each of them had the chance to bring a sample of its own.
+        const auto num_concurrent_queries =
+            std::max<size_t>(std::min(queries.size(), index.get_num_threads()), 1);
+        // The rate is that of all queries of this call together: accurate enough to
+        // detect an overestimated rate.
+        const auto hit_rate = svs::HitRateFilter{
+            *id_filter,
+            filter_rate,
+            num_concurrent_queries *
+                hit_rate_sample_size(filter_rate, num_neighbors, MIN_SAMPLE_SIZE)};
+        // Either the caller or the hit rate stops the search; the caller is told which.
+        const auto hit_rate_low = hit_rate.cancel();
+        const auto stop = [&]() {
             if (cancel()) {
-                // Not started: no hits, the row is all padding.
-                pad_result(results, i, 0);
+                return true;
+            }
+            if (hit_rate_low()) {
+                if (hit_rate_stopped != nullptr) {
+                    hit_rate_stopped->store(true, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            return false;
+        };
+        // A search that is cut short keeps the neighbors found so far.
+        index.filtered_search(results.view(), queries, params, stop, hit_rate.filter());
+    }
+
+    for (size_t i = 0; i < results.n_queries(); ++i) {
+        // Callers consume each row's counted prefix, and a concurrent index can
+        // blank an entry in the middle of a row after the search, so move the
+        // neighbors found to the front.
+        size_t found = 0;
+        for (size_t j = 0; j < num_neighbors; ++j) {
+            const auto id = results.index(i, j);
+            if (id == invalid_id) {
                 continue;
             }
-            auto query = queries.get_datum(i);
-            auto iterator = index.batch_iterator(query);
-            size_t found = 0;
-            size_t total_checked = 0;
-            auto batch_size = initial_batch_size;
-            do {
-                batch_size = estimate_batch_size(
-                    total_checked, found, num_neighbors, batch_size, index_size
-                );
-                iterator.next(batch_size, cancel);
-                // After a cancel, results() still holds the valid prefix of the batch
-                // with external IDs; keep what passes the filter and stop below.
-                total_checked += iterator.size();
-                for (auto& neighbor : iterator.results()) {
-                    if (id_filter->is_member(neighbor.id())) {
-                        results.set(neighbor, i, found);
-                        found++;
-                        if (found == num_neighbors) {
-                            break;
-                        }
-                    }
-                }
-                // On cancel or when the hit rate is too low, stop and keep the hits found.
-                if (found < num_neighbors) {
-                    if (cancel()) {
-                        break;
-                    }
-                    if (!hit_rate_sufficient(total_checked, found, filter_rate)) {
-                        if (hit_rate_stopped != nullptr) {
-                            hit_rate_stopped->store(true, std::memory_order_relaxed);
-                        }
-                        break;
-                    }
-                }
-            } while (found < num_neighbors && !iterator.done());
-
-            // Pad results if not enough neighbors found
-            pad_result(results, i, found);
-            found_neighbors_per_query[i] = found;
+            if (found != j) {
+                results.index(i, found) = id;
+                results.distance(i, found) = results.distance(i, j);
+            }
+            ++found;
         }
-    };
-
-    svs::threads::parallel_for(
-        index.get_threadpool_handle(),
-        svs::threads::StaticPartition{queries.size()},
-        search_closure
-    );
+        // The index pads with its own sentinel distance; keep the padding of all
+        // filtered searches identical.
+        pad_result(results, i, found);
+        found_neighbors_per_query[i] = found;
+    }
     return found_neighbors_per_query;
 }
 
