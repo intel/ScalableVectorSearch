@@ -967,7 +967,7 @@ class MutableVamanaIndex {
 
     /// @brief RAII reader lock guarding translator_ against erase/remap by
     /// consolidate/compact. Needed by external->internal lookups and traversals of the
-    /// translator; internal->external translation does not need it.
+    /// translator, and by batch internal->external translation.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_for_translation() const {
         return std::shared_lock<std::shared_mutex>(*translator_mutex_);
     }
@@ -1000,15 +1000,28 @@ class MutableVamanaIndex {
         }
     }
 
-    template <typename Builder>
+    // The search of a query ends when `done` is satisfied, or early when `early` asks for
+    // it: it then keeps the results it found, so a query starting after that has none.
+    // `completed` is cleared if it ended early.
+    template <
+        typename Builder,
+        typename Early = lib::ReturnsFalseType,
+        typename Done = DefaultStop>
     auto greedy_search_closure(
         const Builder& builder,
         GreedySearchPrefetchParameters prefetch_parameters,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        bool& completed,
+        const Early& early = Early{},
+        const Done& done = Done{}
     ) const {
         return [&,
                 prefetch_parameters,
                 builder](const auto& query, auto& accessor, auto& distance, auto& buffer) {
+            if (early()) {
+                buffer.clear();
+                completed = false;
+                return;
+            }
             const Idx seed = entry_point();
             if (seed == NO_ENTRY) {
                 buffer.clear();
@@ -1025,8 +1038,9 @@ class MutableVamanaIndex {
                 vamana::EntryPointInitializer<Idx>{std::span<const Idx>{&seed, 1}},
                 builder,
                 prefetch_parameters,
-                cancel
+                EarlyStop{done, early}
             );
+            completed &= done(buffer);
             // Take a pass over the search buffer to remove any deleted elements that
             // might remain.
             buffer.cleanup();
@@ -1035,39 +1049,44 @@ class MutableVamanaIndex {
 
     // The scratch buffer contains internal IDs. Consuming them after this call requires
     // external exclusion of compaction; use the result-view overload for external IDs.
-    template <typename Query>
-    void search(
-        const Query& query,
-        scratchspace_type& scratch,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <typename Query, typename Cancel = lib::ReturnsFalseType>
+    bool search(
+        const Query& query, scratchspace_type& scratch, const Cancel& cancel = Cancel{}
     ) const {
         // Hold compact_mutex_ shared so compact()'s shrink can't free segments
         // mid-traversal. add_points growth is lock-free (grow-stable storage).
         auto compact_lock = lock_storage_shared();
+        bool completed = true;
         extensions::single_search(
             data_,
             scratch.buffer,
             scratch.scratch,
             query,
             greedy_search_closure(
-                internal_search_builder(), scratch.prefetch_parameters, cancel
-            ),
-            *this,
-            cancel
+                internal_search_builder(), scratch.prefetch_parameters, completed, cancel
+            )
         );
+        return completed;
     }
 
     // On cancel, see ``VamanaIndex::search``. A search reaching fewer points than requested
     // pads its row the same way. Here a marker can also appear mid-row (an ID consolidated
     // concurrently translates to the marker ID).
-    template <typename I, data::ImmutableMemoryDataset Queries, typename Filter = AcceptAll>
-    void search(
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <
+        typename I,
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool search(
         QueryResultView<I> results,
         const Queries& queries,
         const search_parameters_type& sp,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>()),
+        const Cancel& cancel = Cancel{},
         const Filter& filter = AcceptAll{}
     ) {
+        std::atomic<bool> completed{true};
         // Internal IDs must retain their meaning until translation has completed.
         auto compact_lock = lock_storage_shared();
         {
@@ -1091,6 +1110,7 @@ class MutableVamanaIndex {
                     auto scratch =
                         extensions::per_thread_batch_search_setup(data_, distance_);
 
+                    bool thread_completed = true;
                     extensions::per_thread_batch_search(
                         data_,
                         buffer,
@@ -1099,13 +1119,15 @@ class MutableVamanaIndex {
                         results,
                         threads::UnitRange{is},
                         greedy_search_closure(
-                            internal_search_builder(filter), prefetch_parameters, cancel
-                        ),
-                        static_cast<extensions::supplement_index_t<
-                            MutableVamanaIndex,
-                            std::is_same_v<Filter, AcceptAll>>>(*this),
-                        cancel
+                            internal_search_builder(filter),
+                            prefetch_parameters,
+                            thread_completed,
+                            cancel
+                        )
                     );
+                    if (!thread_completed) {
+                        completed = false;
+                    }
                 }
             );
         }
@@ -1128,6 +1150,7 @@ class MutableVamanaIndex {
                 }
             }
         }
+        return completed;
     }
 
     ///
@@ -1329,7 +1352,7 @@ class MutableVamanaIndex {
         } catch (...) {
             // Release the reserved slots back to Empty.
             for (auto s : slots) {
-                // An Empty slot has an empty list. A grown slot holds garbage.
+                // A grown slot holds garbage.
                 graph_.clear_node(lib::narrow_cast<Idx>(s));
                 std::atomic_ref<SlotMetadata>(status_[s])
                     .store(SlotMetadata::Empty, std::memory_order_release);
@@ -1625,6 +1648,12 @@ class MutableVamanaIndex {
             }
         }
 
+        for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
+            if (status_[i] == SlotMetadata::Empty) {
+                graph_.clear_node(lib::narrow_cast<Idx>(i));
+            }
+        }
+
         compact_locked(listed);
     }
 
@@ -1655,6 +1684,10 @@ class MutableVamanaIndex {
         // Consolidate first, under the same exclusive lock. This folds any
         // outstanding soft-deletes (including the old anchor) into the graph.
         consolidate_locked(ids_deleted);
+        for (auto id : ids_empty) {
+            graph_.clear_node(id);
+        }
+
         compact_locked(ids_empty);
         // No Empty slots are left.
         first_empty_->store(status_.size(), std::memory_order_release);
@@ -1880,8 +1913,12 @@ class MutableVamanaIndex {
         // If this snapshot is NO_ENTRY, an overlapping election can only
         // publish a new Pending slot, which cannot belong to `deleted`.
         const Idx anchor = entry_point();
+        // A freed slot keeps a stale list: never repair it, and drop edges to it.
         auto should_remove = [&](size_t i) {
-            return i != anchor && deleted.contains(lib::narrow_cast<Idx>(i));
+            const auto state =
+                std::atomic_ref<SlotMetadata>(status_[i]).load(std::memory_order_acquire);
+            return state == SlotMetadata::Empty ||
+                   (i != anchor && deleted.contains(lib::narrow_cast<Idx>(i)));
         };
 
         // Perform graph consolidation over the in-neighbors of `deleted`, discovered via
@@ -1919,9 +1956,7 @@ class MutableVamanaIndex {
             size_t min_freed = std::numeric_limits<size_t>::max();
             for (auto i : deleted) {
                 if (i != anchor && status_[i] == SlotMetadata::Deleted) {
-                    // An Empty slot has an empty list. Clear it first: once the slot
-                    // is Empty, an add may reuse it.
-                    graph_.clear_node(i);
+                    // Keep the list for concurrent walks; compaction or reuse clears it.
                     std::atomic_ref<SlotMetadata>(status_[i])
                         .store(SlotMetadata::Empty, std::memory_order_release);
                     min_freed = std::min(min_freed, static_cast<size_t>(i));
