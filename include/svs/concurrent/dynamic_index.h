@@ -111,7 +111,9 @@ enum class SlotMetadata : uint8_t {
     Valid = 0x01,
     Deleted = 0x02,
     // Reserved by an in-flight add_points
-    Pending = 0x04,
+    Pending = 0x03,
+    // A repair has claimed the slot and is removing its incoming edges.
+    Consolidating = 0x04,
 };
 
 template <SlotMetadata Metadata> inline constexpr std::string_view name();
@@ -127,6 +129,9 @@ template <> inline constexpr std::string_view name<SlotMetadata::Deleted>() {
 template <> inline constexpr std::string_view name<SlotMetadata::Pending>() {
     return "Pending";
 }
+template <> inline constexpr std::string_view name<SlotMetadata::Consolidating>() {
+    return "Consolidating";
+}
 
 // clang-format off
 inline constexpr std::string_view name(SlotMetadata metadata) {
@@ -136,6 +141,7 @@ inline constexpr std::string_view name(SlotMetadata metadata) {
         SVS_SWITCH_RETURN(SlotMetadata::Valid)
         SVS_SWITCH_RETURN(SlotMetadata::Deleted)
         SVS_SWITCH_RETURN(SlotMetadata::Pending)
+        SVS_SWITCH_RETURN(SlotMetadata::Consolidating)
     }
     #undef SVS_SWITCH_RETURN
     throw ANNEXCEPTION("Unreachable!");
@@ -459,7 +465,7 @@ class MutableVamanaIndex {
     /// Preconditions
     ///
     /// * data.size() == graph.n_nodes() == status.size().
-    /// * ``status`` contains no ``Pending`` slots.
+    /// * ``status`` contains no ``Pending`` or ``Consolidating`` slots.
     /// * ``translator`` maps every ``Valid`` slot and no ``Empty`` slot of ``status``.
     template <threads::ThreadPool Pool>
     MutableVamanaIndex(
@@ -518,6 +524,11 @@ class MutableVamanaIndex {
                     // not leak into the reverse-edge index.
                     graph_.clear_node(lib::narrow_cast<Idx>(i));
                     break;
+                }
+                case SlotMetadata::Consolidating: {
+                    throw ANNEXCEPTION(
+                        "Cannot assemble an index with consolidating slot {}", i
+                    );
                 }
                 case SlotMetadata::Pending: {
                     throw ANNEXCEPTION("Cannot assemble an index with pending slot {}", i);
@@ -1048,8 +1059,7 @@ class MutableVamanaIndex {
     ///// Mutable Interface
 
   private:
-    // Whether `id` may get a new edge. A Deleted or Empty slot may not: a consolidation
-    // may already have collected its in-neighbors.
+    // Whether an insertion may link to `id`.
     auto linkable(Idx anchor) {
         return [this, anchor](Idx id) {
             if (id == anchor) {
@@ -1201,13 +1211,9 @@ class MutableVamanaIndex {
         // maps to a live slot.
         try {
             std::lock_guard lock{*translator_mutex_};
-            translator_
-                .replace_stale_and_insert(external_ids, slots, [this](auto internal) {
-                    return std::atomic_ref<SlotMetadata>(
-                               const_cast<SlotMetadata&>(status_[internal])
-                           )
-                               .load(std::memory_order_acquire) == SlotMetadata::Deleted;
-                });
+            translator_.replace_stale_and_insert(
+                external_ids, slots, [this](auto internal) { return is_deleted(internal); }
+            );
         } catch (...) {
             // Release the reserved slots back to Empty.
             for (auto s : slots) {
@@ -1393,8 +1399,9 @@ class MutableVamanaIndex {
         // add) and Empty are NOT deleted: consolidate must not prune them out
         // of other nodes' adjacency lists, and search already filters
         // non-Valid slots via ValidBuilder.
-        return std::atomic_ref<SlotMetadata>(const_cast<SlotMetadata&>(status_[i]))
-                   .load(std::memory_order_acquire) == SlotMetadata::Deleted;
+        auto state = std::atomic_ref<SlotMetadata>(const_cast<SlotMetadata&>(status_[i]))
+                         .load(std::memory_order_acquire);
+        return state == SlotMetadata::Deleted || state == SlotMetadata::Consolidating;
     }
 
     Idx entry_point() const {
@@ -1764,18 +1771,43 @@ class MutableVamanaIndex {
     // Body of consolidate()/consolidate(ids) with no compact_mutex_ locking. The caller
     // holds compact_mutex_. `deleted` holds the internal slots to prune out of the graph
     // and reclaim; those slots must currently be SlotMetadata::Deleted. Consolidation and
-    // cleanup both range over exactly `deleted`, so both are O(|deleted|), not O(N).
-    void consolidate_locked(const tsl::robin_set<Idx>& deleted) {
+    // cleanup only process the slots claimed by this call and the retained anchor.
+    size_t consolidate_locked(const tsl::robin_set<Idx>& deleted) {
         // Online operations never hand off or reclaim the routing anchor.
         // If this snapshot is NO_ENTRY, an overlapping election can only
         // publish a new Pending slot, which cannot belong to `deleted`.
         const Idx anchor = entry_point();
+        std::vector<Idx> claimed;
+        claimed.reserve(deleted.size());
+        auto rollback = lib::make_dismissable_scope_guard([&]() noexcept {
+            for (auto i : claimed) {
+                if (i != anchor) {
+                    std::atomic_ref<SlotMetadata>(status_[i])
+                        .store(SlotMetadata::Deleted, std::memory_order_release);
+                }
+            }
+        });
+        for (auto i : deleted) {
+            // Finish any repair of this row before other repairs walk through it.
+            auto node_lock = graph_.lock_node(i);
+            auto state = std::atomic_ref<SlotMetadata>(status_[i]);
+            if (state.load(std::memory_order_acquire) != SlotMetadata::Deleted) {
+                continue;
+            }
+            if (i != anchor) {
+                state.store(SlotMetadata::Consolidating, std::memory_order_release);
+            }
+            claimed.push_back(i);
+        }
+        if (claimed.empty()) {
+            return 0;
+        }
+
         // A freed slot keeps a stale list: never repair it, and drop edges to it.
         auto should_remove = [&](size_t i) {
             const auto state =
                 std::atomic_ref<SlotMetadata>(status_[i]).load(std::memory_order_acquire);
-            return state == SlotMetadata::Empty ||
-                   (i != anchor && deleted.contains(lib::narrow_cast<Idx>(i)));
+            return state == SlotMetadata::Empty || state == SlotMetadata::Consolidating;
         };
 
         // Perform graph consolidation over the in-neighbors of `deleted`, discovered via
@@ -1788,9 +1820,9 @@ class MutableVamanaIndex {
             max_candidates_,
             alpha_,
             distance_,
-            deleted,
+            claimed,
             should_remove,
-            linkable(anchor)
+            [&](Idx i) { return !should_remove(i); }
         );
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).
@@ -1800,8 +1832,8 @@ class MutableVamanaIndex {
             // Skip entries already absent — add_points with replace_stale_and_insert
             // may have reassigned the external ID and erased the stale reverse entry.
             std::vector<size_t> deleted_internal_ids;
-            for (auto i : deleted) {
-                if (status_[i] == SlotMetadata::Deleted && translator_.has_internal(i)) {
+            for (auto i : claimed) {
+                if (translator_.has_internal(i)) {
                     deleted_internal_ids.push_back(i);
                 }
             }
@@ -1811,8 +1843,8 @@ class MutableVamanaIndex {
             // The anchor's external mapping is removed above like any deletion,
             // but its data/edges remain routing-only until exclusive compaction.
             size_t min_freed = std::numeric_limits<size_t>::max();
-            for (auto i : deleted) {
-                if (i != anchor && status_[i] == SlotMetadata::Deleted) {
+            for (auto i : claimed) {
+                if (i != anchor) {
                     // Keep the list for concurrent walks; compaction or reuse clears it.
                     std::atomic_ref<SlotMetadata>(status_[i])
                         .store(SlotMetadata::Empty, std::memory_order_release);
@@ -1823,6 +1855,8 @@ class MutableVamanaIndex {
                 detail::atomic_min(*first_reusable_, min_freed);
             }
         }
+        rollback.dismiss();
+        return claimed.size();
     }
 
     ///
@@ -1858,11 +1892,7 @@ class MutableVamanaIndex {
             }
         }
 
-        if (targets.empty()) {
-            return 0;
-        }
-        consolidate_locked(targets);
-        return targets.size();
+        return consolidate_locked(targets);
     }
 
     ///
@@ -1897,11 +1927,7 @@ class MutableVamanaIndex {
             }
         }
 
-        if (targets.empty()) {
-            return 0;
-        }
-        consolidate_locked(targets);
-        return targets.size();
+        return consolidate_locked(targets);
     }
 
     ///// Saving
@@ -2120,6 +2146,7 @@ class MutableVamanaIndex {
                 case SlotMetadata::Valid: {
                     return true;
                 }
+                case SlotMetadata::Consolidating:
                 case SlotMetadata::Deleted: {
                     return allow_deleted || i == anchor;
                 }

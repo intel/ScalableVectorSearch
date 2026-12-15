@@ -57,6 +57,8 @@ RegularSlot to_regular_slot(cc::SlotMetadata s) {
             return RegularSlot::Valid;
         case cc::SlotMetadata::Deleted:
             return RegularSlot::Deleted;
+        case cc::SlotMetadata::Consolidating:
+            throw ANNEXCEPTION("Cannot convert an index with in-flight consolidation");
         case cc::SlotMetadata::Pending:
             break;
     }

@@ -161,7 +161,7 @@ class GraphConsolidator {
                         }
                         const auto& others = graph_.get_node(node);
                         // A new neighbor must be eligible: another consolidation may
-                        // already have collected the in-neighbors of a Deleted one.
+                        // already have collected the in-neighbors of a claimed one.
                         for (auto other : others) {
                             if (eligible(other)) {
                                 all_candidates.insert(other);
@@ -204,7 +204,7 @@ class GraphConsolidator {
         for (auto dst : all_candidates) {
             if (is_deleted(dst)) {
                 // The walk cannot collect a candidate that fails both predicates.
-                // If it was reclaimed since collection, retry through its retained list.
+                // If it became ineligible, retry through its retained list.
                 if (!eligible(dst)) {
                     return false;
                 }
@@ -238,12 +238,12 @@ class GraphConsolidator {
         for (auto i : local_ids) {
             I src = global_ids[i];
 
+            // The source may have been claimed since the work set was gathered.
+            auto node_lock = graph_.lock_node(src);
             if (is_deleted(src)) {
                 continue;
             }
 
-            // Protect the complete read/prune/write, not just the final stores.
-            auto node_lock = graph_.lock_node(src);
             const auto& neighbors = graph_.get_node(src);
             if (std::none_of(neighbors.begin(), neighbors.end(), is_deleted)) {
                 continue;
@@ -314,7 +314,6 @@ class GraphConsolidator {
                 }
             }
             reverse_edges->collect(lib::narrow_cast<I>(d), work, is_deleted);
-            reverse_edges->reset_node(lib::narrow_cast<I>(d));
         }
         return std::vector<I>(work.begin(), work.end());
     }
@@ -369,6 +368,12 @@ class GraphConsolidator {
         auto work_ids = gather_work_set(deleted_ids, is_deleted);
         assert(int(work_ids.size()) > -1);
         run_driver(work_ids, is_deleted, eligible);
+        // A failed repair needs its incoming edges for retry.
+        for (auto d : deleted_ids) {
+            if (is_deleted(d)) {
+                graph_.reverse_edges()->reset_node(lib::narrow_cast<I>(d));
+            }
+        }
     }
 
     ///
