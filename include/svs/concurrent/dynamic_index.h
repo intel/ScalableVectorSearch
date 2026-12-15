@@ -181,6 +181,60 @@ class ValidBuilder {
     const lib::SegmentedVector<SlotMetadata>& status_;
 };
 
+// The index whose user filter runs on this thread, so re-entering it fails fast.
+inline thread_local const void* filtering_index = nullptr;
+
+struct FilterScope {
+    explicit FilterScope(const void* index)
+        : previous_{filtering_index} {
+        filtering_index = index;
+    }
+    ~FilterScope() { filtering_index = previous_; }
+    const void* previous_;
+};
+
+inline void check_not_in_filter(const void* index) {
+    if (filtering_index == index) {
+        throw ANNEXCEPTION("filter must not call into the same index");
+    }
+}
+
+// Separate template so the regular search compiles without any filter check.
+template <typename Filter> class FilteredValidBuilder {
+  public:
+    FilteredValidBuilder(
+        const lib::SegmentedVector<SlotMetadata>& status,
+        const ConcurrentIDTranslator& translator,
+        const Filter& filter,
+        const void* owner
+    )
+        : status_{status}
+        , translator_{translator}
+        , filter_{filter}
+        , owner_{owner} {}
+
+    template <typename I>
+    PredicatedSearchNeighbor<I> operator()(I i, float distance) const {
+        bool valid =
+            std::atomic_ref<SlotMetadata>(const_cast<SlotMetadata&>(getindex(status_, i)))
+                .load(std::memory_order_acquire) == SlotMetadata::Valid;
+        if (valid) {
+            // No lock: ConcurrentIDTranslator reads internal->external against one writer.
+            const size_t external = translator_.get_external_or(i, no_external_id);
+            // An erased slot has no external id and fails.
+            FilterScope scope{owner_};
+            valid = external != no_external_id && filter_(external);
+        }
+        return PredicatedSearchNeighbor<I>(i, distance, valid);
+    }
+
+  private:
+    const lib::SegmentedVector<SlotMetadata>& status_;
+    const ConcurrentIDTranslator& translator_;
+    const Filter& filter_;
+    const void* owner_;
+};
+
 template <graphs::MemoryGraph Graph, typename Data, typename Dist>
 class MutableVamanaIndex {
     friend class MultiMutableVamanaIndex<Graph, Data, Dist>;
@@ -245,8 +299,9 @@ class MutableVamanaIndex {
     // Wrapped in unique_ptr because std::atomic is not movable.
     std::unique_ptr<std::atomic<size_t>> num_valid_{
         std::make_unique<std::atomic<size_t>>(0)};
-    // Protects translator access: exclusive for writes (add/consolidate/compact),
-    // shared for reads (delete/search). Wrapped in unique_ptr for movability.
+    // Protects translator access: exclusive for writes (add/consolidate/compact), shared
+    // for external->internal reads and traversals. Internal->external reads take no lock.
+    // Wrapped in unique_ptr for movability.
     std::unique_ptr<std::shared_mutex> translator_mutex_{
         std::make_unique<std::shared_mutex>()};
     // Initialized single-vector insertions that may not yet have an incoming edge.
@@ -665,11 +720,12 @@ class MutableVamanaIndex {
     // Locking accessors (`foo`) acquire the shared lock; `unsafe_foo` accessors require
     // the caller to hold `lock_for_translation()`. Use the latter for batches or when
     // already holding the lock: `std::shared_mutex` is non-recursive, so reacquiring it
-    // can deadlock. Internal-to-external reads follow the same locking scheme.
+    // can deadlock.
     //
-    // TODO: `ConcurrentIDTranslator` would allow internal->external reads without the
-    // lock, but the accessors below do not rely on that. Consider using it to avoid
-    // unnecessary locks.
+    // A single internal-to-external read takes no lock: `ConcurrentIDTranslator` allows it
+    // against one writer, and every writer holds the exclusive lock. A batch that must not
+    // give one label to two entries (a result row) still holds the shared lock: a remap
+    // between two unlocked reads can move a label from one entry to the other.
 
     ///
     /// @brief Get the internal ID mapped to be `e`.
@@ -731,15 +787,13 @@ class MutableVamanaIndex {
     /// @param i The internal ID to translate to an external ID.
     ///
     /// Returns `no_external_id` if `i` has no mapping (a concurrent consolidation erased
-    /// it).
+    /// it). Takes no lock: a concurrent writer's update of `i` is seen either before or
+    /// after.
     ///
-    size_t translate_internal_id(Idx i) const {
-        std::shared_lock lock{*translator_mutex_};
-        return unsafe_translate_internal_id(i);
-    }
+    size_t translate_internal_id(Idx i) const { return unsafe_translate_internal_id(i); }
 
     /// @copydoc translate_internal_id
-    /// Requires the caller to hold `lock_for_translation()`.
+    /// Same as `translate_internal_id`, kept for callers holding `lock_for_translation()`.
     size_t unsafe_translate_internal_id(Idx i) const {
         // Not `i` itself: an internal ID is no label, and a caller would report it as one.
         return translator_.get_external_or(i, no_external_id);
@@ -787,7 +841,9 @@ class MutableVamanaIndex {
     ///
     /// @brief Translate in-place a collection of internal IDs to external IDs.
     ///
-    /// @param ids The ``DenseArray`` of internal IDs to modify.
+    /// @param ids The internal IDs to modify.
+    ///
+    /// @returns The number of entries left without a translation.
     ///
     /// Modifies each entry in `ids` in place, assumes that entry is an internal ID and
     /// remaps it to its external ID.
@@ -800,30 +856,34 @@ class MutableVamanaIndex {
     /// (1) This is definitely not safe to call multiple times on the same array for obvious
     ///     reasons.
     ///
-    /// (2) An entry without a translation becomes `no_external_id`; callers skip it.
+    /// (2) An entry without a translation becomes `no_external_id`; callers skip it. An
+    ///     entry that is `no_external_id` already is left as it is and not counted.
     ///
     /// (3) Exclude compaction from the production of these internal IDs through this call.
     ///
-    template <class Dims, class Base>
-        requires(std::tuple_size_v<Dims> == 2)
-    void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
+    size_t translate_to_external(std::span<size_t> ids) {
+        // One translator state for all rows, so that no row gets the same label twice.
         std::shared_lock lock{*translator_mutex_};
+        std::atomic<size_t> untranslated{0};
         threads::parallel_for(
             threadpool_,
-            threads::StaticPartition{getsize<0>(ids)},
+            threads::StaticPartition{ids.size()},
             [&](const auto is, uint64_t /*tid*/) {
+                size_t count = 0;
                 for (auto i : is) {
-                    for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker padding a short row.
-                        if (ids.at(i, j) == no_external_id) {
-                            continue;
-                        }
-                        auto internal = lib::narrow_cast<Idx>(ids.at(i, j));
-                        ids.at(i, j) = unsafe_translate_internal_id(internal);
+                    // Skip the invalid-neighbor marker padding a short row.
+                    if (ids[i] == no_external_id) {
+                        continue;
+                    }
+                    ids[i] = unsafe_translate_internal_id(lib::narrow_cast<Idx>(ids[i]));
+                    if (ids[i] == no_external_id) {
+                        ++count;
                     }
                 }
+                untranslated.fetch_add(count, std::memory_order_relaxed);
             }
         );
+        return untranslated.load(std::memory_order_relaxed);
     }
 
     ///
@@ -889,7 +949,14 @@ class MutableVamanaIndex {
 
     // Return a `greedy_search` compatible builder for this index.
     // This is an internal method, mostly used to help implement the batch iterator.
-    ValidBuilder internal_search_builder() const { return ValidBuilder{status_}; }
+    ValidBuilder internal_search_builder(const AcceptAll& SVS_UNUSED(filter) = {}) const {
+        return ValidBuilder{status_};
+    }
+
+    template <typename Filter>
+    FilteredValidBuilder<Filter> internal_search_builder(const Filter& filter) const {
+        return FilteredValidBuilder<Filter>{status_, translator_, filter, this};
+    }
 
     /// @brief Shared lock taken first by every writer; waits behind a pending save().
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_save_shared() const {
@@ -904,24 +971,68 @@ class MutableVamanaIndex {
     /// Hold this through internal-to-external ID translation. Acquire the translation
     /// lock inside this guard, preserving the compact -> translator lock order.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_storage_shared() const {
+        check_not_in_filter(this);
         std::shared_lock gatekeeper_lock{*compact_gatekeeper_};
         return std::shared_lock<std::shared_mutex>(*compact_mutex_);
     }
 
     /// @brief RAII reader lock guarding translator_ against erase/remap by
-    /// consolidate/compact. Used by BatchIterator::next() to protect
-    /// internal->external ID translation.
+    /// consolidate/compact. Needed by external->internal lookups and traversals of the
+    /// translator, and by batch internal->external translation.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_for_translation() const {
         return std::shared_lock<std::shared_mutex>(*translator_mutex_);
     }
 
+    // A concurrent remap may have changed what the filter says about a result: ask again,
+    // set the IDs it now rejects to `no_external_id` and return how many there were.
+    // Outside of the translation lock, so that a slow filter cannot stall writers.
+    template <typename Filter>
+    size_t reject_filtered(std::span<size_t> ids, const Filter& filter) {
+        if constexpr (std::is_same_v<Filter, AcceptAll>) {
+            return 0;
+        } else {
+            std::atomic<size_t> rejected{0};
+            threads::parallel_for(
+                threadpool_,
+                threads::StaticPartition{ids.size()},
+                [&](const auto is, uint64_t SVS_UNUSED(tid)) {
+                    FilterScope scope{this};
+                    size_t count = 0;
+                    for (auto i : is) {
+                        if (ids[i] != no_external_id && !filter(ids[i])) {
+                            ids[i] = no_external_id;
+                            ++count;
+                        }
+                    }
+                    rejected.fetch_add(count, std::memory_order_relaxed);
+                }
+            );
+            return rejected.load(std::memory_order_relaxed);
+        }
+    }
+
+    // The search of a query ends when `done` is satisfied, or early when `early` asks for
+    // it: it then keeps the results it found, so a query starting after that has none.
+    // `completed` is cleared if it ended early.
+    template <
+        typename Builder,
+        typename Early = lib::ReturnsFalseType,
+        typename Done = DefaultStop>
     auto greedy_search_closure(
+        const Builder& builder,
         GreedySearchPrefetchParameters prefetch_parameters,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        bool& completed,
+        const Early& early = Early{},
+        const Done& done = Done{}
     ) const {
-        return [&, prefetch_parameters](
-                   const auto& query, auto& accessor, auto& distance, auto& buffer
-               ) {
+        return [&,
+                prefetch_parameters,
+                builder](const auto& query, auto& accessor, auto& distance, auto& buffer) {
+            if (early()) {
+                buffer.clear();
+                completed = false;
+                return;
+            }
             const Idx seed = entry_point();
             if (seed == NO_ENTRY) {
                 buffer.clear();
@@ -936,10 +1047,11 @@ class MutableVamanaIndex {
                 distance,
                 buffer,
                 vamana::EntryPointInitializer<Idx>{std::span<const Idx>{&seed, 1}},
-                internal_search_builder(),
+                builder,
                 prefetch_parameters,
-                cancel
+                EarlyStop{done, early}
             );
+            completed &= done(buffer);
             // Take a pass over the search buffer to remove any deleted elements that
             // might remain.
             buffer.cleanup();
@@ -948,36 +1060,44 @@ class MutableVamanaIndex {
 
     // The scratch buffer contains internal IDs. Consuming them after this call requires
     // external exclusion of compaction; use the result-view overload for external IDs.
-    template <typename Query>
-    void search(
-        const Query& query,
-        scratchspace_type& scratch,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <typename Query, typename Cancel = lib::ReturnsFalseType>
+    bool search(
+        const Query& query, scratchspace_type& scratch, const Cancel& cancel = Cancel{}
     ) const {
         // Hold compact_mutex_ shared so compact()'s shrink can't free segments
         // mid-traversal. add_points growth is lock-free (grow-stable storage).
         auto compact_lock = lock_storage_shared();
+        bool completed = true;
         extensions::single_search(
             data_,
             scratch.buffer,
             scratch.scratch,
             query,
-            greedy_search_closure(scratch.prefetch_parameters, cancel),
-            *this,
-            cancel
+            greedy_search_closure(
+                internal_search_builder(), scratch.prefetch_parameters, completed, cancel
+            )
         );
+        return completed;
     }
 
     // On cancel, see ``VamanaIndex::search``. A search reaching fewer points than requested
     // pads its row the same way. Here a marker can also appear mid-row (an ID consolidated
     // concurrently translates to the marker ID).
-    template <typename I, data::ImmutableMemoryDataset Queries>
-    void search(
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <
+        typename I,
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool search(
         QueryResultView<I> results,
         const Queries& queries,
         const search_parameters_type& sp,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
     ) {
+        std::atomic<bool> completed{true};
         // Internal IDs must retain their meaning until translation has completed.
         auto compact_lock = lock_storage_shared();
         {
@@ -1001,6 +1121,7 @@ class MutableVamanaIndex {
                     auto scratch =
                         extensions::per_thread_batch_search_setup(data_, distance_);
 
+                    bool thread_completed = true;
                     extensions::per_thread_batch_search(
                         data_,
                         buffer,
@@ -1008,10 +1129,16 @@ class MutableVamanaIndex {
                         queries,
                         results,
                         threads::UnitRange{is},
-                        greedy_search_closure(prefetch_parameters, cancel),
-                        *this,
-                        cancel
+                        greedy_search_closure(
+                            internal_search_builder(filter),
+                            prefetch_parameters,
+                            thread_completed,
+                            cancel
+                        )
                     );
+                    if (!thread_completed) {
+                        completed = false;
+                    }
                 }
             );
         }
@@ -1020,7 +1147,21 @@ class MutableVamanaIndex {
         // Perform one more pass to convert these to external ids.
         // This also runs when the search was cancelled so that the partial results are
         // external; slots holding the invalid-neighbor marker are left untouched.
-        translate_to_external(results.indices());
+        auto ids = std::span<size_t>{results.indices().begin(), results.indices().size()};
+        size_t dropped = translate_to_external(ids);
+        dropped += reject_filtered(ids, filter);
+        if (dropped != 0) {
+            // A dropped neighbor must read as the invalid-neighbor marker padding a row.
+            constexpr auto sentinel_distance =
+                type_traits::sentinel_v<Neighbor<I>, distance::compare_t<Dist>>.distance();
+            auto* distances = results.distances().begin();
+            for (size_t i = 0, imax = ids.size(); i < imax; ++i) {
+                if (ids[i] == no_external_id) {
+                    distances[i] = sentinel_distance;
+                }
+            }
+        }
+        return completed;
     }
 
     ///
@@ -1047,7 +1188,7 @@ class MutableVamanaIndex {
 
         // After the search procedure, the indices in `results` are internal.
         // Perform one more pass to convert these to external ids.
-        translate_to_external(result.indices());
+        translate_to_external({result.indices().begin(), result.indices().size()});
     }
 
     ///
@@ -1465,6 +1606,7 @@ class MutableVamanaIndex {
     ///     `delete_entries()` can report them.
     ///
     template <std::ranges::input_range Ids> void compact(Ids&& ids) {
+        check_not_in_filter(this);
         auto save_lock = lock_save_shared();
         std::lock_guard gatekeeper_lock{*compact_gatekeeper_};
         std::lock_guard compact_lock{*compact_mutex_};
@@ -1528,6 +1670,7 @@ class MutableVamanaIndex {
     /// @param batch_size Not used. Kept so that existing calls still compile.
     ///
     void compact([[maybe_unused]] Idx batch_size = 1'000) {
+        check_not_in_filter(this);
         auto save_lock = lock_save_shared();
         std::lock_guard gatekeeper_lock{*compact_gatekeeper_};
         std::lock_guard compact_lock{*compact_mutex_};

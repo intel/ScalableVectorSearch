@@ -35,6 +35,7 @@
 
 // stdlib
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -108,6 +109,15 @@ class VamanaInterface {
     // through the wrong slot with no link-time diagnostic.
     virtual svs::index::vamana::MemoryBreakdown get_memory_breakdown() const = 0;
     virtual svs::index::vamana::VamanaIndexParameters parameters() const = 0;
+
+    // Filtered search; keep last (ABI).
+    virtual bool filtered_search(
+        svs::QueryResultView<size_t> results,
+        AnonymousArray<2> queries,
+        const index::vamana::VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) = 0;
 };
 
 template <lib::TypeList QueryTypes, typename Impl, typename IFace = VamanaInterface>
@@ -282,6 +292,20 @@ class VamanaImpl : public manager::ManagerImpl<QueryTypes, Impl, IFace> {
 
     svs::index::vamana::VamanaIndexParameters parameters() const override {
         return impl().parameters();
+    }
+
+    bool filtered_search(
+        svs::QueryResultView<size_t> results,
+        AnonymousArray<2> queries,
+        const index::vamana::VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) override {
+        bool completed = true;
+        this->dispatch_queries(queries, [&](const auto& view) {
+            completed = impl().search(results, view, search_parameters, cancel, filter);
+        });
+        return completed;
     }
 };
 
@@ -783,6 +807,28 @@ class Vamana : public manager::IndexManager<VamanaInterface> {
 
     svs::index::vamana::VamanaIndexParameters parameters() const {
         return impl_->parameters();
+    }
+
+    /// @brief Filtered search: only ids for which ``filter(id)`` is true are returned.
+    /// Rows with fewer passing entries than requested are padded with id ``size_t(-1)``.
+    /// ``filter`` must be thread-safe and must not call into the same index.
+    ///
+    /// @param cancel Predicate invoked before each query and before each graph hop of a
+    ///     query. Returning ``true`` ends the search of that query early, keeping the
+    ///     results found so far. It must be thread-safe.
+    ///
+    /// @returns ``false`` if the search of any query ended early and ``true`` otherwise.
+    template <typename QueryType>
+    bool filtered_search(
+        QueryResultView<size_t> results,
+        data::ConstSimpleDataView<QueryType> queries,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) {
+        return impl_->filtered_search(
+            results, AnonymousArray<2>(queries), search_parameters, cancel, filter
+        );
     }
 
   private:
