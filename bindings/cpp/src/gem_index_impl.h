@@ -513,6 +513,18 @@ template <typename Precision> class GemIndexImpl {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
                 .count();
         };
+        // One line as each phase ends, so a monitor of a many-hour build sees which phase
+        // runs; the SVS_GEM_BUILD_PHASES summary is printed only when the build is done.
+        auto progress = [](const char* phase, double seconds, int64_t hwm_kib) {
+            std::fprintf(
+                stderr,
+                "SVS_GEM_BUILD_PROGRESS phase=%s s=%.3f hwm_kib=%lld\n",
+                phase,
+                seconds,
+                static_cast<long long>(hwm_kib)
+            );
+            std::fflush(stderr);
+        };
         size_t total_tokens = static_cast<size_t>(offsets64.back());
 
         double train_s =
@@ -522,6 +534,10 @@ template <typename Precision> class GemIndexImpl {
         double ground_s = quantize_timings.ground_table + quantize_timings.coarse;
         num_centroids_ = quantized.K;
         fine_centroids_ = quantized.fine_centroids;
+        progress("train", train_s, quantize_timings.train_hwm_kib);
+        progress("refine", refine_s, quantize_timings.refine_hwm_kib);
+        progress("assign", assign_s, quantize_timings.assign_hwm_kib);
+        progress("ground", ground_s, quantize_timings.ground_hwm_kib);
 
         auto entry_start = std::chrono::steady_clock::now();
         uint32_t entry_point = svs::lib::narrow_cast<uint32_t>(
@@ -531,6 +547,7 @@ template <typename Precision> class GemIndexImpl {
         );
         double entry_s = elapsed_s(entry_start);
         int64_t entry_hwm_kib = svs::lib::peak_rss_kib();
+        progress("entry", entry_s, entry_hwm_kib);
 
         auto router_start = std::chrono::steady_clock::now();
         if (build_params.build_router) {
@@ -545,6 +562,7 @@ template <typename Precision> class GemIndexImpl {
         }
         double router_s = elapsed_s(router_start);
         int64_t router_hwm_kib = svs::lib::peak_rss_kib();
+        progress("router", router_s, router_hwm_kib);
 
         auto start = build_params.start == GemTransportStart::NorthWest
                          ? svs::distance::TransportStart::NorthWest
@@ -585,6 +603,7 @@ template <typename Precision> class GemIndexImpl {
         );
         double graph_s = elapsed_s(graph_start);
         int64_t graph_hwm_kib = svs::lib::peak_rss_kib();
+        progress("graph", graph_s, graph_hwm_kib);
 
 #ifdef SVS_GEM_QEMD_COUNT
         // Item 3 step 1 measurement build only; never compiled into a runtime a build
@@ -670,6 +689,7 @@ template <typename Precision> class GemIndexImpl {
         }
         double tokens_s = elapsed_s(tokens_start);
         int64_t tokens_hwm_kib = svs::lib::peak_rss_kib();
+        progress("tokens", tokens_s, tokens_hwm_kib);
 
         auto assemble_start = std::chrono::steady_clock::now();
         // The K*K centroid_table (build-only) is dropped here: `quantized` and
