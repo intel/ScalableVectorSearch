@@ -20,6 +20,7 @@
 #include "svs/concurrent/dynamic_index.h"
 #include "svs/concurrent/graph.h"
 #include "svs/concurrent/iterator.h"
+#include "svs/lib/stream.h"
 
 #include "svs/orchestrators/dynamic_vamana.h"
 
@@ -197,6 +198,9 @@ class ConcurrentDynamicVamana : public DynamicVamana {
             "The concurrent index requires a dataset with a SegmentedBlocked allocator."
         );
         auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
+        // The format probe reads the stream before the native loader can
+        // enable exceptions. Preserve bad_alloc from the very first read.
+        auto throwing = lib::ThrowingStreamScope{stream};
         auto deserializer = svs::lib::detail::Deserializer::build(stream);
         if (deserializer.is_native()) {
             auto make = [&](auto distance_function) {

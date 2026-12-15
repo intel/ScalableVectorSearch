@@ -675,7 +675,7 @@ class VamanaBuilder {
     [[no_unique_address]] Eligible eligible_;
     /// Optional initialized candidates; the caller owns the span through construct().
     std::span<const Idx> additional_candidates_;
-    /// Candidates it accepts go first in every prune; see `sort_settled_first`.
+    /// Selects candidates for the first position in `sort_settled_first`.
     [[no_unique_address]] Settled settled_;
 };
 } // namespace svs::index::vamana::concurrent

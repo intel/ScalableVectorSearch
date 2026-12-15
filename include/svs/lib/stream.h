@@ -63,12 +63,15 @@ class ThrowingStreamScope {
     ThrowingStreamScope(const ThrowingStreamScope&) = delete;
     ThrowingStreamScope& operator=(const ThrowingStreamScope&) = delete;
 
-    ~ThrowingStreamScope() {
-        // After a failure this throws if the caller's mask has the failed bit. The mask is
-        // already restored then, and the failure is being reported.
+    ~ThrowingStreamScope() noexcept {
+        if (stream_.exceptions() == mask_) {
+            return;
+        }
+        // exceptions() restores the mask before reporting a matching error bit.
+        // Even constructing ios_base::failure can throw bad_alloc during unwinding.
         try {
             stream_.exceptions(mask_);
-        } catch (const std::ios_base::failure&) {}
+        } catch (...) {}
     }
 
   private:

@@ -365,8 +365,7 @@ class GraphConsolidator {
     /// Reverse-edge-driven consolidation: process only the in-neighbors of the deleted
     /// nodes `deleted_ids`, discovered via the graph's reverse-edge index.
     /// `eligible` returns `true` if a vertex may get a new edge.
-    /// `settled` returns `true` if a vertex is reachable without in-flight insertions.
-    /// Prunes try these first.
+    /// `settled` selects candidates for the first position in `sort_settled_first`.
     ///
     template <typename DeletedSet, typename Deleted, typename Eligible, typename Settled>
     void operator()(
@@ -445,8 +444,7 @@ void consolidate(
 /// Reverse-edge-driven consolidation over an explicit deleted set `deleted_ids`. Requires
 /// `graph.reverse_edges() != nullptr`; only the in-neighbors of `deleted_ids` are visited.
 /// `eligible` returns `true` if a vertex may get a new edge.
-/// `settled` returns `true` if a vertex is reachable without in-flight insertions. Prunes
-/// try these first.
+/// `settled` selects candidates for the first position in `sort_settled_first`.
 ///
 template <
     graphs::MemoryGraph Graph,

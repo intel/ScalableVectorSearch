@@ -78,19 +78,21 @@ As construct_as(lib::Type<As>, const N& n) {
 } // namespace detail
 
 ///
-/// @brief Sort `pool` by `cmp`, with the candidates `settled` accepts before the others.
+/// @brief Sort by `cmp` and move only the best candidate accepted by `settled`
+/// to the front, preserving the order of all other candidates.
 ///
-/// Every prune strategy keeps the first candidate of its pool other than the node itself.
-/// A list of only in-flight insertions gives the node no path from the entry point until
-/// they finish, and none if they fail. Settled candidates first keep one in the list.
+/// Giving every settled candidate priority can exclude a closer pending point
+/// from a full backlink list before pruning starts.
 ///
 template <typename Neighbors, typename Cmp, typename Settled>
 void sort_settled_first(Neighbors& pool, const Cmp& cmp, const Settled& settled) {
-    auto pending = std::partition(pool.begin(), pool.end(), [&](const auto& neighbor) {
+    std::sort(pool.begin(), pool.end(), cmp);
+    auto first = std::find_if(pool.begin(), pool.end(), [&](const auto& neighbor) {
         return settled(neighbor.id());
     });
-    std::sort(pool.begin(), pending, cmp);
-    std::sort(pending, pool.end(), cmp);
+    if (first != pool.end() && first != pool.begin()) {
+        std::rotate(pool.begin(), first, first + 1);
+    }
 }
 
 /////

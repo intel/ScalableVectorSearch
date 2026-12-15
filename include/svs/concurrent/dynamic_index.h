@@ -299,8 +299,8 @@ class MutableVamanaIndex {
     // valid_sum_mutex_ is a leaf lock.
     std::vector<double> valid_sum_;
     std::unique_ptr<std::mutex> valid_sum_mutex_{std::make_unique<std::mutex>()};
-    // Since the last compaction: slots that left Valid, and slots valid_sum_ never counted
-    // (Empty, or Deleted by a failed add). Every Deleted or Empty slot is in one of them.
+    // Every Deleted or Empty slot belongs to one log. Compaction subtracts only
+    // deleted_ids_ because valid_sum_ already excludes the slots in empty_ids_.
     std::vector<Idx> deleted_ids_;
     std::vector<Idx> empty_ids_;
     // Slots of in-flight adds. empty_ids_ has room to log them all if the adds fail.
@@ -580,15 +580,14 @@ class MutableVamanaIndex {
                     }
                     break;
                 }
-                case SlotMetadata::Deleted: {
-                    // Counted by init_valid_sum(); compact() subtracts it.
-                    deleted_ids_.push_back(id);
-                    break;
-                }
+                case SlotMetadata::Deleted:
                 case SlotMetadata::Empty: {
-                    // Clear now so stale edges do not leak into the reverse-edge index.
-                    graph_.clear_node(id);
-                    // A hole that valid_sum_ never counted.
+                    // Deleted slots can still route searches. Only Empty slots
+                    // have stale edges that must stay out of the reverse index.
+                    if (s == SlotMetadata::Empty) {
+                        graph_.clear_node(id);
+                    }
+                    // init_valid_sum() excludes both, so compact() must not subtract them.
                     empty_ids_.push_back(id);
                     break;
                 }
@@ -1238,12 +1237,9 @@ class MutableVamanaIndex {
         };
     }
 
-    // Whether `id` is reachable without in-flight insertions: a Valid slot or the anchor.
-    auto settled(Idx anchor) {
-        return [this, anchor](Idx id) {
-            if (id == anchor) {
-                return true;
-            }
+    // A routing anchor can be Pending or Deleted. Only Valid slots get priority.
+    auto settled() {
+        return [this](Idx id) {
             auto state =
                 std::atomic_ref<SlotMetadata>(status_[id]).load(std::memory_order_acquire);
             return state == SlotMetadata::Valid;
@@ -1364,8 +1360,17 @@ class MutableVamanaIndex {
             empty_ids_.insert(empty_ids_.end(), slots.begin(), slots.end());
         };
 
+        // Save writes every row. If mapping or copying fails, some rows may
+        // be unwritten. Clear the raw storage without allocating during rollback.
+        auto clear_uncopied = [&]() noexcept {
+            for (auto s : slots) {
+                std::ranges::fill(data_.get_datum(s), typename Data::element_type{});
+            }
+        };
+
         // Until the commit, a throw releases the reserved slots back to Empty.
         auto release_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            clear_uncopied();
             for (auto s : slots) {
                 std::atomic_ref<SlotMetadata>(status_[s])
                     .store(SlotMetadata::Empty, std::memory_order_release);
@@ -1439,7 +1444,9 @@ class MutableVamanaIndex {
         // Phase 3: Lock-free data copy and adjacency clearing.
         // Slots are Pending: invisible to search (ValidBuilder filters),
         // reserved against other writers (Empty-slot scan skips Pending).
+        auto clear_on_failure = lib::make_dismissable_scope_guard(clear_uncopied);
         copy_points(points, slots);
+        clear_on_failure.dismiss();
         clear_lists(slots);
         for (auto s : slots) {
             added.add(accessor(data_, s));
@@ -1512,7 +1519,7 @@ class MutableVamanaIndex {
                 logging::Level::Trace,
                 eligible,
                 lib::as_const_span(pending_candidates),
-                settled(seed)};
+                settled()};
             builder.construct(alpha_, seed, build_slots, logging::Level::Trace, logger_);
         }
         fail_slots.dismiss();
@@ -1658,8 +1665,8 @@ class MutableVamanaIndex {
     }
 
   private:
-    // Constructors only: it reads status_ and writes valid_sum_ without locks. Deleted
-    // slots count too: deleted_ids_ holds them.
+    // Constructors only. A restored Deleted slot may come from a failed copy,
+    // so its payload cannot participate in the centroid.
     void init_valid_sum() {
         threads::SequentialTLS<svs::utils::CountSum> partials{
             svs::utils::CountSum(valid_sum_.size()), threadpool_.size()};
@@ -1670,7 +1677,7 @@ class MutableVamanaIndex {
                 auto accessor = extensions::reconstruct_accessor(data_);
                 auto& partial = partials.at(tid);
                 for (auto i : is) {
-                    if (status_[i] != SlotMetadata::Empty) {
+                    if (status_[i] == SlotMetadata::Valid) {
                         partial.add(accessor(data_, i));
                     }
                 }
@@ -2137,7 +2144,7 @@ class MutableVamanaIndex {
             claimed,
             should_remove,
             [&](Idx i) { return !should_remove(i); },
-            settled(anchor)
+            settled()
         );
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).

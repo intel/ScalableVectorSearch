@@ -934,17 +934,22 @@ CATCH_TEST_CASE(
 
 namespace {
 
-// A failure left slots but no live point and no entry point. The index saves and loads,
-// and the IDs can then be added.
+// A failed operation can leave a deleted routing anchor even with no live points.
+// Reload must preserve the entry point and allow the IDs to be added again.
 void check_reload(Index& index, const Points& points, std::span<const size_t> ids) {
     CATCH_REQUIRE(index.size() == 0);
-    CATCH_REQUIRE(index.status_snapshot().size() != 0);
-    CATCH_REQUIRE(index.entry_point() == Index::NO_ENTRY);
+    const auto status = index.status_snapshot();
+    CATCH_REQUIRE_FALSE(status.empty());
+    const auto entry = index.entry_point();
+    if (entry != Index::NO_ENTRY) {
+        CATCH_REQUIRE(status.at(entry) == cc::SlotMetadata::Deleted);
+    }
 
     auto stream = std::stringstream{};
     index.save(stream);
     auto loaded = load_index(stream);
     CATCH_REQUIRE(loaded.size() == 0);
+    CATCH_REQUIRE(loaded.entry_point() == entry);
     loaded.add_points(points, ids);
     const auto results = search(loaded, points);
     for (size_t q = 0; q < ids.size(); ++q) {
@@ -956,16 +961,18 @@ void check_reload(Index& index, const Points& points, std::span<const size_t> id
 // Fails each `parallel_for` call of `operation` in turn, each time on a fresh index from
 // `setup`, until the operation makes fewer calls.
 template <typename Setup, typename Operation>
-void sweep_reload_without_entry(
+void sweep_reload_failures(
     const Setup& setup,
     const Operation& operation,
     const Points& points,
     std::span<const size_t> ids
 ) {
-    size_t failures = 0;
+    bool saw_original_entry = false;
+    bool saw_no_entry = false;
     for (size_t call = 1;; ++call) {
         CATCH_INFO("failing parallel_for call " << call);
         auto index = setup();
+        const auto original = index->entry_point();
         index->set_threadpool(FailingPool{kPoolSize, call});
         bool threw = false;
         try {
@@ -975,23 +982,35 @@ void sweep_reload_without_entry(
         if (!threw) {
             break;
         }
-        ++failures;
+        const auto entry = index->entry_point();
+        CATCH_REQUIRE((entry == original || entry == Index::NO_ENTRY));
+        saw_original_entry = saw_original_entry || entry == original;
+        saw_no_entry = saw_no_entry || entry == Index::NO_ENTRY;
         check_reload(*index, points, ids);
+
+        // Only the delete-all setup starts with an anchor. Retry on the original
+        // index so reload cannot hide a failure in compaction bookkeeping.
+        if (original != Index::NO_ENTRY) {
+            index->compact();
+            CATCH_REQUIRE(index->entry_point() == Index::NO_ENTRY);
+            CATCH_REQUIRE(index->status_snapshot().empty());
+        }
     }
-    CATCH_REQUIRE(failures != 0);
+    CATCH_REQUIRE(saw_original_entry);
+    CATCH_REQUIRE(saw_no_entry);
 }
 
 } // namespace
 
 CATCH_TEST_CASE(
-    "Concurrent index reload with no live point and no entry point",
+    "Concurrent index reload with no live points after a failure",
     "[concurrent][exceptions]"
 ) {
     CATCH_SECTION("First add to an empty index") {
         // The add fails before its slot becomes the entry point.
         const auto points = random_points(1, 2);
         const auto ids = std::vector<size_t>{0};
-        sweep_reload_without_entry(
+        sweep_reload_failures(
             [] { return build(Points(0, kDim)); },
             [&](Index& index) { index.add_points(points, ids); },
             points,
@@ -1000,15 +1019,17 @@ CATCH_TEST_CASE(
     }
 
     CATCH_SECTION("Compaction after deleting every point") {
-        // The compaction retires the last anchor before its first parallel_for call.
+        // Summing deleted vectors can fail before retirement. Clearing the
+        // resulting holes can fail after retirement. Exercise both states.
         const auto base = random_points(2, 1);
         const auto ids = std::vector<size_t>{0, 1};
         auto setup = [&] {
             auto index = build(base);
             index->delete_entries(ids);
+            CATCH_REQUIRE(index->entry_point() != Index::NO_ENTRY);
             return index;
         };
-        sweep_reload_without_entry(
+        sweep_reload_failures(
             setup, [](Index& index) { index.compact(); }, base, ids
         );
     }
