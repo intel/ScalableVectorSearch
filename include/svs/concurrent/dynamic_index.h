@@ -1237,9 +1237,13 @@ class MutableVamanaIndex {
         };
     }
 
-    // A routing anchor can be Pending or Deleted. Only Valid slots get priority.
-    auto settled() {
-        return [this](Idx id) {
+    // Search still starts at a Pending or Deleted anchor. Pruning it can leave
+    // a new point reachable only through an insertion that later fails.
+    auto settled(Idx anchor) {
+        return [this, anchor](Idx id) {
+            if (id == anchor) {
+                return true;
+            }
             auto state =
                 std::atomic_ref<SlotMetadata>(status_[id]).load(std::memory_order_acquire);
             return state == SlotMetadata::Valid;
@@ -1519,7 +1523,7 @@ class MutableVamanaIndex {
                 logging::Level::Trace,
                 eligible,
                 lib::as_const_span(pending_candidates),
-                settled()};
+                settled(seed)};
             builder.construct(alpha_, seed, build_slots, logging::Level::Trace, logger_);
         }
         fail_slots.dismiss();
@@ -2144,7 +2148,7 @@ class MutableVamanaIndex {
             claimed,
             should_remove,
             [&](Idx i) { return !should_remove(i); },
-            settled()
+            settled(anchor)
         );
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).
