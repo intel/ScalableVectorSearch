@@ -38,7 +38,9 @@
 
 #include "svs/core/data.h"
 #include "svs/core/distance.h"
+#include "svs/lib/neighbor.h"
 #include "svs/lib/threads.h"
+#include "svs/lib/type_traits.h"
 
 // catch2
 #include "catch2/catch_test_macros.hpp"
@@ -51,8 +53,12 @@
 
 // stl
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -116,7 +122,12 @@ svs::data::SimpleData<float> make_dataset(const std::vector<float>& raw, size_t 
 
 // Build a concurrent index over ``raw`` through the ordinary build constructor.
 std::unique_ptr<ConcurrentIndex> build_index(
-    const std::vector<float>& raw, size_t dim, std::span<const size_t> ids, size_t threads
+    std::span<const float> raw,
+    size_t dim,
+    std::span<const size_t> ids,
+    size_t threads,
+    svs::index::vamana::VamanaBuildParameters parameters =
+        {1.2f, kMaxDegree, 2 * kMaxDegree, 750, kMaxDegree, true}
 ) {
     const size_t n = raw.size() / dim;
     auto data = ConcurrentData(n, dim);
@@ -124,8 +135,6 @@ std::unique_ptr<ConcurrentIndex> build_index(
         data.set_datum(i, std::span<const float>(raw.data() + i * dim, dim));
     }
 
-    auto parameters = svs::index::vamana::VamanaBuildParameters{
-        1.2f, kMaxDegree, 2 * kMaxDegree, 750, kMaxDegree, true};
     return std::make_unique<ConcurrentIndex>(
         parameters,
         std::move(data),
@@ -133,6 +142,41 @@ std::unique_ptr<ConcurrentIndex> build_index(
         Distance{},
         threads
     );
+}
+
+// Single-point insertion fixes the graph's entry point and the order of its edges.
+std::unique_ptr<ConcurrentIndex>
+build_incrementally(const svs::data::SimpleData<float>& points, size_t degree) {
+    svs::index::vamana::VamanaBuildParameters parameters;
+    parameters.alpha = 1.2f;
+    parameters.graph_max_degree = degree;
+    parameters.window_size = 2 * degree;
+    auto index = build_index(
+        points.get_datum(0), points.dimensions(), std::array<size_t, 1>{0}, 1, parameters
+    );
+    for (size_t id = 1; id < points.size(); ++id) {
+        auto row = points.get_datum(id);
+        index->add_points(
+            svs::data::ConstSimpleDataView<float>{row.data(), 1, row.size()}, std::array{id}
+        );
+    }
+    return index;
+}
+
+std::vector<size_t>
+search_ids(ConcurrentIndex& index, std::span<const float> query, size_t window) {
+    auto parameters = index.get_search_parameters();
+    parameters.buffer_config({window});
+    auto results = svs::QueryResult<size_t>{1, kNumNeighbors};
+    index.search(
+        results.view(),
+        svs::data::ConstSimpleDataView<float>{query.data(), 1, query.size()},
+        parameters
+    );
+    std::vector<size_t> ids(results.indices().begin(), results.indices().end());
+    std::erase(ids, cc::no_external_id);
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 
 // Brute-force ground truth over the given set of live external IDs.
@@ -226,6 +270,87 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex quiescent recall", "[concurrent][
     // A correctly built Vamana graph at this window size should be well above 0.9.
     CATCH_INFO("quiescent recall@" << kNumNeighbors << " = " << recall);
     CATCH_REQUIRE(recall > 0.90);
+}
+
+CATCH_TEST_CASE(
+    "Concurrent two-stage deletion keeps all survivors reachable", "[concurrent][index]"
+) {
+    auto points = svs::data::SimpleData<float>(10, 4);
+    for (size_t id = 0; id < points.size(); ++id) {
+        auto row = points.get_datum(id);
+        std::ranges::fill(row, 0.0f);
+        row[0] = static_cast<float>(id + 1);
+    }
+    auto index = build_incrementally(points, 32);
+
+    std::array<std::future<void>, 3> writers;
+    std::barrier start{static_cast<std::ptrdiff_t>(writers.size())};
+    for (size_t id = 0; id < writers.size(); ++id) {
+        writers[id] = std::async(std::launch::async, [&, id] {
+            svs::index::vamana::DeleteResponse response;
+            start.arrive_and_wait();
+            index->delete_entries(std::array{id}, &response);
+            index->consolidate_edges_of(response);
+        });
+    }
+    for (auto& writer : writers) {
+        writer.get();
+    }
+    CATCH_REQUIRE(
+        search_ids(*index, points.get_datum(0), 10) ==
+        std::vector<size_t>{3, 4, 5, 6, 7, 8, 9}
+    );
+}
+
+CATCH_TEST_CASE(
+    "Concurrent two-stage deletion in batches keeps the entry point connected",
+    "[concurrent][index]"
+) {
+    constexpr size_t count = 2000, dim = 128, deleted = 1000, batch = 16;
+    auto points = svs::data::SimpleData<float>(count, dim);
+    for (size_t id = 0; id < count; ++id) {
+        auto row = points.get_datum(id);
+        for (size_t j = 0; j < dim; ++j) {
+            row[j] = 5.0f * (static_cast<float>(id + j) / (count + dim));
+        }
+    }
+    auto index = build_incrementally(points, 16);
+    auto mark = [&](size_t id) {
+        svs::index::vamana::DeleteResponse response;
+        index->delete_entries(std::array{id}, &response);
+        return response;
+    };
+    std::vector<svs::index::vamana::DeleteResponse> pending;
+    auto drain_batch = [&] {
+        const size_t n = std::min(batch, pending.size());
+        for (const auto& response : std::span{pending}.last(n)) {
+            index->consolidate_edges_of(response);
+        }
+        pending.resize(pending.size() - n);
+    };
+
+    // This queue depth puts the bridge at ID 138 in the first repair batch.
+    constexpr size_t first_wave = 143;
+    for (size_t id = 0; id < first_wave; ++id) {
+        pending.push_back(mark(id));
+    }
+    auto completing = std::async(std::launch::async, drain_batch);
+    auto overlapping = mark(first_wave);
+    completing.get();
+    pending.push_back(std::move(overlapping));
+    for (size_t id = first_wave + 1; id < deleted; ++id) {
+        pending.push_back(mark(id));
+    }
+    while (!pending.empty()) {
+        drain_batch();
+    }
+
+    CATCH_REQUIRE(index->size() == count - deleted);
+    auto found = search_ids(*index, points.get_datum(1500), 64);
+    CATCH_REQUIRE(found.size() == kNumNeighbors);
+    CATCH_CHECK(found.front() >= deleted);
+    CATCH_CHECK(found.back() < count);
+    CATCH_CHECK(std::adjacent_find(found.begin(), found.end()) == found.end());
 }
 
 // The core test: searches run continuously while writers insert new vectors and delete
@@ -488,9 +613,9 @@ CATCH_TEST_CASE(
     check_exact_reverse_edges(graph);
 }
 
-// Inserts, deletes, and repairs run at once. Two threads repair the same slots, so
-// repairs of one slot overlap. The reverse lists must match the forward rows once they
-// finish, and again after partial and full compaction.
+// Inserts, deletes, and repairs run at once. Two threads repair the same slots; only one
+// of them claims each slot. The reverse lists must match the forward rows once they
+// finish, and again after each compaction.
 CATCH_TEST_CASE(
     "Concurrent MutableVamanaIndex exact reverse edges", "[concurrent][index]"
 ) {
@@ -572,7 +697,7 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(exceptions.load() == 0);
     check_exact_reverse_edges(index->view_graph());
 
-    // Partial compaction fills only the listed holes.
+    // Compaction consolidates these deletions first.
     std::vector<size_t> to_delete;
     for (size_t id = kRounds; id < kInitialPoints; id += 40) {
         to_delete.push_back(id);
@@ -709,4 +834,160 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex batch iterator", "[concurrent][in
         CATCH_REQUIRE(bad_ids.load() == 0);
         CATCH_REQUIRE(batches_completed.load() > 0);
     }
+}
+
+// A filtered search reads the label of every candidate while writers insert, delete and
+// relabel. The filter passes even labels and the relabeler keeps flipping entries between
+// an even and an odd label, so an entry accepted under a label it has since lost must not
+// come back under the new one.
+CATCH_TEST_CASE(
+    "Concurrent MutableVamanaIndex filtered search during mutation", "[concurrent][index]"
+) {
+    const size_t total = kInitialPoints + kIncrementalPoints;
+    auto base = random_vectors(total, kDim, 1357);
+
+    std::vector<size_t> initial_ids(kInitialPoints);
+    std::iota(initial_ids.begin(), initial_ids.end(), 0);
+    auto initial_slice = std::vector<float>(
+        base.begin(), base.begin() + static_cast<long>(kInitialPoints * kDim)
+    );
+    auto index = build_index(initial_slice, kDim, initial_ids, kBuildThreads);
+
+    auto sp = index->get_search_parameters();
+    sp.buffer_config({100});
+
+    auto queries_raw = random_vectors(kNumQueries, kDim, 2468);
+    auto queries = make_dataset(queries_raw, kDim);
+
+    const auto passes = [](size_t id) { return id % 2 == 0; };
+    const auto never_cancel = svs::lib::Returns(svs::lib::Const<false>());
+    // Odd, and past every label the writer inserts.
+    const size_t relabel_offset = 2 * total + 1;
+    // The relabeler owns the labels with residue 0 modulo this stride.
+    constexpr size_t kStride = 40;
+    // What a filtered search writes to the result slots it could not fill.
+    constexpr auto padding = svs::type_traits::
+        sentinel_v<svs::Neighbor<size_t>, svs::distance::compare_t<Distance>>;
+
+    std::atomic<bool> writer_done{false};
+    std::atomic<size_t> searches_completed{0};
+    std::atomic<size_t> filter_violations{0};
+    std::atomic<size_t> bad_padding{0};
+    std::atomic<size_t> duplicate_ids{0};
+    std::atomic<size_t> failed_relabels{0};
+    std::atomic<size_t> exceptions{0};
+
+    std::thread writer{[&] {
+        try {
+            constexpr size_t kBatch = 250;
+            for (size_t offset = 0; offset < kIncrementalPoints; offset += kBatch) {
+                const size_t n = std::min(kBatch, kIncrementalPoints - offset);
+                add_batch(*index, base, kInitialPoints + offset, n);
+
+                // Retire passing labels: an even residue, never the relabeler's.
+                const size_t residue = 2 * ((offset / kBatch) % (kStride / 2 - 1) + 1);
+                std::vector<size_t> to_delete;
+                for (size_t id = residue; id < kInitialPoints; id += kStride) {
+                    to_delete.push_back(id);
+                }
+                index->delete_entries(to_delete);
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("writer threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+        writer_done.store(true);
+    }};
+
+    std::thread relabeler{[&] {
+        try {
+            // Stop only after an even number of passes, so every entry ends under its
+            // original label.
+            bool flipped = false;
+            while (!writer_done.load() || flipped) {
+                for (size_t id = 0; id < kInitialPoints; id += kStride) {
+                    const size_t from = flipped ? id + relabel_offset : id;
+                    const size_t to = flipped ? id : id + relabel_offset;
+                    if (index->replace_external_id(from, to) !=
+                        cc::ReplaceExternalIdResult::Ok) {
+                        failed_relabels.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                flipped = !flipped;
+                std::this_thread::yield();
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("relabeler threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+    }};
+
+    auto searcher = [&] {
+        try {
+            auto results = svs::QueryResult<size_t>{kNumQueries, kNumNeighbors};
+            std::unordered_set<size_t> seen_ids;
+            while (!writer_done.load(std::memory_order_relaxed)) {
+                index->search(results.view(), queries, sp, never_cancel, passes);
+                for (size_t q = 0; q < kNumQueries; ++q) {
+                    seen_ids.clear();
+                    for (size_t j = 0; j < kNumNeighbors; ++j) {
+                        const size_t id = results.index(q, j);
+                        // A relabel caught by the final re-check leaves padding anywhere
+                        // in the row, not only at its end.
+                        if (id == padding.id()) {
+                            if (results.distance(q, j) != padding.distance()) {
+                                bad_padding.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            continue;
+                        }
+                        if (!passes(id)) {
+                            filter_violations.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (!seen_ids.insert(id).second) {
+                            duplicate_ids.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                searches_completed.fetch_add(1, std::memory_order_relaxed);
+                // A batch search holds the index's thread pool for its whole duration and
+                // `add_points` needs it too: step aside so the writer is not starved.
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("searcher threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+    };
+
+    std::vector<std::thread> searchers;
+    for (int i = 0; i < 2; ++i) {
+        searchers.emplace_back(searcher);
+    }
+    writer.join();
+    relabeler.join();
+    for (auto& t : searchers) {
+        t.join();
+    }
+
+    CATCH_INFO("filtered searches completed: " << searches_completed.load());
+    CATCH_REQUIRE(exceptions.load() == 0);
+    CATCH_REQUIRE(failed_relabels.load() == 0);
+    CATCH_REQUIRE(filter_violations.load() == 0);
+    CATCH_REQUIRE(bad_padding.load() == 0);
+    CATCH_REQUIRE(duplicate_ids.load() == 0);
+    CATCH_REQUIRE(searches_completed.load() > 0);
+
+    // Quiescent again, the filtered search must still find the passing neighbors.
+    std::unordered_set<size_t> live;
+    index->on_ids([&](size_t id) {
+        if (passes(id)) {
+            live.insert(id);
+        }
+    });
+    auto truth = ground_truth(base, live, queries_raw, kDim, kNumNeighbors);
+    auto results = svs::QueryResult<size_t>{kNumQueries, kNumNeighbors};
+    index->search(results.view(), queries, sp, never_cancel, passes);
+    const double recall = recall_at_k(results, truth);
+    CATCH_INFO("post-mutation filtered recall@" << kNumNeighbors << " = " << recall);
+    CATCH_REQUIRE(recall > 0.85);
 }
