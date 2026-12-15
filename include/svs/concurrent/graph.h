@@ -556,8 +556,8 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         // R stays exact: a pair (i, dst) changes only in a writer of i, under the lock of
         // i. A new edge is recorded before the publish, so R(dst) never misses it. A
         // dropped edge is removed before the publish too, so a consolidation of dst can
-        // free dst while the old list still points at it. This is safe: without
-        // reuse_empty, only compaction reuses a freed slot, and it waits for this writer.
+        // free dst while the old list still points at it. This is safe: only compaction
+        // reuses a freed slot, and it waits for this writer.
         if (reverse_edges_ && reverse_edges_->recording()) {
             Idx old_size = relaxed_load(raw_data[0]);
             old_size = std::min(old_size, max_degree_);
