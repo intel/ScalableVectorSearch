@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include "svs/lib/float16.h"
@@ -75,5 +78,35 @@ CATCH_TEST_CASE("Testing Float16", "[core][float16]") {
             svs::Float16(std::numeric_limits<int>::min() + int{1}),
             svs::lib::narrowing_error
         );
+    }
+}
+
+CATCH_TEST_CASE("Float16 widens every bit pattern exactly", "[core][float16]") {
+    // IEEE binary16 decoded from its fields with ldexp, sharing no code with Float16.
+    auto reference = [](uint16_t raw) -> float {
+        uint32_t exponent = (raw >> 10) & 0x1FU;
+        uint32_t mantissa = raw & 0x3FFU;
+        float sign = (raw & 0x8000U) != 0 ? -1.0F : 1.0F;
+        if (exponent == 0x1FU) {
+            return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
+                                 : std::numeric_limits<float>::quiet_NaN();
+        }
+        if (exponent == 0) {
+            return sign * std::ldexp(static_cast<float>(mantissa), -24);
+        }
+        return sign * std::ldexp(
+                          1.0F + static_cast<float>(mantissa) / 1024.0F,
+                          static_cast<int>(exponent) - 15
+                      );
+    };
+    for (uint32_t raw = 0; raw <= 0xFFFFU; ++raw) {
+        float expected = reference(static_cast<uint16_t>(raw));
+        float actual = svs::Float16::from_raw(static_cast<uint16_t>(raw));
+        if (std::isnan(expected)) {
+            CATCH_REQUIRE(std::isnan(actual));
+        } else {
+            CATCH_REQUIRE(actual == expected);
+            CATCH_REQUIRE(std::signbit(actual) == std::signbit(expected));
+        }
     }
 }
