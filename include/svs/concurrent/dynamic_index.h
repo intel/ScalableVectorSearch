@@ -967,7 +967,7 @@ class MutableVamanaIndex {
 
     /// @brief RAII reader lock guarding translator_ against erase/remap by
     /// consolidate/compact. Needed by external->internal lookups and traversals of the
-    /// translator; internal->external translation does not need it.
+    /// translator, and by batch internal->external translation.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_for_translation() const {
         return std::shared_lock<std::shared_mutex>(*translator_mutex_);
     }
