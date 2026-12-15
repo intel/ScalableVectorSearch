@@ -22,6 +22,7 @@
 #include "svs/lib/neighbor.h"
 #include "svs/lib/type_traits.h"
 
+#include <algorithm>
 #include <functional>
 #include <type_traits>
 
@@ -76,6 +77,22 @@ As construct_as(lib::Type<As>, const N& n) {
 
 } // namespace detail
 
+///
+/// @brief Sort `pool` by `cmp`, with the candidates `settled` accepts before the others.
+///
+/// Every prune strategy keeps the first candidate of its pool other than the node itself.
+/// A list of only in-flight insertions gives the node no path from the entry point until
+/// they finish, and none if they fail. Settled candidates first keep one in the list.
+///
+template <typename Neighbors, typename Cmp, typename Settled>
+void sort_settled_first(Neighbors& pool, const Cmp& cmp, const Settled& settled) {
+    auto pending = std::partition(pool.begin(), pool.end(), [&](const auto& neighbor) {
+        return settled(neighbor.id());
+    });
+    std::sort(pool.begin(), pending, cmp);
+    std::sort(pending, pool.end(), cmp);
+}
+
 /////
 ///// Iterative Prune Strategy
 /////
@@ -90,6 +107,10 @@ inline bool excluded(PruneState state) { return state != PruneState::Available; 
 
 ///
 /// @brief Function to prune neighbors using MRNG rule (extended with alpha as in Vamana).
+///
+/// This and the two strategies below take `pool` in priority order: they keep candidates
+/// in that order and test each one only against those kept before it. Callers order the
+/// pool with `sort_settled_first`.
 ///
 /// @tparam Data The full type of the given dataset.
 /// @tparam Dist The distance functor use when comparing vectors.
@@ -116,7 +137,6 @@ void heuristic_prune_neighbors(
     std::vector<I, Alloc>& result
 ) {
     auto cmp = distance::comparator(distance_function);
-    assert(std::is_sorted(pool.begin(), pool.end(), cmp));
     result.clear();
     if (pool.empty()) {
         return;
@@ -221,7 +241,6 @@ void heuristic_prune_neighbors(
     std::vector<I, Alloc>& result
 ) {
     auto cmp = distance::comparator(distance_function);
-    assert(std::is_sorted(pool.begin(), pool.end(), cmp));
     result.clear();
     if (pool.empty()) {
         return;
@@ -295,7 +314,6 @@ void heuristic_prune_neighbors(
     std::vector<I, Alloc>& result
 ) {
     auto cmp = distance::comparator(distance_function);
-    assert(std::is_sorted(pool.begin(), pool.end(), cmp));
     result.clear();
     if (pool.empty()) {
         return;

@@ -1238,6 +1238,18 @@ class MutableVamanaIndex {
         };
     }
 
+    // Whether `id` is reachable without in-flight insertions: a Valid slot or the anchor.
+    auto settled(Idx anchor) {
+        return [this, anchor](Idx id) {
+            if (id == anchor) {
+                return true;
+            }
+            auto state =
+                std::atomic_ref<SlotMetadata>(status_[id]).load(std::memory_order_acquire);
+            return state == SlotMetadata::Valid;
+        };
+    }
+
   public:
     template <data::ImmutableMemoryDataset Points>
     void copy_points(const Points& points, const std::vector<size_t>& slots) {
@@ -1499,7 +1511,8 @@ class MutableVamanaIndex {
                 logger_,
                 logging::Level::Trace,
                 eligible,
-                lib::as_const_span(pending_candidates)};
+                lib::as_const_span(pending_candidates),
+                settled(seed)};
             builder.construct(alpha_, seed, build_slots, logging::Level::Trace, logger_);
         }
         fail_slots.dismiss();
@@ -2123,7 +2136,8 @@ class MutableVamanaIndex {
             distance_,
             claimed,
             should_remove,
-            [&](Idx i) { return !should_remove(i); }
+            [&](Idx i) { return !should_remove(i); },
+            settled(anchor)
         );
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).
@@ -2757,6 +2771,8 @@ auto auto_dynamic_assemble(
     bool SVS_UNUSED(debug_load_from_static) = false,
     svs::logging::logger_ptr logger = svs::logging::get()
 ) {
+    // Without it, the caller's stream swallows its failures, including a failed allocation.
+    auto throwing = lib::ThrowingStreamScope{is};
     // Read the combined TOML (parameters + translation)
     // and the translator binary data.
     auto table = lib::detail::read_metadata(is);

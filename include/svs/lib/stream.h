@@ -25,6 +25,7 @@
 
 // stl
 #include <cstdint>
+#include <ios>
 #include <sstream>
 
 namespace svs::lib::detail {
@@ -38,6 +39,42 @@ template <typename T> auto get_buffer_size(T& ss) {
 } // namespace svs::lib::detail
 
 namespace svs::lib {
+
+///
+/// @brief While it lives, every failure of `stream` throws.
+///
+/// A stream catches what its buffer throws and only sets an error bit, unless that bit is
+/// in its exception mask. With both bits in the mask, a failed allocation in the buffer
+/// reaches the caller unchanged, and any other failed read or write throws
+/// `std::ios_base::failure`. The stream's own mask is restored on exit.
+///
+class ThrowingStreamScope {
+  public:
+    explicit ThrowingStreamScope(std::ios& stream)
+        : stream_{stream}
+        , mask_{stream.exceptions()} {
+        // On a failed stream, exceptions() changes the mask and then throws.
+        if (stream_.fail()) {
+            throw std::ios_base::failure("Stream is already in a failed state");
+        }
+        stream_.exceptions(mask_ | std::ios::badbit | std::ios::failbit);
+    }
+
+    ThrowingStreamScope(const ThrowingStreamScope&) = delete;
+    ThrowingStreamScope& operator=(const ThrowingStreamScope&) = delete;
+
+    ~ThrowingStreamScope() {
+        // After a failure this throws if the caller's mask has the failed bit. The mask is
+        // already restored then, and the failure is being reported.
+        try {
+            stream_.exceptions(mask_);
+        } catch (const std::ios_base::failure&) {}
+    }
+
+  private:
+    std::ios& stream_;
+    std::ios::iostate mask_;
+};
 
 struct StreamArchiver : Archiver<StreamArchiver> {
     // SVS_STRM

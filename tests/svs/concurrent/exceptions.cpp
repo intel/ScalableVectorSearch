@@ -818,10 +818,35 @@ Index load_index(std::istream& stream) {
     );
 }
 
+// Accepts the first `capacity` bytes written, then fails every write.
+class LimitedBuffer : public std::streambuf {
+  public:
+    explicit LimitedBuffer(size_t capacity)
+        : data_(capacity) {
+        setp(data_.data(), data_.data() + data_.size());
+    }
+
+  protected:
+    // Report the write position, so that a save pads as it does into a stringstream.
+    pos_type seekoff(
+        off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which
+    ) override {
+        if (off == 0 && dir == std::ios_base::cur && (which & std::ios_base::out)) {
+            return pos_type(pptr() - pbase());
+        }
+        return pos_type(off_type(-1));
+    }
+
+  private:
+    std::vector<char> data_;
+};
+
 } // namespace
 
-// A failed allocation reaches the caller as `std::bad_alloc`, so the C API returns
-// SVS_ERROR_OUT_OF_MEMORY. A save that returns has written the whole index.
+// Every failed heap allocation during a save or a load reaches the caller as
+// `std::bad_alloc`, also in toml++ and in the caller's stream. Any other failure of the
+// caller's stream makes the call throw. A save or load that returns has written or read
+// the whole index.
 CATCH_TEST_CASE(
     "Concurrent index save and load heap failures", "[concurrent][exceptions]"
 ) {
@@ -833,8 +858,6 @@ CATCH_TEST_CASE(
         for (size_t n = 1; n < kMaxAllocations; ++n) {
             CATCH_INFO("failing heap allocation " << n);
             auto stream = std::stringstream{};
-            // The caller's stream reports its own failed allocations the same way.
-            stream.exceptions(std::ios::badbit);
             bool threw = false;
             bool failed = false;
             {
@@ -847,10 +870,10 @@ CATCH_TEST_CASE(
             if (threw) {
                 continue;
             }
+            // A save that returns after the failure fired has swallowed it.
+            CATCH_REQUIRE_FALSE(failed);
             CATCH_REQUIRE(load_index(stream).size() == index->size());
-            if (!failed) {
-                return;
-            }
+            return;
         }
         CATCH_FAIL("save did not stop failing");
     }
@@ -875,12 +898,37 @@ CATCH_TEST_CASE(
             if (threw) {
                 continue;
             }
+            // A load that returns after the failure fired has swallowed it.
+            CATCH_REQUIRE_FALSE(failed);
             CATCH_REQUIRE(size == index->size());
-            if (!failed) {
-                return;
-            }
+            return;
         }
         CATCH_FAIL("load did not stop failing");
+    }
+
+    CATCH_SECTION("Save to a failing stream") {
+        auto reference = std::stringstream{};
+        index->save(reference);
+        const size_t size = reference.str().size();
+        // A stream that fails before the whole index is written makes the save throw.
+        for (size_t capacity = 0; capacity < size; ++capacity) {
+            CATCH_INFO("stream fails after " << capacity << " bytes");
+            auto buffer = LimitedBuffer{capacity};
+            auto stream = std::ostream{&buffer};
+            CATCH_REQUIRE_THROWS(index->save(stream));
+        }
+    }
+
+    CATCH_SECTION("Load from a failing stream") {
+        auto saved = std::stringstream{};
+        index->save(saved);
+        const auto bytes = saved.str();
+        // A stream that ends before the whole index is read makes the load throw.
+        for (size_t length = 0; length < bytes.size(); ++length) {
+            CATCH_INFO("stream ends after " << length << " bytes");
+            auto stream = std::stringstream{bytes.substr(0, length)};
+            CATCH_REQUIRE_THROWS(load_index(stream));
+        }
     }
 }
 
@@ -964,4 +1012,100 @@ CATCH_TEST_CASE(
             setup, [](Index& index) { index.compact(); }, base, ids
         );
     }
+}
+
+namespace {
+
+// A `CallingThreadPool` whose chosen call on the creating thread first runs `hook`, then
+// throws instead of running its jobs. Calls on other threads run normally.
+class HookedFailingPool {
+  public:
+    HookedFailingPool(size_t size, size_t failing_call, std::function<void()> hook)
+        : pool_{size}
+        , calls_left_{failing_call}
+        , hook_{std::move(hook)}
+        , owner_{std::this_thread::get_id()} {}
+
+    size_t size() const { return pool_.size(); }
+
+    void parallel_for(std::function<void(size_t)> f, size_t n) {
+        if (std::this_thread::get_id() == owner_ && calls_left_ != 0 &&
+            --calls_left_ == 0) {
+            hook_();
+            throw InjectedFailure{};
+        }
+        pool_.parallel_for(std::move(f), n);
+    }
+
+  private:
+    CallingThreadPool pool_;
+    size_t calls_left_;
+    std::function<void()> hook_;
+    std::thread::id owner_;
+};
+
+// `scale` times the first unit vector, far from `random_points` for a large `scale`.
+Points far_point(float scale) {
+    auto point = Points(1, kDim);
+    auto datum = point.get_datum(0);
+    std::fill(datum.begin(), datum.end(), 0.0f);
+    datum[0] = scale;
+    return point;
+}
+
+} // namespace
+
+// While the add of A is in flight, the add of B can take A as a candidate. A lies between
+// B and the data, so a prune by distance alone keeps only A, and B's only in-edge is
+// A -> B. If A then fails, B must still be reachable from the entry point. The prune also
+// gets a pool that is not sorted by distance: the data first, then the closer A.
+CATCH_TEST_CASE(
+    "Concurrent index failed add does not strand a concurrent one",
+    "[concurrent][exceptions]"
+) {
+    // Few points, so no list is full and every back-edge to B is published.
+    const auto base = random_points(8, 1);
+    const auto a = far_point(50.0f);
+    const auto b = far_point(100.0f);
+    const auto a_ids = std::vector<size_t>{100};
+    const auto b_ids = std::vector<size_t>{101};
+
+    // Fail each `parallel_for` call of A's add in turn, and add B just before it fails.
+    size_t failures = 0;
+    for (size_t call = 1;; ++call) {
+        CATCH_INFO("failing parallel_for call " << call);
+        auto index = build(base);
+        bool b_added = false;
+        auto add_b = [&] {
+            std::thread([&] {
+                try {
+                    index->add_points(b, b_ids);
+                    b_added = true;
+                } catch (...) {}
+            }).join();
+        };
+        index->set_threadpool(HookedFailingPool{kPoolSize, call, add_b});
+        bool threw = false;
+        try {
+            index->add_points(a, a_ids);
+        } catch (const InjectedFailure&) { threw = true; }
+        // The checks search, so they must not reach the failing call.
+        index->set_threadpool(CallingThreadPool{kPoolSize});
+        if (!threw) {
+            break;
+        }
+        ++failures;
+
+        CATCH_REQUIRE(b_added);
+        CATCH_REQUIRE_FALSE(index->has_id(a_ids[0]));
+        CATCH_REQUIRE(index->has_id(b_ids[0]));
+        CATCH_REQUIRE_NOTHROW(index->debug_check_invariants(true));
+        svs_test::check_exact_reverse_edges(index->view_graph());
+        CATCH_REQUIRE(returns(search(*index, b), 0, b_ids[0]));
+
+        // The repair of A's in-neighbor B keeps B reachable.
+        index->consolidate();
+        CATCH_REQUIRE(returns(search(*index, b), 0, b_ids[0]));
+    }
+    CATCH_REQUIRE(failures != 0);
 }
