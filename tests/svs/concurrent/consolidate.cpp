@@ -80,7 +80,7 @@ CATCH_TEST_CASE(
         graph.add_edge(1, 2);
         graph.add_edge(2, 3);
 
-        // Slot 2 is live when it stops the walk from 0. A different deletion
+        // Slot 2 is live when the walk from 0 discovers it. A different deletion
         // then either marks it Deleted or finishes reclaiming it before filtering.
         bool discovered = false;
         auto eligible = [&](Idx id) {
@@ -105,6 +105,46 @@ CATCH_TEST_CASE(
         CATCH_REQUIRE(graph.get_node_degree(0) == 1);
         CATCH_REQUIRE(graph.has_edge(0, 3));
     }
+}
+
+CATCH_TEST_CASE(
+    "Consolidation collects exits beyond the first eligible neighbor",
+    "[concurrent][graph_index]"
+) {
+    using Idx = uint32_t;
+    // The two exits are on opposite sides of the source so normal pruning keeps both.
+    constexpr std::array<float, 5> positions{0, 0, -1, 0, 1};
+    svs::data::SimpleData<float> data(positions.size(), 1);
+    for (Idx i = 0; i < data.size(); ++i) {
+        data.get_datum(i)[0] = positions[i];
+    }
+    svs::threads::SequentialThreadPool pool;
+    svs::distance::DistanceL2 distance;
+    auto graph = graphs::SimpleGraph<Idx>(5, 2);
+    graph.enable_reverse_edges();
+    graph.add_edge(0, 1);
+    graph.add_edge(1, 2);
+    graph.add_edge(1, 3);
+    graph.add_edge(3, 1);
+    graph.add_edge(3, 4);
+    const std::array<Idx, 2> targets{1, 3};
+    const auto removed = [](Idx i) { return i == 1 || i == 3; };
+    const auto eligible = [&](Idx i) { return !removed(i); };
+
+    svs::index::vamana::concurrent::consolidate(
+        graph,
+        data,
+        pool,
+        graph.max_degree(),
+        data.size(),
+        1.2f,
+        distance,
+        targets,
+        removed,
+        eligible
+    );
+    CATCH_CHECK(graph.has_edge(0, 2));
+    CATCH_CHECK(graph.has_edge(0, 4));
 }
 
 CATCH_TEST_CASE("Concurrent Graph Consolidation", "[concurrent][graph_index]") {
