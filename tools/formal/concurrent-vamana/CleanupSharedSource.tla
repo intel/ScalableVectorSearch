@@ -21,7 +21,7 @@ VARIABLES edges, reverse, phase, pending, failed
 vars == <<edges, reverse, phase, pending, failed>>
 
 \* Both targets have the same live source. Treat each target as its cleaner.
-Init == /\ edges = Targets /\ reverse = Targets
+Init == /\ edges = Targets \cup {"live"} /\ reverse = Targets
         /\ phase = [t \in Targets |-> "idle"]
         /\ pending = [t \in Targets |-> {}] /\ failed = {}
 
@@ -50,6 +50,7 @@ Reclaim(t) == /\ phase[t] = "pruned"
 Step(t) == Collect(t) \/ Abort(t) \/ Read(t) \/ Commit(t) \/ Reclaim(t)
 Next == \E t \in Targets : Step(t)
 Spec == Init /\ [][Next]_vars /\ \A t \in Targets : WF_vars(Step(t))
-NoLostPrune == \A t \in Targets : phase[t] \in {"pruned", "empty"} => t \notin edges
+NoLostPrune == /\ "live" \in edges
+               /\ \A t \in Targets : phase[t] \in {"pruned", "empty"} => t \notin edges
 RetryReclaims == \A t \in Targets : (t \in failed) ~> (phase[t] = "empty")
 =============================================================================
