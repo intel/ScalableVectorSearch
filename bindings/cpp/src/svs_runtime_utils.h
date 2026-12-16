@@ -477,7 +477,7 @@ inline void normalize_filtered_padding(
 ) {
     for (size_t i = 0; i < num_queries; ++i) {
         for (size_t j = 0; j < k; ++j) {
-            if (result.index(i, j) == Unspecify<size_t>()) {
+            if (result.index(i, j) == size_t(-1)) {
                 result.set(Neighbor{Unspecify<size_t>(), Unspecify<float>()}, i, j);
             }
         }
