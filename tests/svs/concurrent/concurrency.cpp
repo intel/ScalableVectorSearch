@@ -38,7 +38,9 @@
 
 #include "svs/core/data.h"
 #include "svs/core/distance.h"
+#include "svs/lib/neighbor.h"
 #include "svs/lib/threads.h"
+#include "svs/lib/type_traits.h"
 
 // catch2
 #include "catch2/catch_test_macros.hpp"
@@ -875,23 +877,31 @@ CATCH_TEST_CASE(
     "Independent graph cleanup progresses while another cleaner is paused",
     "[concurrent][cleanup_progress]"
 ) {
-    // Two disjoint incoming edges: 0 -> 1 and 2 -> 3. Neither target is the anchor.
     const std::array<size_t, 4> ids{100, 101, 102, 103};
+    Idx second_source = 2;
+    std::vector<size_t> targets{ids[3]};
+    CATCH_SECTION("Disjoint targets") {}
+    CATCH_SECTION("One target already being cleaned") { targets.push_back(ids[1]); }
+    CATCH_SECTION("Both targets have a common incoming source") { second_source = 0; }
+
     ConcurrentGraph graph(4, 3);
     graph.add_edge(0, 1);
-    graph.add_edge(2, 3);
+    graph.add_edge(second_source, 3);
+    if (second_source == 0)
+        graph.add_edge(0, 2);
     ConcurrentData data(4, 1);
     for (size_t i = 0; i < ids.size(); ++i) {
-        const std::array row{static_cast<float>(i)};
+        // Keep the live neighbor nearest to the source so heuristic pruning
+        // selects it even while the other cleaner's target is still present.
+        const std::array row{i == 2 ? 0.25f : static_cast<float>(i)};
         data.set_datum(i, std::span(row));
     }
     ConcurrentIndex index(
         std::move(graph), std::move(data), Idx{0}, Distance{}, ids, CleanupTestPool{}
     );
+    index.set_max_candidates(8);
+    index.set_prune_to(3);
     CATCH_REQUIRE(index.delete_entries(std::array{ids[1], ids[3]}) == 2);
-    std::vector<size_t> targets{ids[3]};
-    CATCH_SECTION("Disjoint targets") {}
-    CATCH_SECTION("One target already being cleaned") { targets.push_back(ids[1]); }
 
     using namespace std::chrono_literals;
     CATCH_CAPTURE(targets);
@@ -912,7 +922,8 @@ CATCH_TEST_CASE(
     second = std::async(std::launch::async, [&] {
         bool signaled = false;
         CleanupTestPool::after_batch = [&] {
-            if (!signaled && index.view_graph().get_node(2).size() == 0) {
+            const auto edges = index.view_graph().get_node(second_source);
+            if (!signaled && std::find(edges.begin(), edges.end(), Idx{3}) == edges.end()) {
                 signaled = true;
                 pruned.set_value();
             }
@@ -931,7 +942,209 @@ CATCH_TEST_CASE(
     CATCH_CHECK(first_count == 1);
     CATCH_CHECK(second_count == 1);
     CATCH_CHECK(retained);
-    CATCH_CHECK(index.view_graph().get_node(0).size() == 0);
+    const auto first_edges = index.view_graph().get_node(0);
+    if (second_source == 0) {
+        CATCH_REQUIRE(first_edges.size() == 1);
+        CATCH_CHECK(*first_edges.begin() == 2);
+    } else {
+        CATCH_CHECK(first_edges.size() == 0);
+    }
     CATCH_CHECK(index.view_graph().get_node(2).size() == 0);
     CATCH_CHECK(progress == std::future_status::ready);
+    CATCH_CHECK(index.has_id(ids[0]));
+    CATCH_CHECK(index.has_id(ids[2]));
+    const auto reused = index.add_points(
+        make_dataset({10.0f, 30.0f}, 1), std::array<size_t, 2>{201, 203}, true
+    );
+    CATCH_CHECK(reused == std::vector<size_t>{1, 3});
+}
+
+CATCH_TEST_CASE(
+    "Failed cleanup preserves incoming edges for retry", "[concurrent][cleanup_progress]"
+) {
+    ConcurrentGraph graph(2, 3);
+    graph.add_edge(0, 1);
+    ConcurrentData data(2, 1);
+    const std::array rows{0.0f, 1.0f};
+    data.set_datum(0, std::span(rows).first<1>());
+    data.set_datum(1, std::span(rows).last<1>());
+    const std::array<size_t, 2> ids{100, 101};
+    ConcurrentIndex index(
+        std::move(graph), std::move(data), Idx{0}, Distance{}, ids, CleanupTestPool{}
+    );
+    index.set_max_candidates(8);
+    index.set_prune_to(3);
+    const std::array target{ids[1]};
+    CATCH_REQUIRE(index.delete_entries(target) == 1);
+    CleanupTestPool::before_batch = [] { throw std::runtime_error("pruning interrupted"); };
+    auto clear_callback =
+        svs::lib::make_scope_guard([]() noexcept { CleanupTestPool::before_batch = {}; });
+    CATCH_REQUIRE_THROWS_AS(index.consolidate(target), std::runtime_error);
+    CATCH_CHECK(index.is_deleted(1));
+    CATCH_CHECK(index.view_graph().get_node(0).size() == 1);
+    const auto before_retry =
+        index.add_points(make_dataset({2.0f}, 1), std::array<size_t, 1>{102}, true);
+    CATCH_CHECK(before_retry == std::vector<size_t>{2});
+    CATCH_REQUIRE(index.consolidate(target) == 1);
+    const auto edges = index.view_graph().get_node(0);
+    CATCH_CHECK(std::find(edges.begin(), edges.end(), Idx{1}) == edges.end());
+    const auto after_retry =
+        index.add_points(make_dataset({3.0f}, 1), std::array<size_t, 1>{103}, true);
+    CATCH_CHECK(after_retry == std::vector<size_t>{1});
+}
+
+// A filtered search reads the label of every candidate while writers insert, delete and
+// relabel. The filter passes even labels and the relabeler keeps flipping entries between
+// an even and an odd label, so an entry accepted under a label it has since lost must not
+// come back under the new one.
+CATCH_TEST_CASE(
+    "Concurrent MutableVamanaIndex filtered search during mutation", "[concurrent][index]"
+) {
+    const size_t total = kInitialPoints + kIncrementalPoints;
+    auto base = random_vectors(total, kDim, 1357);
+
+    std::vector<size_t> initial_ids(kInitialPoints);
+    std::iota(initial_ids.begin(), initial_ids.end(), 0);
+    auto initial_slice = std::vector<float>(
+        base.begin(), base.begin() + static_cast<long>(kInitialPoints * kDim)
+    );
+    auto index = build_index(initial_slice, kDim, initial_ids, kBuildThreads);
+
+    auto sp = index->get_search_parameters();
+    sp.buffer_config({100});
+
+    auto queries_raw = random_vectors(kNumQueries, kDim, 2468);
+    auto queries = make_dataset(queries_raw, kDim);
+
+    const auto passes = [](size_t id) { return id % 2 == 0; };
+    const auto never_cancel = svs::lib::Returns(svs::lib::Const<false>());
+    // Odd, and past every label the writer inserts.
+    const size_t relabel_offset = 2 * total + 1;
+    // The relabeler owns the labels with residue 0 modulo this stride.
+    constexpr size_t kStride = 40;
+    // What a filtered search writes to the result slots it could not fill.
+    constexpr auto padding = svs::type_traits::
+        sentinel_v<svs::Neighbor<size_t>, svs::distance::compare_t<Distance>>;
+
+    std::atomic<bool> writer_done{false};
+    std::atomic<size_t> searches_completed{0};
+    std::atomic<size_t> filter_violations{0};
+    std::atomic<size_t> bad_padding{0};
+    std::atomic<size_t> duplicate_ids{0};
+    std::atomic<size_t> failed_relabels{0};
+    std::atomic<size_t> exceptions{0};
+
+    std::thread writer{[&] {
+        try {
+            constexpr size_t kBatch = 250;
+            for (size_t offset = 0; offset < kIncrementalPoints; offset += kBatch) {
+                const size_t n = std::min(kBatch, kIncrementalPoints - offset);
+                add_batch(*index, base, kInitialPoints + offset, n);
+
+                // Retire passing labels: an even residue, never the relabeler's.
+                const size_t residue = 2 * ((offset / kBatch) % (kStride / 2 - 1) + 1);
+                std::vector<size_t> to_delete;
+                for (size_t id = residue; id < kInitialPoints; id += kStride) {
+                    to_delete.push_back(id);
+                }
+                index->delete_entries(to_delete);
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("writer threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+        writer_done.store(true);
+    }};
+
+    std::thread relabeler{[&] {
+        try {
+            // Stop only after an even number of passes, so every entry ends under its
+            // original label.
+            bool flipped = false;
+            while (!writer_done.load() || flipped) {
+                for (size_t id = 0; id < kInitialPoints; id += kStride) {
+                    const size_t from = flipped ? id + relabel_offset : id;
+                    const size_t to = flipped ? id : id + relabel_offset;
+                    if (index->replace_external_id(from, to) !=
+                        cc::ReplaceExternalIdResult::Ok) {
+                        failed_relabels.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                flipped = !flipped;
+                std::this_thread::yield();
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("relabeler threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+    }};
+
+    auto searcher = [&] {
+        try {
+            auto results = svs::QueryResult<size_t>{kNumQueries, kNumNeighbors};
+            std::unordered_set<size_t> seen_ids;
+            while (!writer_done.load(std::memory_order_relaxed)) {
+                index->search(results.view(), queries, sp, never_cancel, passes);
+                for (size_t q = 0; q < kNumQueries; ++q) {
+                    seen_ids.clear();
+                    for (size_t j = 0; j < kNumNeighbors; ++j) {
+                        const size_t id = results.index(q, j);
+                        // A relabel caught by the final re-check leaves padding anywhere
+                        // in the row, not only at its end.
+                        if (id == padding.id()) {
+                            if (results.distance(q, j) != padding.distance()) {
+                                bad_padding.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            continue;
+                        }
+                        if (!passes(id)) {
+                            filter_violations.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (!seen_ids.insert(id).second) {
+                            duplicate_ids.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                searches_completed.fetch_add(1, std::memory_order_relaxed);
+                // A batch search holds the index's thread pool for its whole duration and
+                // `add_points` needs it too: step aside so the writer is not starved.
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        } catch (const std::exception& e) {
+            CATCH_WARN("searcher threw: " << e.what());
+            exceptions.fetch_add(1);
+        }
+    };
+
+    std::vector<std::thread> searchers;
+    for (int i = 0; i < 2; ++i) {
+        searchers.emplace_back(searcher);
+    }
+    writer.join();
+    relabeler.join();
+    for (auto& t : searchers) {
+        t.join();
+    }
+
+    CATCH_INFO("filtered searches completed: " << searches_completed.load());
+    CATCH_REQUIRE(exceptions.load() == 0);
+    CATCH_REQUIRE(failed_relabels.load() == 0);
+    CATCH_REQUIRE(filter_violations.load() == 0);
+    CATCH_REQUIRE(bad_padding.load() == 0);
+    CATCH_REQUIRE(duplicate_ids.load() == 0);
+    CATCH_REQUIRE(searches_completed.load() > 0);
+
+    // Quiescent again, the filtered search must still find the passing neighbors.
+    std::unordered_set<size_t> live;
+    index->on_ids([&](size_t id) {
+        if (passes(id)) {
+            live.insert(id);
+        }
+    });
+    auto truth = ground_truth(base, live, queries_raw, kDim, kNumNeighbors);
+    auto results = svs::QueryResult<size_t>{kNumQueries, kNumNeighbors};
+    index->search(results.view(), queries, sp, never_cancel, passes);
+    const double recall = recall_at_k(results, truth);
+    CATCH_INFO("post-mutation filtered recall@" << kNumNeighbors << " = " << recall);
+    CATCH_REQUIRE(recall > 0.85);
 }
