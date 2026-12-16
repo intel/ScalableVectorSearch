@@ -63,6 +63,8 @@ void run(const char* pool_name, Pool pool, size_t workers, size_t replicate) {
     Index index(
         std::move(graph), std::move(data), uint32_t{0}, Distance{}, ids, std::move(pool)
     );
+    index.set_max_candidates(8);
+    index.set_prune_to(4);
     if (index.delete_entries(targets) != groups)
         throw std::runtime_error("delete count");
 
