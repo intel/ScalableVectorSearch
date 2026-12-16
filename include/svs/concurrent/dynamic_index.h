@@ -111,9 +111,9 @@ enum class SlotMetadata : uint8_t {
     Valid = 0x01,
     Deleted = 0x02,
     // Reserved by an in-flight add_points
-    Pending = 0x03,
+    Pending = 0x04,
     // A repair has claimed the slot and is removing its incoming edges.
-    Consolidating = 0x04,
+    Consolidating = 0x05,
 };
 
 template <SlotMetadata Metadata> inline constexpr std::string_view name();
@@ -1536,10 +1536,8 @@ class MutableVamanaIndex {
     }
 
     bool is_deleted(size_t i) const {
-        // True only for slots that have been soft-deleted. Pending (in-flight
-        // add) and Empty are NOT deleted: consolidate must not prune them out
-        // of other nodes' adjacency lists, and search already filters
-        // non-Valid slots via ValidBuilder.
+        // A slot remains logically deleted while Consolidating. Graph repair
+        // uses should_remove in consolidate_locked() to decide which edges to drop.
         auto state = std::atomic_ref<SlotMetadata>(const_cast<SlotMetadata&>(status_[i]))
                          .load(std::memory_order_acquire);
         return state == SlotMetadata::Deleted || state == SlotMetadata::Consolidating;
@@ -1677,20 +1675,30 @@ class MutableVamanaIndex {
 
         retire_deleted_anchor();
 
-        auto ids_deleted = tsl::robin_set<Idx>{};
+        // Leave later deletions eligible for routing. Claiming them all at once
+        // can make each source walk the entire connected region of deleted slots.
+        const size_t repair_batch_size = threadpool_.size();
+        auto repair_batch = tsl::robin_set<Idx>{};
         std::vector<Idx> ids_empty;
         for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
-            if (status_[i] == SlotMetadata::Deleted) {
-                ids_deleted.insert(lib::narrow_cast<Idx>(i));
-                ids_empty.push_back(lib::narrow_cast<Idx>(i));
-            } else if (status_[i] == SlotMetadata::Empty) {
-                ids_empty.push_back(lib::narrow_cast<Idx>(i));
+            const auto state = status_[i];
+            if (state != SlotMetadata::Deleted && state != SlotMetadata::Empty) {
+                continue;
+            }
+            const auto id = lib::narrow_cast<Idx>(i);
+            ids_empty.push_back(id);
+            if (state == SlotMetadata::Deleted) {
+                repair_batch.insert(id);
+                if (repair_batch.size() == repair_batch_size) {
+                    consolidate_locked(repair_batch);
+                    repair_batch.clear();
+                }
             }
         }
+        if (!repair_batch.empty()) {
+            consolidate_locked(repair_batch);
+        }
 
-        // Consolidate first, under the same exclusive lock. This folds any
-        // outstanding soft-deletes (including the old anchor) into the graph.
-        consolidate_locked(ids_deleted);
         for (auto id : ids_empty) {
             graph_.clear_node(id);
         }
@@ -1953,8 +1961,8 @@ class MutableVamanaIndex {
             return state == SlotMetadata::Empty || state == SlotMetadata::Consolidating;
         };
 
-        // Perform graph consolidation over the in-neighbors of `deleted`, discovered via
-        // the reverse-edge index.
+        // Repair can link to unclaimed Deleted slots so walks stop at queued
+        // deletions. Insertion allows a Deleted target only if it is the anchor.
         concurrent::consolidate(
             graph_,
             data_,

@@ -327,15 +327,17 @@ class GraphConsolidator {
     ) {
         const size_t num_work = work_ids.size();
         const size_t update_batch_size = std::min(params_.update_batch_size, num_work);
-        const size_t thread_batch_size = 500;
+        const size_t num_threads = threadpool_.size();
 
-        threads::SequentialTLS<ConsolidateThreadLocal<I>> tls{threadpool_.size()};
+        threads::SequentialTLS<ConsolidateThreadLocal<I>> tls{num_threads};
 
         size_t start = 0;
         while (start < num_work) {
             size_t stop = std::min(num_work, start + update_batch_size);
             auto global_ids = std::span<const I>(work_ids).subspan(start, stop - start);
             threads::UnitRange<size_t> local_range{0, global_ids.size()};
+            const size_t thread_batch_size =
+                std::min<size_t>(500, lib::div_round_up(global_ids.size(), num_threads));
 
             threads::parallel_for(
                 threadpool_,
