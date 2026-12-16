@@ -106,3 +106,7 @@ check CleanupProgress SerialDisjointProgress IndependentPruned temporal
 check CleanupProgress SerialOverlapProgress IndependentPruned temporal
 check CleanupProgress OwnedDisjointProgress
 check CleanupProgress OwnedOverlapProgress
+
+check CleanupSharedSource CleanupSharedSource
+check CleanupSharedSource CleanupUnlockedSource NoLostPrune
+check CleanupSharedSource CleanupLostRetry RetryReclaims temporal

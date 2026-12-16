@@ -219,3 +219,24 @@ Slot reuse, compaction, exceptions, shared incoming sources and thread pool
 scheduling are outside this projection.
 The C++ regression in #524 pauses A before its pruning job and observes the actual
 incoming edge to Y after B's pruning job.
+
+[CleanupSharedSource.tla](CleanupSharedSource.tla) adds a shared incoming
+source and an interruption after collection. Each read/commit pair owns that
+source's node lock. The unlocked control can restore an edge from a stale
+adjacency snapshot. An interrupted cleaner releases its claim and leaves the
+reverse record available. The bounded model allows one interruption per target
+and checks that fair retries reclaim both interrupted targets. A control that
+clears reverse records during collection loses this retry path. The C++ regression
+also checks that an insertion cannot reuse the interrupted slot until retry.
+
+The optional cleanup benchmark uses 4,096 deleted targets with distinct incoming
+sources, fixed batches of 16, and one concurrent batch-search caller. It compares
+the default four-thread native pool with a caller-inline pool at 1, 2, 4 and 8
+cleaners. Each row reports uniquely reclaimed slots per second, search p99 in
+microseconds, and the number of searches in that sample. These are end-to-end
+workload numbers. The pools differ in both dispatch and internal parallelism.
+
+```sh
+cmake --build build-experiments --target cleanup-pools -j4
+./build-experiments/cleanup-pools
+```
