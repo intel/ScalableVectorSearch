@@ -18,8 +18,10 @@
 
 // stdlib
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 // Include the flat index to spin-up exhaustive searches on demand.
 #include "svs/index/flat/flat.h"
@@ -92,6 +94,20 @@ inline constexpr std::string_view name(SlotMetadata metadata) {
 }
 // clang-format on
 
+///
+/// @brief What the concurrent index's `delete_entries()` reports for a later
+/// `consolidate_edges_of()`.
+///
+/// Internal IDs change only when the index is compacted, so the IDs are valid only
+/// while `epoch` matches the index.
+///
+struct DeleteResponse {
+    /// Internal IDs of the entries the call deleted.
+    std::vector<size_t> internal_ids;
+    /// Compaction epoch of the index when they were deleted.
+    size_t epoch = 0;
+};
+
 class ValidBuilder {
   public:
     ValidBuilder(const std::vector<SlotMetadata>& status)
@@ -107,6 +123,28 @@ class ValidBuilder {
 
   private:
     const std::vector<SlotMetadata>& status_;
+};
+
+// Separate template so the regular search compiles without any filter check.
+template <typename Filter> class FilteredValidBuilder {
+  public:
+    FilteredValidBuilder(const IDTranslator& translator, const Filter& filter)
+        : translator_{translator}
+        , filter_{filter} {}
+
+    template <typename I>
+    constexpr PredicatedSearchNeighbor<I> operator()(I i, float distance) const {
+        using id_type = typename IDTranslator::external_id_type;
+        constexpr id_type invalid_id = std::numeric_limits<id_type>::max();
+        // delete_entries clears the translator entry, so a missing id means deleted.
+        auto id = translator_.get_external_or(i, invalid_id);
+        bool valid = id != invalid_id && filter_(id);
+        return PredicatedSearchNeighbor<I>(i, distance, valid);
+    }
+
+  private:
+    const IDTranslator& translator_;
+    const Filter& filter_;
 };
 
 namespace detail {
@@ -636,7 +674,7 @@ class MutableVamanaIndex {
     ///
     /// @brief Translate in-place a collection of internal IDs to external IDs.
     ///
-    /// @param ids The ``DenseArray`` of internal IDs to modify.
+    /// @param ids The internal IDs to modify.
     ///
     /// Modifies each entry in `ids` in place, assumes that entry is an internal ID and
     /// remaps it to its external ID.
@@ -652,25 +690,20 @@ class MutableVamanaIndex {
     /// (2) All entries in `ids` should have valid translations. Otherwise, this function's
     ///     behavior is undefined.
     ///
-    template <class Dims, class Base>
-        requires(std::tuple_size_v<Dims> == 2)
-    void translate_to_external(DenseArray<size_t, Dims, Base>& ids) {
+    void translate_to_external(std::span<size_t> ids) {
         // N.B.: lib::narrow_cast should be valid because the origin of the IDs is internal.
         constexpr size_t invalid_id =
             type_traits::sentinel_v<Neighbor<size_t>, std::less<>>.id();
         threads::parallel_for(
             threadpool_,
-            threads::StaticPartition{getsize<0>(ids)},
+            threads::StaticPartition{ids.size()},
             [&](const auto is, uint64_t /*tid*/) {
                 for (auto i : is) {
-                    for (size_t j = 0, jmax = getsize<1>(ids); j < jmax; ++j) {
-                        // Skip the invalid-neighbor marker padding a short row.
-                        if (ids.at(i, j) == invalid_id) {
-                            continue;
-                        }
-                        auto internal = lib::narrow_cast<Idx>(ids.at(i, j));
-                        ids.at(i, j) = translate_internal_id(internal);
+                    // Skip the invalid-neighbor marker padding a short row.
+                    if (ids[i] == invalid_id) {
+                        continue;
                     }
+                    ids[i] = translate_internal_id(lib::narrow_cast<Idx>(ids[i]));
                 }
             }
         );
@@ -709,15 +742,37 @@ class MutableVamanaIndex {
 
     // Return a `greedy_search` compatible builder for this index.
     // This is an internal method, mostly used to help implement the batch iterator.
-    ValidBuilder internal_search_builder() const { return ValidBuilder{status_}; }
+    ValidBuilder internal_search_builder(const AcceptAll& SVS_UNUSED(filter) = {}) const {
+        return ValidBuilder{status_};
+    }
 
+    template <typename Filter>
+    FilteredValidBuilder<Filter> internal_search_builder(const Filter& filter) const {
+        return FilteredValidBuilder<Filter>{translator_, filter};
+    }
+
+    // The search of a query ends when `done` is satisfied, or early when `early` asks for
+    // it: it then keeps the results it found, so a query starting after that has none.
+    // `completed` is cleared if it ended early.
+    template <
+        typename Builder,
+        typename Early = lib::ReturnsFalseType,
+        typename Done = DefaultStop>
     auto greedy_search_closure(
+        const Builder& builder,
         GreedySearchPrefetchParameters prefetch_parameters,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        bool& completed,
+        const Early& early = Early{},
+        const Done& done = Done{}
     ) const {
-        return [&, prefetch_parameters](
-                   const auto& query, auto& accessor, auto& distance, auto& buffer
-               ) {
+        return [&,
+                prefetch_parameters,
+                builder](const auto& query, auto& accessor, auto& distance, auto& buffer) {
+            if (early()) {
+                buffer.clear();
+                completed = false;
+                return;
+            }
             // Perform the greedy search using the provided resources.
             greedy_search(
                 graph_,
@@ -727,10 +782,11 @@ class MutableVamanaIndex {
                 distance,
                 buffer,
                 vamana::EntryPointInitializer<Idx>{lib::as_const_span(entry_point_)},
-                internal_search_builder(),
+                builder,
                 prefetch_parameters,
-                cancel
+                EarlyStop{done, early}
             );
+            completed &= done(buffer);
             // Take a pass over the search buffer to remove any deleted elements that
             // might remain.
             buffer.cleanup();
@@ -738,33 +794,41 @@ class MutableVamanaIndex {
     }
 
     // Single Search
-    template <typename Query>
-    void search(
-        const Query& query,
-        scratchspace_type& scratch,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <typename Query, typename Cancel = lib::ReturnsFalseType>
+    bool search(
+        const Query& query, scratchspace_type& scratch, const Cancel& cancel = Cancel{}
     ) const {
+        bool completed = true;
         extensions::single_search(
             data_,
             scratch.buffer,
             scratch.scratch,
             query,
-            greedy_search_closure(scratch.prefetch_parameters, cancel),
-            *this,
-            cancel
+            greedy_search_closure(
+                internal_search_builder(), scratch.prefetch_parameters, completed, cancel
+            )
         );
+        return completed;
     }
 
     // If ``cancel`` returns ``true``, ``results`` holds the (external) neighbors found so
     // far, followed by the invalid-neighbor marker. See ``VamanaIndex::search``. A search
     // reaching fewer points than requested pads its row the same way.
-    template <typename I, data::ImmutableMemoryDataset Queries>
-    void search(
+    /// See ``VamanaIndex::search`` for the returned value.
+    template <
+        typename I,
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool search(
         QueryResultView<I> results,
         const Queries& queries,
         const search_parameters_type& sp,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
     ) {
+        std::atomic<bool> completed{true};
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{queries.size()},
@@ -783,6 +847,7 @@ class MutableVamanaIndex {
 
                 auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
 
+                bool thread_completed = true;
                 extensions::per_thread_batch_search(
                     data_,
                     buffer,
@@ -790,10 +855,16 @@ class MutableVamanaIndex {
                     queries,
                     results,
                     threads::UnitRange{is},
-                    greedy_search_closure(prefetch_parameters, cancel),
-                    *this,
-                    cancel
+                    greedy_search_closure(
+                        internal_search_builder(filter),
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    )
                 );
+                if (!thread_completed) {
+                    completed = false;
+                }
             }
         );
 
@@ -801,7 +872,8 @@ class MutableVamanaIndex {
         // Perform one more pass to convert these to external ids.
         // This also runs when the search was cancelled so that the partial results are
         // external; slots holding the invalid-neighbor marker are left untouched.
-        translate_to_external(results.indices());
+        translate_to_external({results.indices().begin(), results.indices().size()});
+        return completed;
     }
 
     ///
@@ -828,7 +900,7 @@ class MutableVamanaIndex {
 
         // After the search procedure, the indices in `results` are internal.
         // Perform one more pass to convert these to external ids.
-        translate_to_external(result.indices());
+        translate_to_external({result.indices().begin(), result.indices().size()});
     }
 
     ///
@@ -1013,12 +1085,14 @@ class MutableVamanaIndex {
         return ids.size();
     }
 
+  private:
     void delete_entry(size_t i) {
         SlotMetadata& meta = getindex(status_, i);
         assert(meta == SlotMetadata::Valid);
         meta = SlotMetadata::Deleted;
     }
 
+  public:
     bool is_deleted(size_t i) const { return status_[i] != SlotMetadata::Valid; }
 
     Idx entry_point() const {

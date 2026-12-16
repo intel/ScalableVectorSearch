@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -43,6 +44,17 @@ struct IndexVamana : public Index {
     std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel,
+        std::atomic<bool>* hit_rate_stopped
+    ) override;
+
+    void search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter
     ) override;
@@ -97,6 +109,17 @@ struct DynamicIndexVamana : public DynamicIndex {
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel,
+        std::atomic<bool>* hit_rate_stopped
+    ) override;
+
+    void search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter
     ) override;
 
@@ -134,6 +157,10 @@ struct DynamicIndexVamana : public DynamicIndex {
 
     void consolidate() override;
 
+    size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) override;
+
+    size_t consolidate_edges_of(const DeleteResponse& response) override;
+
     void compact(size_t batchsize) override;
 
     size_t get_num_threads() const override {
@@ -159,6 +186,8 @@ struct DynamicIndexVamana : public DynamicIndex {
     }
 
   protected:
+    // Samples live IDs from the tracked ID range for filter hit-rate estimation.
+    std::function<size_t()> make_sample_generator() const;
     void track_id_range(std::span<const size_t> ids);
     size_t delete_points_unlocked(std::span<const size_t> ids);
     void compact_unlocked(size_t batchsize);
@@ -166,11 +195,7 @@ struct DynamicIndexVamana : public DynamicIndex {
 
 /// Dynamic index backed by svs::ConcurrentDynamicVamana.
 ///
-/// The index synchronizes add/delete/consolidate/compact itself, so they take the shared
-/// lock alongside searches. save() also takes the shared lock: the index excludes its own
-/// writers while saving. Operations that are not thread-safe in the index
-/// (set_num_threads) and whole-index reads (memory breakdown, use as a conversion source)
-/// take the exclusive lock.
+/// See `svs_sync_kind` for the handle's locking contract.
 struct ConcurrentIndexVamana : public DynamicIndexVamana {
     ConcurrentIndexVamana(
         const IndexBuilder& builder, svs::DynamicVamana&& index, svs_sync_kind_t sync_kind
@@ -179,6 +204,17 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
     std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel,
+        std::atomic<bool>* hit_rate_stopped
+    ) override;
+
+    void search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter
     ) override;
@@ -204,9 +240,13 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         index.consolidate();
     }
 
+    size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) override;
+
+    size_t consolidate_edges_of(const DeleteResponse& response) override;
+
     void compact(size_t batchsize) override {
-        // exclusive lock prevents potential deadlock in case of custom threadpool takes
-        // internal mutex in parallel_for method
+        // Drain filtered searches before taking the storage lock. Their pool workers
+        // can wait for that lock while compaction needs the same pool to finish.
         auto lock = write_lock();
         compact_unlocked(batchsize);
     }

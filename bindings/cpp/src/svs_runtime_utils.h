@@ -16,14 +16,17 @@
 
 #pragma once
 
+#include "grouped_topk.h"
 #include "svs/runtime/api_defs.h"
 
 #include <svs/core/data.h>
 #include <svs/core/distance.h>
+#include <svs/core/filter.h>
 #include <svs/core/query_result.h>
 #include <svs/extensions/vamana/scalar.h>
 #include <svs/lib/exception.h>
 #include <svs/lib/float16.h>
+#include <svs/lib/misc.h>
 #include <svs/orchestrators/dynamic_vamana.h>
 #include <svs/quantization/scalar/scalar.h>
 
@@ -53,8 +56,10 @@ inline bool lvq_leanvec_enabled() { return false; }
 
 #include <algorithm>
 #include <concepts>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <type_traits>
 #include <variant>
@@ -425,35 +430,6 @@ auto dispatch_storage_kind(StorageKind kind, F&& f, Args&&... args) {
 }
 } // namespace storage
 
-// Predict how many more items need to be processed to reach the goal,
-// based on the observed hit rate so far.
-// If no hits yet, returns `hint` unchanged.
-// Result is capped at `max_value` (e.g., number of vectors in the index).
-inline size_t predict_further_processing(
-    size_t processed, size_t hits, size_t goal, size_t hint, size_t max_value
-) {
-    if (hits == 0 || hits >= goal) {
-        return std::min(hint, max_value);
-    }
-    float batch_size = static_cast<float>(goal - hits) * processed / hits;
-    return std::min(std::max(static_cast<size_t>(batch_size), size_t{1}), max_value);
-}
-
-// Check if the filtered search should stop early based on the observed hit rate.
-// Returns true if the hit rate is below the threshold, meaning the caller should
-// give up and let the caller fall back to exact search.
-inline bool
-should_stop_filtered_search(size_t total_checked, size_t found, float filter_stop) {
-    if (filter_stop <= 0 || total_checked == 0) {
-        return false;
-    }
-    if (found == 0) {
-        return true;
-    }
-    float hit_rate = static_cast<float>(found) / total_checked;
-    return hit_rate < filter_stop;
-}
-
 // Default number of IDs to sample when estimating filter hit rate.
 constexpr size_t kFilterSampleSize = 200;
 
@@ -514,8 +490,149 @@ pad_empty_results(svs::QueryResultView<size_t>& result, size_t num_queries, size
     }
 }
 
+// filtered_search() marks missing neighbors with id SIZE_MAX but a metric-dependent
+// "worst" distance (e.g. -FLT_MAX for IP/cosine). Rewrite to the runtime contract
+// {SIZE_MAX, +inf} for every metric.
+inline void normalize_filtered_padding(
+    svs::QueryResultView<size_t>& result, size_t num_queries, size_t k
+) {
+    for (size_t i = 0; i < num_queries; ++i) {
+        for (size_t j = 0; j < k; ++j) {
+            if (result.index(i, j) == size_t(-1)) {
+                result.set(Neighbor{Unspecify<size_t>(), Unspecify<float>()}, i, j);
+            }
+        }
+    }
+}
+
+// Top-k search with the filter applied inside the graph search (no batch iterator).
+// When `filter_stop > 0` the search gives up and every row is returned empty if the hit
+// rate falls below `filter_stop`: either that of a sample of ids taken before the search
+// (when `filter_estimate_batch`), or that of the ids the search checks, over all queries
+// of the call and judged once enough ids were checked.
+template <typename Index, typename SearchParams, typename IsValid>
+void filtered_topk_search(
+    Index& index,
+    svs::QueryResultView<size_t> result,
+    svs::data::ConstSimpleDataView<float> queries,
+    SearchParams sp,
+    const IDFilter& filter,
+    float filter_stop,
+    bool filter_estimate_batch,
+    IsValid is_valid
+) {
+    const size_t k = result.n_neighbors();
+    // Keep the iterator path's effective window: at least k results are looked for even
+    // when the requested window is smaller than k.
+    if (sp.buffer_config_.get_search_window_size() < k) {
+        sp.buffer_config({k, std::max(k, sp.buffer_config_.get_total_capacity())});
+    }
+    if (filter_stop <= 0.0f) {
+        index.filtered_search(
+            result, queries, sp, svs::lib::ReturnsFalseType{}, std::cref(filter)
+        );
+        normalize_filtered_padding(result, queries.size(), k);
+        return;
+    }
+    if (filter_estimate_batch) {
+        const auto [sampled, sample_hits] = sample_filter_hits(
+            filter, index.size(), is_valid, sample_size_for_filter_stop(filter_stop)
+        );
+        if (should_stop_filtered_search(sampled, sample_hits, filter_stop)) {
+            pad_empty_results(result, queries.size(), k);
+            return;
+        }
+    }
+    // Queries running side by side start around the same entry points: judge the rate
+    // only after each of them could bring a sample of its own.
+    const auto num_concurrent_queries =
+        std::max<size_t>(std::min(queries.size(), index.get_num_threads()), 1);
+    const auto hit_rate = svs::HitRateFilter{
+        filter,
+        filter_stop,
+        num_concurrent_queries * std::max(k, sample_size_for_filter_stop(filter_stop))};
+    if (!index.filtered_search(result, queries, sp, hit_rate.cancel(), hit_rate.filter())) {
+        pad_empty_results(result, queries.size(), k);
+        return;
+    }
+    normalize_filtered_padding(result, queries.size(), k);
+}
+
 inline svs::threads::ThreadPoolHandle default_threadpool() {
     return svs::threads::ThreadPoolHandle(svs::threads::OMPThreadPool(omp_get_max_threads())
+    );
+}
+
+// Rethrows the first exception from `f` after the region; the OpenMP pool has no handler.
+template <typename Pool, typename Partition, typename F>
+void parallel_for_rethrow(Pool& pool, Partition&& partition, F&& f) {
+    std::exception_ptr first;
+    std::mutex mutex;
+    svs::threads::parallel_for(
+        pool,
+        std::forward<Partition>(partition),
+        [&](const auto& range, uint64_t tid) {
+            try {
+                f(range, tid);
+            } catch (...) {
+                std::lock_guard lock{mutex};
+                if (!first) {
+                    first = std::current_exception();
+                }
+            }
+        }
+    );
+    if (first) {
+        std::rethrow_exception(first);
+    }
+}
+
+inline std::function<bool(float, float)> distance_closer(MetricType metric) {
+    svs::DistanceDispatcher dispatcher(to_svs_distance(metric));
+    return dispatcher([](auto&& dist) {
+        return std::function<bool(float, float)>{svs::distance::comparator(dist)};
+    });
+}
+
+// Grouped top-k for every query; rows are padded to `k`.
+template <typename Index, typename Compare>
+void grouped_search(
+    Index& index,
+    svs::QueryResultView<size_t>& result,
+    const svs::data::ConstSimpleDataView<float>& queries,
+    size_t k,
+    IDFilter* filter,
+    float filter_stop,
+    const IDGrouper& grouper,
+    const Compare& closer,
+    size_t initial_batch_size,
+    size_t max_batch_size
+) {
+    auto closure = [&](const auto& range, uint64_t SVS_UNUSED(tid)) {
+        for (auto i : range) {
+            auto iterator = index.batch_iterator(queries.get_datum(i));
+            auto best = grouped_topk(
+                iterator,
+                k,
+                filter,
+                filter_stop,
+                grouper,
+                closer,
+                initial_batch_size,
+                max_batch_size
+            );
+            size_t found = 0;
+            for (; found < best.size(); ++found) {
+                result.set(best[found], i, found);
+            }
+            for (size_t j = found; j < k; ++j) {
+                result.set(Neighbor{Unspecify<size_t>(), Unspecify<float>()}, i, j);
+            }
+        }
+    };
+    auto threadpool = default_threadpool();
+    parallel_for_rethrow(
+        threadpool, svs::threads::StaticPartition{queries.size()}, closure
     );
 }
 } // namespace svs::runtime
