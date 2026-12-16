@@ -82,8 +82,11 @@ share nothing.
 You may call `compact()` at any time, but it blocks all other work. It makes the
 storage smaller, so it must wait for every reader to finish first. It consolidates
 its targets before moving slots. Online consolidation prunes the graph alongside
-searches and adds, then takes
-the storage lock exclusively to reclaim the slots. Iterators discard cached
+searches, adds and other cleaners. Concurrent cleaners claim individual
+targets and skip slots already claimed by another call. The reverse-edge list
+stays available until reclamation so a failed prune can be retried. Each cleaner
+drops its shared storage lock after pruning, then takes it exclusively to reclaim
+its targets. Iterators discard cached
 internal IDs on the next call after reclamation or compaction.
 
 `save()` takes `save_gatekeeper_` and `save_mutex_` exclusive, so writers wait
@@ -147,7 +150,8 @@ There are three groups:
 | --- | --- | --- |
 | `save_mutex_` | the index state stays unchanged while `save()` writes it | `save()` only |
 | `save_gatekeeper_` | new writers wait behind a pending `save()` | `save()` only |
-| `maintenance_mutex_` (plain mutex) | ownership of a cleanup work set | consolidation and compaction |
+| `maintenance_mutex_` | slot layout through online pruning and reclamation | compaction |
+| `cleanup_claim_mutex_` (plain mutex) | per-slot claims during selection and release | online consolidation |
 | `compact_mutex_` | storage lifetime and slot identity | compaction and online slot reclamation |
 | `translator_mutex_` | the two id hash maps | `add_points`, `consolidate`, `compact`, `replace_external_id` |
 | `pending_insertions_mutex_` | `pending_insertions_` | `add_points` |
@@ -169,6 +173,7 @@ deadlock.
 save_gatekeeper_ -> save_mutex_ -> [maintenance_mutex_] -> compact_gatekeeper_ -> compact_mutex_
 compact_mutex_ -> slot_alloc_mutex_
 compact_mutex_ -> translator_mutex_
+compact_mutex_ -> cleanup_claim_mutex_
 l2e_mutex_     -> e2l_mutex_          (multi index)
 ```
 

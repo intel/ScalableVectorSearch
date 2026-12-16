@@ -295,9 +295,12 @@ class MutableVamanaIndex {
     // storage lock. Readers hold the gate only while acquiring compact_mutex_.
     std::unique_ptr<std::shared_mutex> compact_gatekeeper_{
         std::make_unique<std::shared_mutex>()};
-    // One maintenance operation owns the reverse-edge work set until it has
-    // reclaimed its targets. Searches and adds can overlap the graph-pruning phase.
-    std::unique_ptr<std::mutex> maintenance_mutex_{std::make_unique<std::mutex>()};
+    // Compaction changes slot identities. Online cleaners pin them in shared mode.
+    std::unique_ptr<std::shared_mutex> maintenance_mutex_{
+        std::make_unique<std::shared_mutex>()};
+    // Acquired inside compact_mutex_ when claiming or releasing a target.
+    std::unique_ptr<std::mutex> cleanup_claim_mutex_{std::make_unique<std::mutex>()};
+    tsl::robin_set<Idx> cleanup_claims_;
     // Protected by compact_mutex_ exclusive on update. A response can still
     // clean its untouched slots after an unrelated partial reclamation.
     size_t storage_epoch_ = 0;
@@ -1833,8 +1836,9 @@ class MutableVamanaIndex {
     ///// Mutation
     void consolidate() {
         auto save_lock = lock_save_shared();
-        std::lock_guard maintenance_lock{*maintenance_mutex_};
-        consolidate_online(deleted_slots());
+        std::shared_lock maintenance_lock{*maintenance_mutex_};
+        auto storage_lock = lock_storage_shared();
+        consolidate_online(deleted_slots(), storage_lock);
     }
 
     // Caller already owns storage exclusively.
@@ -1862,16 +1866,51 @@ class MutableVamanaIndex {
         return deleted;
     }
 
-    // maintenance_mutex_ pins the layout and excludes other cleaners. Drain
-    // old searches/builders only after pruning, before a slot becomes Empty.
-    void consolidate_online(const tsl::robin_set<Idx>& deleted) {
-        if (deleted.empty()) {
-            return;
+    // Select under shared storage ownership so the slot cannot be recycled
+    // between target validation and claiming it.
+    size_t consolidate_online(
+        tsl::robin_set<Idx> targets, std::shared_lock<std::shared_mutex>& storage_lock
+    ) {
+        tsl::robin_set<Idx> owned;
+        auto release_claims = [&]() noexcept {
+            std::lock_guard lock{*cleanup_claim_mutex_};
+            for (auto id : owned) {
+                cleanup_claims_.erase(id);
+            }
+        };
+        {
+            std::lock_guard lock{*cleanup_claim_mutex_};
+            for (auto id : targets) {
+                if (!cleanup_claims_.contains(id)) {
+                    owned.insert(id);
+                }
+            }
+            try {
+                for (auto id : owned) {
+                    cleanup_claims_.insert(id);
+                }
+            } catch (...) {
+                for (auto id : owned) {
+                    cleanup_claims_.erase(id);
+                }
+                throw;
+            }
         }
-        prune_deleted(deleted);
+        if (owned.empty()) {
+            return 0;
+        }
+
+        // Keep the claim through pruning and reclamation. In particular, a
+        // concurrent caller may process its other targets while this one prunes.
+        auto release = lib::make_dismissable_scope_guard(release_claims);
+        prune_deleted(owned);
+        storage_lock.unlock();
         std::lock_guard gatekeeper_lock{*compact_gatekeeper_};
-        std::lock_guard storage_lock{*compact_mutex_};
-        reclaim_deleted(deleted, true);
+        std::lock_guard exclusive_storage{*compact_mutex_};
+        reclaim_deleted(owned, true);
+        release_claims();
+        release.dismiss();
+        return owned.size();
     }
 
     void prune_deleted(const tsl::robin_set<Idx>& deleted) {
@@ -1933,6 +1972,7 @@ class MutableVamanaIndex {
                 // An Empty slot has an empty list. Clear it first: once the slot
                 // is Empty, an add may reuse it.
                 graph_.clear_node(i);
+                graph_.reverse_edges()->reset_node(i);
                 if (online) {
                     reclaimed_at_[i] = storage_epoch_;
                 }
@@ -1958,11 +1998,13 @@ class MutableVamanaIndex {
     ///   unlinked and set to `Empty`, except for the routing anchor: that single
     ///   Deleted slot remains traversable, but never returnable, until `compact()`.
     ///
-    /// @returns The number of listed IDs that were consolidated.
+    /// Concurrent calls skip targets already claimed by another cleaner.
+    /// @returns The number of listed IDs that were consolidated by this call.
     ///
     template <typename T> size_t consolidate(const T& ids) {
         auto save_lock = lock_save_shared();
-        std::lock_guard maintenance_lock{*maintenance_mutex_};
+        std::shared_lock maintenance_lock{*maintenance_mutex_};
+        auto storage_lock = lock_storage_shared();
 
         // Collect the internal slots of the listed, already-soft-deleted IDs.
         tsl::robin_set<Idx> targets{};
@@ -1980,11 +2022,7 @@ class MutableVamanaIndex {
             }
         }
 
-        if (targets.empty()) {
-            return 0;
-        }
-        consolidate_online(targets);
-        return targets.size();
+        return consolidate_online(std::move(targets), storage_lock);
     }
 
     ///
@@ -2006,7 +2044,8 @@ class MutableVamanaIndex {
     ///
     size_t consolidate_edges_of(const DeleteResponse& response) {
         auto save_lock = lock_save_shared();
-        std::lock_guard maintenance_lock{*maintenance_mutex_};
+        std::shared_lock maintenance_lock{*maintenance_mutex_};
+        auto storage_lock = lock_storage_shared();
         if (response.epoch < last_compaction_ || response.epoch > storage_epoch_) {
             // compaction was launched between delete and consolidate calls
             return 0;
@@ -2021,11 +2060,7 @@ class MutableVamanaIndex {
             }
         }
 
-        if (targets.empty()) {
-            return 0;
-        }
-        consolidate_online(targets);
-        return targets.size();
+        return consolidate_online(std::move(targets), storage_lock);
     }
 
     ///// Saving
