@@ -200,7 +200,7 @@ expected diagnostic. The publication models cover a single use of a slot.
 
 [CleanupProgress.tla](CleanupProgress.tla) composes two instances of EdgeCleanup.
 Each deleted slot starts with one live incoming edge from a distinct source.
-Cleaner A takes the reverse list for X. Cleaner B requests Y, or both X and Y.
+Cleaner A collects the incoming sources for X. Cleaner B requests Y, or both X and Y.
 The safety runs let both callers advance. The progress runs pause A immediately
 before pruning X and check that B eventually removes the incoming edge to Y.
 Weak fairness applies to the remaining enabled steps, so scheduling alone
@@ -212,8 +212,10 @@ cannot starve B. Returning from the entire call is outside this progress propert
 | Call-wide mutex | Pass | Counterexample / counterexample |
 | One cleaner per target | Pass | Pass / pass |
 
-The ownership variant assumes B can process an available target while another
-target in its batch is claimed. It specifies a candidate protocol. Slot reuse,
-compaction, shared incoming sources and throughput are outside this projection.
+The ownership variant matches the C++ claim, prune and reclaim phases. B skips
+X while A owns it. Reverse entries remain available until reclamation, and
+reclamation requires every active pruner to drop its shared storage lock.
+Slot reuse, compaction, exceptions, shared incoming sources and thread pool
+scheduling are outside this projection.
 The C++ regression in #524 pauses A before its pruning job and observes the actual
 incoming edge to Y after B's pruning job.

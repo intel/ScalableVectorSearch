@@ -45,7 +45,7 @@ jobs:
           curl --fail --location --retry 3 -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           sha256sum -c <<'SUMS'
           2659fc3bfb3955c118e727346c4d894799c69cfbbc2238f6d625fd4f5ad2d929  lean.tar.zst
-          f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a  tla2tools.jar
+          b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  tla2tools.jar
           SUMS
           tar --zstd -xf lean.tar.zst
           echo "$RUNNER_TEMP/lean-4.12.0-linux/bin" >> "$GITHUB_PATH"

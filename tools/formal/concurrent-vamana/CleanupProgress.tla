@@ -34,19 +34,27 @@ Idle(c) == /\ cx[c] \in {"idle","end"} /\ cy[c] \in {"idle","end"}
 Finished(c) == IF c = "A" THEN dx = "empty" ELSE dy = "empty" /\ (~Overlap \/ dx = "empty")
 CanSelect(c) == Protocol # "serial" \/ (\A d \in Workers \ {c} :
     (cx[d] = "idle" /\ cy[d] = "idle") \/ (Idle(d) /\ Finished(d)))
+\* Shared storage protects all active pruners. Reclamation takes it exclusively.
+OwnTargets == Protocol = "owned"
+Pruning == \E c \in Workers :
+    cx[c] \in {"collect","reset","prune"} \/ cy[c] \in {"collect","reset","prune"}
+XReset(c) == IF OwnTargets THEN X!KeepReverse(c) ELSE X!Reset(c)
+YReset == IF OwnTargets THEN Y!KeepReverse("B") ELSE Y!Reset("B")
+XRelease(c) == IF OwnTargets THEN ~Pruning /\ X!ReleaseAndReset(c) ELSE X!Release(c)
+YRelease == IF OwnTargets THEN ~Pruning /\ Y!ReleaseAndReset("B") ELSE Y!Release("B")
 XStep(c) == /\ (c = "A" \/ Overlap)
-            /\ ((CanSelect(c) /\ X!Select(c)) \/ X!Collect(c) \/ X!Reset(c)
-                \/ X!Prune(c) \/ X!Release(c))
+            /\ ((CanSelect(c) /\ X!Select(c)) \/ X!Collect(c) \/ XReset(c)
+                \/ X!Prune(c) \/ XRelease(c))
             /\ UNCHANGED yvars
-YStep == /\ ((CanSelect("B") /\ Y!Select("B")) \/ Y!Collect("B") \/ Y!Reset("B")
-             \/ Y!Prune("B") \/ Y!Release("B"))
+YStep == /\ ((CanSelect("B") /\ Y!Select("B")) \/ Y!Collect("B") \/ YReset
+             \/ Y!Prune("B") \/ YRelease)
          /\ UNCHANGED xvars
 BStep == XStep("B") \/ YStep
 Next == XStep("A") \/ BStep
 Spec == Init /\ [][Next]_vars
 NoDanglingEdge == X!NoEdgeToEmpty /\ Y!NoEdgeToEmpty
 
-\* Freeze A after it has taken X's reverse list, before it prunes the edge.
+\* Freeze A after it has collected X's incoming sources, before it prunes the edge.
 \* Fairness lets B take enabled steps. There is no assumption that A resumes.
 PauseNext == IF cx["A"] = "prune" THEN BStep ELSE XStep("A")
 PauseSpec == Init /\ [][PauseNext]_vars /\ WF_vars(PauseNext)

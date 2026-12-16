@@ -45,6 +45,10 @@ Collect(c) == /\ cleanup[c] = "collect"
 Reset(c) == /\ cleanup[c] = "reset" /\ reverse' = FALSE
             /\ cleanup' = [cleanup EXCEPT ![c] = "prune"]
             /\ UNCHANGED <<dst, writer, edge, work>>
+\* Production keeps the reverse list until reclamation so a retry can recollect it.
+KeepReverse(c) == /\ cleanup[c] = "reset"
+                  /\ cleanup' = [cleanup EXCEPT ![c] = "prune"]
+                  /\ UNCHANGED <<dst, writer, edge, reverse, work>>
 Prune(c) == /\ cleanup[c] = "prune"
             /\ IF c \in work THEN /\ writer \notin {"check","publish"} /\ edge' = FALSE
                               ELSE edge' = edge
@@ -53,6 +57,9 @@ Prune(c) == /\ cleanup[c] = "prune"
 Release(c) == /\ cleanup[c] = "release" /\ dst' = "empty"
               /\ cleanup' = [cleanup EXCEPT ![c] = "end"]
               /\ UNCHANGED <<writer, edge, reverse, work>>
+ReleaseAndReset(c) == /\ cleanup[c] = "release" /\ dst' = "empty" /\ reverse' = FALSE
+                      /\ cleanup' = [cleanup EXCEPT ![c] = "end"]
+                      /\ UNCHANGED <<writer, edge, work>>
 Next == Register \/ Check \/ Publish \/ Delete \/ \E c \in Cleaners :
            Select(c) \/ Collect(c) \/ Reset(c) \/ Prune(c) \/ Release(c)
 Spec == Init /\ [][Next]_vars
