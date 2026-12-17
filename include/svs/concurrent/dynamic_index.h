@@ -53,6 +53,7 @@
 #include "svs/index/vamana/index.h"
 #include "svs/lib/algorithms.h"
 #include "svs/lib/boundscheck.h"
+#include "svs/lib/misc.h"
 #include "svs/lib/neighbor.h"
 #include "svs/lib/preprocessor.h"
 #include "svs/lib/scopeguard.h"
@@ -388,7 +389,6 @@ class MutableVamanaIndex {
         , first_empty_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , translator_()
         , num_valid_{std::make_unique<std::atomic<size_t>>(data_.size())}
-        , valid_sum_(data_.dimensions(), 0.0)
         , distance_{std::move(distance_function)}
         , threadpool_{threads::as_threadpool(std::move(threadpool_proto))}
         , search_parameters_{vamana::construct_default_search_parameters(data_)}
@@ -548,7 +548,6 @@ class MutableVamanaIndex {
         , first_empty_{std::make_unique<std::atomic<size_t>>(data_.size())}
         , translator_{std::move(translator)}
         , num_valid_{std::make_unique<std::atomic<size_t>>(0)}
-        , valid_sum_(data_.dimensions(), 0.0)
         , distance_{distance_function}
         , threadpool_{std::move(threadpool)}
         , search_parameters_{config.search_parameters}
@@ -1312,8 +1311,12 @@ class MutableVamanaIndex {
         }
 
         // Allocated before any slot is reserved, so a throw here leaves no Pending slot.
-        auto accessor = extensions::reconstruct_accessor(data_);
-        auto added = svs::utils::CountSum(data_.dimensions());
+        auto first = std::pair{
+            extensions::reconstruct_accessor(data_),
+            svs::utils::CountSum(data_.dimensions())};
+        // Keep one accumulator inline so a single insert needs no worker array.
+        const size_t workers = std::min(num_points, threadpool_.size());
+        std::vector<decltype(first)> others(workers - 1, first);
 
         // Phase 1: reserve slots (Empty->Pending). Pending means
         // "reserved by an in-flight add"
@@ -1378,10 +1381,22 @@ class MutableVamanaIndex {
         // Phase 3: Lock-free data copy and adjacency clearing.
         // Slots are Pending: invisible to search (ValidBuilder filters),
         // reserved against other writers (Empty-slot scan skips Pending).
-        copy_points(points, slots);
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{num_points},
+            [&](auto is, size_t tid) {
+                auto& [accessor, sum] = tid == 0 ? first : others[tid - 1];
+                for (auto i : is) {
+                    const auto slot = slots[i];
+                    data_.set_datum(slot, points.get_datum(i));
+                    sum.add(accessor(data_, slot));
+                }
+            }
+        );
         clear_lists(slots);
-        for (auto s : slots) {
-            added.add(accessor(data_, s));
+        auto& added = first.second;
+        for (const auto& worker : others) {
+            added += worker.second;
         }
 
         // Publish only initialized slots: another insertion may immediately use one
@@ -1589,49 +1604,38 @@ class MutableVamanaIndex {
     }
 
   private:
-    // Constructors only: it reads status_ and writes valid_sum_ without locks. Deleted
-    // slots count too: deleted_ids_ holds them.
+    // The load constructor logs Deleted slots for subtraction at the next compact().
+    // Slots loaded as Empty were never counted.
     void init_valid_sum() {
+        valid_sum_ =
+            sum_vectors(threads::UnitRange<size_t>{0, status_.size()}, [&](size_t id) {
+                return status_[id] != SlotMetadata::Empty;
+            });
+    }
+
+    // Online repair can turn a logged deletion into an Empty slot. Its vector still
+    // contributes to valid_sum_ until compact() subtracts it.
+    template <std::ranges::random_access_range Ids, typename Include = lib::ReturnsTrueType>
+    std::vector<double> sum_vectors(const Ids& ids, Include include = {}) {
+        const size_t dimensions = data_.dimensions();
         threads::SequentialTLS<svs::utils::CountSum> partials{
-            svs::utils::CountSum(valid_sum_.size()), threadpool_.size()};
+            svs::utils::CountSum(dimensions), threadpool_.size()};
         threads::parallel_for(
             threadpool_,
-            threads::StaticPartition{status_.size()},
-            [&](const auto& is, uint64_t tid) {
+            threads::StaticPartition{ids},
+            [&](const auto& part, uint64_t tid) {
                 auto accessor = extensions::reconstruct_accessor(data_);
                 auto& partial = partials.at(tid);
-                for (auto i : is) {
-                    if (status_[i] != SlotMetadata::Empty) {
-                        partial.add(accessor(data_, i));
+                for (auto id : part) {
+                    if (include(id)) {
+                        partial.add(accessor(data_, id));
                     }
                 }
             }
         );
+        auto total = std::vector<double>(dimensions, 0.0);
         partials.visit([&](const auto& partial) {
-            for (size_t j = 0, jmax = valid_sum_.size(); j < jmax; ++j) {
-                valid_sum_[j] += partial.sums[j];
-            }
-        });
-    }
-
-    // Sum of the vectors in the slots `ids`.
-    std::vector<double> sum_vectors(std::span<const Idx> ids) {
-        threads::SequentialTLS<svs::utils::CountSum> partials{
-            svs::utils::CountSum(valid_sum_.size()), threadpool_.size()};
-        threads::parallel_for(
-            threadpool_,
-            threads::StaticPartition{ids.size()},
-            [&](const auto& is, uint64_t tid) {
-                auto accessor = extensions::reconstruct_accessor(data_);
-                auto& partial = partials.at(tid);
-                for (auto i : is) {
-                    partial.add(accessor(data_, ids[i]));
-                }
-            }
-        );
-        auto total = std::vector<double>(valid_sum_.size(), 0.0);
-        partials.visit([&](const auto& partial) {
-            for (size_t j = 0, jmax = total.size(); j < jmax; ++j) {
+            for (size_t j = 0; j < dimensions; ++j) {
                 total[j] += partial.sums[j];
             }
         });

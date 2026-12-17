@@ -26,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -811,6 +812,28 @@ CATCH_TEST_CASE(
         new_ids[r] = n + r;
     }
     index.add_points(points, new_ids);
+
+    bool reloaded = false;
+    CATCH_SECTION("Reload with Deleted and Empty slots") {
+        // Leave both types of hole for the loader. The deleted anchor forces
+        // compact() to use the reconstructed sum when choosing its successor.
+        const auto subset = std::span{to_delete}.first(to_delete.size() / 2);
+        CATCH_REQUIRE(index.consolidate(subset) == subset.size());
+        std::stringstream stream;
+        index.save(stream);
+        auto deserializer = svs::lib::detail::Deserializer::build(stream);
+        CATCH_REQUIRE(deserializer.is_native());
+        index = cc::auto_dynamic_assemble(
+            stream,
+            [&]() { return ConcurrentGraph::load(stream); },
+            [&]() { return svs::lib::load_from_stream<ConcurrentData>(stream); },
+            Distance(),
+            num_threads
+        );
+        reloaded = true;
+        index.set_search_parameters(index.get_search_parameters().buffer_config({30}));
+        max_closer = 10;
+    }
     index.compact();
 
     // Compaction leaves only Valid slots, so every row counts toward the mean.
@@ -847,6 +870,13 @@ CATCH_TEST_CASE(
         }
     }
     CATCH_REQUIRE(closer < max_closer);
+
+    if (reloaded) {
+        index.compact();
+        CATCH_REQUIRE(index.view_data().size() == num_slots);
+        CATCH_REQUIRE(index.entry_point() == successor);
+        index.debug_check_invariants(false);
+    }
 }
 
 CATCH_TEMPLATE_TEST_CASE(
