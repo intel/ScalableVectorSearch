@@ -1989,7 +1989,7 @@ class MutableVamanaIndex {
     // written there. `moves` is sorted by hole.
     void undo_moves(std::span<const std::pair<Idx, Idx>> moves, size_t new_size) noexcept {
         auto* reverse_edges = graph_.reverse_edges();
-        auto old_id_of = [&](Idx id) {
+        auto old_id_of = [&](Idx id) noexcept {
             auto it = std::lower_bound(
                 moves.begin(),
                 moves.end(),

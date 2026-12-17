@@ -259,6 +259,10 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
 
     /// Map each neighbor of ``i`` by ``f`` in place, without changing the reverse edges.
     template <typename F> void remap_node(Idx i, const F& f) {
+        static_assert(
+            std::is_nothrow_invocable_r_v<Idx, const F&, Idx>,
+            "A throwing mapper would leave the sequence counter odd and readers spinning."
+        );
         std::lock_guard lock{node_locks_[i]};
         std::span<Idx> raw_data = data_.get_datum(i);
         const Idx size = std::min(relaxed_load(raw_data[0]), max_degree_);
