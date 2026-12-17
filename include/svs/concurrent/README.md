@@ -80,11 +80,17 @@ share nothing.
 ### 1c. `compact()` stops everything
 
 You may call `compact()` at any time, but it blocks all other work. It makes the
-storage smaller, so it must wait for every reader to finish first. It is the only
-caller that takes `compact_mutex_` exclusive. It runs `consolidate_locked()`
-before it compacts. `save()` takes `save_gatekeeper_` and
-`save_mutex_` exclusive, so writers wait while searches keep running. It writes the
-slots as they are.
+storage smaller, so it must wait for every reader to finish first. It consolidates
+its targets before moving slots. Online consolidation prunes the graph alongside
+searches, adds and other cleaners. Concurrent cleaners claim individual
+targets and skip slots already claimed by another call. The reverse-edge list
+stays available until reclamation so a failed prune can be retried. Each cleaner
+drops its shared storage lock after pruning, then takes it exclusively to reclaim
+its targets. Iterators discard cached
+internal IDs on the next call after reclamation or compaction.
+
+`save()` takes `save_gatekeeper_` and `save_mutex_` exclusive, so writers wait
+while searches keep running. It writes the slots as they are.
 
 ### 1d. Not safe at all
 
@@ -144,7 +150,9 @@ There are three groups:
 | --- | --- | --- |
 | `save_mutex_` | the index state stays unchanged while `save()` writes it | `save()` only |
 | `save_gatekeeper_` | new writers wait behind a pending `save()` | `save()` only |
-| `compact_mutex_` | the storage stays alive | `compact()` only |
+| `maintenance_mutex_` | slot layout through online pruning and reclamation | compaction |
+| `cleanup_claim_mutex_` (plain mutex) | per-slot claims during selection and release | online consolidation |
+| `compact_mutex_` | storage lifetime and slot identity | compaction and online slot reclamation |
 | `translator_mutex_` | the two id hash maps | `add_points`, `consolidate`, `compact`, `replace_external_id` |
 | `pending_insertions_mutex_` | `pending_insertions_` | `add_points` |
 | `slot_alloc_mutex_` (plain `std::mutex`) | the scan for free slots | `add_points` |
@@ -153,17 +161,19 @@ There are three groups:
 maps ([multi.h](multi.h)).
 
 **Why writers take `compact_mutex_` shared.** Growing the storage is safe, see
-section 3. Only shrinking is not. So `add_points`, `delete_entries`, and
-`consolidate` take this lock *shared*. Only `compact()` takes it exclusive, and
-so it waits for all of them.
+section 3. Adds and deletes hold this lock shared. Reclamation waits for
+operations that may still be scoring, translating or building against the old
+slot. A saved delete response remains usable for slots that survived all
+intervening online cleanups. Compaction invalidates the whole response.
 
 **Lock order.** Always take locks in the same order. Then threads cannot
 deadlock.
 
 ```
-save_gatekeeper_ -> save_mutex_ -> compact_gatekeeper_ -> compact_mutex_
+save_gatekeeper_ -> save_mutex_ -> [maintenance_mutex_] -> compact_gatekeeper_ -> compact_mutex_
 compact_mutex_ -> slot_alloc_mutex_
 compact_mutex_ -> translator_mutex_
+compact_mutex_ -> cleanup_claim_mutex_
 l2e_mutex_     -> e2l_mutex_          (multi index)
 ```
 
@@ -199,9 +209,14 @@ There are four states:
 `ValidBuilder` accepts only `Valid`. Other writers skip it too. A thread claims a
 slot with `compare_exchange_strong`, so only one thread wins it.
 
-`first_empty_`, `first_reusable_`, `num_valid_`, and the entry point are plain
+`first_empty_`, `first_reusable_`, and the entry point are plain
 atomics. The helpers `detail::atomic_min` and `detail::atomic_max` move a counter
 in one direction only.
+
+`size()` samples the number of Valid slots under the same mutex used by the
+final publication loop and the deletion CAS. Graph construction, Pending waits
+and distance calculations run outside this critical section. A size sample and
+a later query can observe different mutations.
 
 ### Relaxed atomics on neighbour slots
 

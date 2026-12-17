@@ -320,7 +320,7 @@ class GraphConsolidator {
                 }
             }
             reverse_edges->collect(lib::narrow_cast<I>(d), work, is_deleted);
-            reverse_edges->reset_node(lib::narrow_cast<I>(d));
+            // Keep the list until reclamation so a failed prune can be retried.
         }
         return std::vector<I>(work.begin(), work.end());
     }

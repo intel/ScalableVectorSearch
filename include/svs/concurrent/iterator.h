@@ -98,13 +98,13 @@ class BatchIterator
     auto begin_search() {
         // Keep internal IDs stable through traversal, reranking, and translation.
         [[maybe_unused]] auto search_guard = parent_->lock_storage_shared();
-        const auto epoch = parent_->compaction_epoch_;
-        if (compaction_epoch_ != epoch) {
+        const auto epoch = parent_->storage_epoch_;
+        if (storage_epoch_ != epoch) {
             // Reranking touches cached IDs before the restart initializer runs.
             // Preserve the grown window so the restart can reach unreturned neighbors.
             scratchspace_.buffer.clear();
             restart_search_ = true;
-            compaction_epoch_ = epoch;
+            storage_epoch_ = epoch;
         }
         return search_guard;
     }
@@ -133,7 +133,7 @@ class BatchIterator
         concurrent::greedy_search(SVS_FWD(args)...);
     }
 
-    size_t compaction_epoch_ = 0; // Epoch of scratchspace_ IDs.
+    size_t storage_epoch_ = 0; // Epoch of scratchspace_ IDs.
 };
 
 // Deduction Guides
