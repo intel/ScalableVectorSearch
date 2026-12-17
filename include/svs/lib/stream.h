@@ -54,7 +54,8 @@ class ThrowingStreamScope {
         : stream_{stream}
         , mask_{stream.exceptions()} {
         // On a failed stream, exceptions() changes the mask and then throws.
-        if (stream_.fail()) {
+        if ((stream_.rdstate() & (mask_ | std::ios::badbit | std::ios::failbit)) !=
+            std::ios::goodbit) {
             throw std::ios_base::failure("Stream is already in a failed state");
         }
         stream_.exceptions(mask_ | std::ios::badbit | std::ios::failbit);
