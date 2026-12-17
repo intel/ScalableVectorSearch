@@ -139,17 +139,33 @@ class VamanaIndexImpl {
             return;
         }
 
-        auto old_sp = get_impl()->get_search_parameters();
-        auto sp_restore = svs::lib::make_scope_guard([&]() noexcept {
-            get_impl()->set_search_parameters(old_sp);
-        });
-        get_impl()->set_search_parameters(sp);
         float filter_stop = 0.0f;
         bool filter_estimate_batch = true;
         if (params) {
             set_if_specified(filter_stop, params->filter_stop);
             set_if_specified(filter_estimate_batch, params->filter_estimate_batch);
         }
+
+        // Filter applied inside the graph search; grouped search keeps the batch iterator.
+        if (grouper == nullptr) {
+            filtered_topk_search(
+                *get_impl(),
+                result,
+                queries,
+                sp,
+                *filter,
+                filter_stop,
+                filter_estimate_batch,
+                [](size_t) { return true; }
+            );
+            return;
+        }
+
+        auto old_sp = get_impl()->get_search_parameters();
+        auto sp_restore = svs::lib::make_scope_guard([&]() noexcept {
+            get_impl()->set_search_parameters(old_sp);
+        });
+        get_impl()->set_search_parameters(sp);
         const auto max_batch_size = get_impl()->size();
 
         // Pre-search filter sampling: estimate hit rate before graph traversal.
@@ -175,64 +191,17 @@ class VamanaIndexImpl {
         }
 
         // Grouped search (optionally filtered)
-        if (grouper != nullptr) {
-            grouped_search(
-                *get_impl(),
-                result,
-                queries,
-                k,
-                filter,
-                filter_stop,
-                *grouper,
-                distance_closer(metric_type_),
-                initial_batch_size,
-                max_batch_size
-            );
-            return;
-        }
-
-        // Selective search with IDSelector
-        auto search_closure = [&](const auto& range, uint64_t SVS_UNUSED(tid)) {
-            for (auto i : range) {
-                auto query = queries.get_datum(i);
-                auto iterator = get_impl()->batch_iterator(query);
-                size_t found = 0;
-                size_t total_checked = 0;
-                auto batch_size = initial_batch_size;
-                do {
-                    batch_size = predict_further_processing(
-                        total_checked, found, k, batch_size, max_batch_size
-                    );
-                    iterator.next(batch_size);
-                    total_checked += iterator.size();
-                    for (auto& neighbor : iterator.results()) {
-                        if (filter->is_member(neighbor.id())) {
-                            result.set(neighbor, i, found);
-                            found++;
-                            if (found == k) {
-                                break;
-                            }
-                        }
-                    }
-                    if (should_stop_filtered_search(total_checked, found, filter_stop)) {
-                        found = 0;
-                        break;
-                    }
-                } while (found < k && !iterator.done());
-
-                // Pad results if not enough neighbors found
-                if (found < k) {
-                    for (size_t j = found; j < k; ++j) {
-                        result.set(Neighbor{Unspecify<size_t>(), Unspecify<float>()}, i, j);
-                    }
-                }
-            }
-        };
-
-        auto threadpool = default_threadpool();
-
-        parallel_for_rethrow(
-            threadpool, svs::threads::StaticPartition{queries.size()}, search_closure
+        grouped_search(
+            *get_impl(),
+            result,
+            queries,
+            k,
+            filter,
+            filter_stop,
+            *grouper,
+            distance_closer(metric_type_),
+            initial_batch_size,
+            max_batch_size
         );
     }
 

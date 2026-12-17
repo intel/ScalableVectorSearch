@@ -51,6 +51,7 @@
 #include "svs/core/translation.h"
 #include "svs/index/vamana/dynamic_index.h"
 #include "svs/index/vamana/index.h"
+#include "svs/lib/algorithms.h"
 #include "svs/lib/boundscheck.h"
 #include "svs/lib/neighbor.h"
 #include "svs/lib/preprocessor.h"
@@ -881,26 +882,20 @@ class MutableVamanaIndex {
     size_t translate_to_external(std::span<size_t> ids) {
         // One translator state for all rows, so that no row gets the same label twice.
         std::shared_lock lock{*translator_mutex_};
-        std::atomic<size_t> untranslated{0};
-        threads::parallel_for(
-            threadpool_,
-            threads::StaticPartition{ids.size()},
-            [&](const auto is, uint64_t /*tid*/) {
-                size_t count = 0;
-                for (auto i : is) {
-                    // Skip the invalid-neighbor marker padding a short row.
-                    if (ids[i] == no_external_id) {
-                        continue;
-                    }
-                    ids[i] = unsafe_translate_internal_id(lib::narrow_cast<Idx>(ids[i]));
-                    if (ids[i] == no_external_id) {
-                        ++count;
-                    }
-                }
-                untranslated.fetch_add(count, std::memory_order_relaxed);
+        // Waiting for the pool here can deadlock if all consolidation workers
+        // need this lock exclusively to finish.
+        size_t untranslated = 0;
+        for (auto& id : ids) {
+            // Skip the invalid-neighbor marker padding a short row.
+            if (id == no_external_id) {
+                continue;
             }
-        );
-        return untranslated.load(std::memory_order_relaxed);
+            id = unsafe_translate_internal_id(lib::narrow_cast<Idx>(id));
+            if (id == no_external_id) {
+                ++untranslated;
+            }
+        }
+        return untranslated;
     }
 
     ///
@@ -1292,6 +1287,9 @@ class MutableVamanaIndex {
         }
         if (num_points == 0) {
             return {};
+        }
+        if (num_points > 1 && !lib::ranges::all_unique(external_ids)) {
+            throw ANNEXCEPTION("External IDs contain repeat elements!");
         }
 
         auto save_lock = lock_save_shared();
@@ -1711,22 +1709,14 @@ class MutableVamanaIndex {
         empty_ids_.clear();
         retire_deleted_anchor();
 
-        // Leave later deletions eligible for routing. Claiming them all at once
-        // can make each source walk the entire connected region of deleted slots.
-        const size_t repair_batch_size = threadpool_.size();
-        auto repair_batch = tsl::robin_set<Idx>{};
+        std::vector<Idx> ids_deleted;
         for (auto id : ids_empty) {
             if (status_[id] == SlotMetadata::Deleted) {
-                repair_batch.insert(id);
-                if (repair_batch.size() == repair_batch_size) {
-                    consolidate_locked(repair_batch);
-                    repair_batch.clear();
-                }
+                ids_deleted.push_back(id);
             }
         }
-        if (!repair_batch.empty()) {
-            consolidate_locked(repair_batch);
-        }
+
+        consolidate_locked(ids_deleted);
 
         compact_locked(ids_empty);
         // No Empty slots are left.
@@ -1968,21 +1958,43 @@ class MutableVamanaIndex {
     // Full consolidation: gather the Deleted set (one cheap byte scan of status_) then
     // delegate. Concurrent deletes arriving after the scan are picked up next round.
     void consolidate_locked() {
-        tsl::robin_set<Idx> deleted{};
+        std::vector<Idx> deleted{};
         for (size_t i = 0, imax = status_.size(); i < imax; ++i) {
             if (std::atomic_ref<SlotMetadata>(status_[i]).load(std::memory_order_acquire) ==
                 SlotMetadata::Deleted) {
-                deleted.insert(lib::narrow_cast<Idx>(i));
+                deleted.push_back(lib::narrow_cast<Idx>(i));
             }
         }
         consolidate_locked(deleted);
     }
 
+    size_t consolidate_locked(const std::vector<Idx>& deleted) {
+        if (deleted.size() == 0)
+            return 0;
+
+        size_t n_threads = std::min(deleted.size(), threadpool_.size());
+        std::vector<size_t> result(n_threads, 0);
+        // Claim one deletion per worker so walks can stop at queued deletions.
+        threads::SequentialTLS<ConsolidateThreadLocal<Idx>> scratch{n_threads};
+        threads::parallel_for(
+            threadpool_,
+            threads::DynamicPartition{deleted, 1},
+            [&](const auto& ids, uint64_t tid) {
+                result[tid] += consolidate_locked(ids, &scratch.at(tid));
+            }
+        );
+        for (size_t tid = 1; tid < n_threads; ++tid) {
+            result[0] += result[tid];
+        }
+        return result[0];
+    }
+
+  private:
     // Body of consolidate()/consolidate(ids) with no compact_mutex_ locking. The caller
     // holds compact_mutex_. `deleted` holds the internal slots to prune out of the graph
     // and reclaim; those slots must currently be SlotMetadata::Deleted. Consolidation and
     // cleanup only process the slots claimed by this call and the retained anchor.
-    size_t consolidate_locked(const tsl::robin_set<Idx>& deleted) {
+    size_t consolidate_locked(const auto& deleted, ConsolidateThreadLocal<Idx>* scratch) {
         // Online operations never hand off or reclaim the routing anchor.
         // If this snapshot is NO_ENTRY, an overlapping election can only
         // publish a new Pending slot, which cannot belong to `deleted`.
@@ -2032,7 +2044,8 @@ class MutableVamanaIndex {
             distance_,
             claimed,
             should_remove,
-            [&](Idx i) { return !should_remove(i); }
+            [&](Idx i) { return !should_remove(i); },
+            scratch
         );
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).
@@ -2064,6 +2077,7 @@ class MutableVamanaIndex {
         return claimed.size();
     }
 
+  public:
     ///
     /// @brief Consolidate only the soft-deleted entries listed in `ids`.
     ///
@@ -2082,7 +2096,7 @@ class MutableVamanaIndex {
         auto compact_lock = lock_storage_shared();
 
         // Collect the internal slots of the listed, already-soft-deleted IDs.
-        tsl::robin_set<Idx> targets{};
+        tsl::robin_set<Idx> targets;
         {
             std::shared_lock lock{*translator_mutex_};
             for (auto i : ids) {
@@ -2097,7 +2111,7 @@ class MutableVamanaIndex {
             }
         }
 
-        return consolidate_locked(targets);
+        return consolidate_locked({targets.begin(), targets.end()});
     }
 
     ///
@@ -2124,7 +2138,7 @@ class MutableVamanaIndex {
             return 0;
         }
 
-        tsl::robin_set<Idx> targets{};
+        tsl::robin_set<Idx> targets;
         for (auto i : response.internal_ids) {
             const auto id = static_cast<size_t>(i);
             if (id < status_.size() && is_deleted(id)) {
@@ -2132,7 +2146,7 @@ class MutableVamanaIndex {
             }
         }
 
-        return consolidate_locked(targets);
+        return consolidate_locked({targets.begin(), targets.end()});
     }
 
     ///// Saving

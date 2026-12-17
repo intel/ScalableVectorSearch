@@ -41,9 +41,20 @@ struct VamanaSearchParameters {
     size_t prefetch_step = Unspecify<size_t>();
     // Minimum filter hit rate to continue a filtered search; below it the search
     // returns empty results. Unspecified means never give up.
+    // Without a grouper, filtered search is applied inside the graph search and returns
+    // the neighbors found, which may be fewer than k (missing entries are
+    // {SIZE_MAX, +inf}). A row can be short even when k or more ids pass the filter,
+    // because the search is approximate. The filter is called from search threads and
+    // must not throw: an exception thrown by it aborts the process. With filter_stop > 0
+    // the hit rate is that of all ids the search checks, over all queries of the call,
+    // judged once at least max(k, 200, 1/filter_stop) ids per concurrently searched query
+    // were checked; when it falls below filter_stop every row is returned empty. Smaller
+    // searches can only give up on the pre-search sample (filter_estimate_batch). With a
+    // grouper, the batch iterator is used.
     float filter_stop = Unspecify<float>();
     // Enable pre-search filter sampling to estimate hit rate before graph traversal.
-    // Uses a random sample of IDs to set initial batch size and trigger early exit.
+    // Uses a random sample of IDs to trigger early exit (and, with a grouper, to set
+    // the initial batch size). Ignored when filter_stop <= 0 and no grouper is given.
     OptionalBool filter_estimate_batch = Unspecify<bool>();
 };
 } // namespace detail

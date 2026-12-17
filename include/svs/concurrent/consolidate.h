@@ -359,14 +359,29 @@ class GraphConsolidator {
     /// Reverse-edge-driven consolidation: process only the in-neighbors of the deleted
     /// nodes `deleted_ids`, discovered via the graph's reverse-edge index.
     /// `eligible` returns `true` if a vertex may get a new edge.
+    /// With worker-local `scratch`, repair the sources inline to avoid a nested pool
+    /// dispatch.
     ///
     template <typename DeletedSet, typename Deleted, typename Eligible>
     void operator()(
-        const DeletedSet& deleted_ids, const Deleted& is_deleted, const Eligible& eligible
+        const DeletedSet& deleted_ids,
+        const Deleted& is_deleted,
+        const Eligible& eligible,
+        scratch_type* scratch = nullptr
     ) {
         auto work_ids = gather_work_set(deleted_ids, is_deleted);
         assert(int(work_ids.size()) > -1);
-        run_driver(work_ids, is_deleted, eligible);
+        if (scratch == nullptr) {
+            run_driver(work_ids, is_deleted, eligible);
+        } else if (!work_ids.empty()) {
+            generate_updates(
+                std::span<const I>{work_ids},
+                {0, work_ids.size()},
+                *scratch,
+                is_deleted,
+                eligible
+            );
+        }
     }
 
     ///
@@ -433,6 +448,7 @@ void consolidate(
 /// Reverse-edge-driven consolidation over an explicit deleted set `deleted_ids`. Requires
 /// `graph.reverse_edges() != nullptr`; only the in-neighbors of `deleted_ids` are visited.
 /// `eligible` returns `true` if a vertex may get a new edge.
+/// See `GraphConsolidator::operator()` for the worker-local `scratch` contract.
 ///
 template <
     graphs::MemoryGraph Graph,
@@ -452,11 +468,12 @@ void consolidate(
     const Distance& distance,
     const DeletedSet& deleted_ids,
     Deleted&& is_deleted,
-    const Eligible& eligible
+    const Eligible& eligible,
+    ConsolidateThreadLocal<typename Graph::index_type>* scratch = nullptr
 ) {
     ConsolidationParameters params{200'000, prune_to, max_candidate_pool_size, alpha};
     auto consolidator = GraphConsolidator{graph, data, threadpool, distance, params};
-    consolidator(deleted_ids, is_deleted, eligible);
+    consolidator(deleted_ids, is_deleted, eligible, scratch);
 }
 
 } // namespace svs::index::vamana::concurrent
