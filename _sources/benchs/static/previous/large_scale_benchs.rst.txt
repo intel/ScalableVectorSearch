@@ -66,7 +66,7 @@ the evaluated configurations and the version of the code used for each method.
 .. image:: ../../../figs/SVS_performance_memoryfootprint.png
    :width: 600
    :align: center
-   :alt: SVS performance vs memory footprint.
+   :alt: Deep-1B scatterplot of throughput in queries per second versus memory in GiB, comparing SVS with Vamana, HNSWlib, FAISS-IVFPQfs, and ScaNN.
 
 |
 

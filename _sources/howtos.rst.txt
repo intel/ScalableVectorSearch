@@ -237,11 +237,15 @@ the chosen accuracy level.
 Choosing the Right Compression
 ===============================
 
-The optimal compression strategy depends on the specific workload, but the following diagram can be used as a general guideline. 
+The optimal compression strategy depends on the workload. Use the following guidelines as a starting point.
+
+* **512 dimensions or more.** Start with LeanVec using ``leanvec_dim=dim/2``, ``primary_kind=4``, and ``secondary_kind=8``. For more speed at the cost of accuracy, try ``dim/4`` or ``dim/6``. If increasing ``search_window_size`` gives insufficient recall, try ``primary_kind=8`` at a higher memory cost and possible slowdown. If LeanVec performs poorly on your data, try LVQ4x4 or LVQ4x8.
+* **Fewer than 200 dimensions.** Start with LVQ8 using ``primary=8`` and no residual.
+* **200 to 511 dimensions.** Start with LVQ4x4 using ``primary=4`` and ``residual=4``. For more speed at a higher memory cost, try ``residual=8``.
 
 .. image:: figs/compression_selection_flow.png
        :width: 1000
-       :alt: Compression selection flow diagram.
+       :alt: Decision tree for choosing LeanVec, LVQ8, or LVQ4x4 based on the dimensionality of the vectors.
 
 
 .. _lvq_strategy:

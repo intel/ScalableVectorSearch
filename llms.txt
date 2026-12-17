@@ -1,0 +1,29 @@
+# Scalable Vector Search
+
+> Scalable Vector Search (SVS) is a C++ library with Python bindings for approximate nearest neighbor search over large vector datasets.
+
+## Getting started
+
+- [Introduction](intro.md): Main features and performance overview.
+- [Python quickstart](start.md): Installation, index construction, and search examples.
+- [C++ quickstart](start_cpp.md): Installation, integration, and search examples.
+- [Supported features](features.md): Distance functions, data types, and vector compression.
+- [How-to guides](howtos.md): Build, load, search, and configure indexes.
+
+## API reference
+
+- [C++ API](cpp/top.md): Public interfaces for indexes, data, and distance functions.
+- [Python common classes and functions](python/common.md): Shared Python APIs.
+- [Vamana index](python/vamana.md): Graph-based approximate nearest neighbor search.
+- [Dynamic Vamana index](python/dynamic.md): Search over mutable indexes.
+- [Flat index](python/flat.md): Exact nearest neighbor search.
+- [Python data loaders](python/loaders.md): Load and compress vector data.
+- [File formats](io.md): Vector data and index storage.
+
+## Configuration and performance
+
+- [Vector compression](vector_compression.md): LVQ and LeanVec methods.
+- [Performance recommendations](performance/index.md): Hardware and workload tuning.
+- [Benchmarks](benchs/index.md): Results and methodology for static and dynamic indexes.
+- [Advanced topics](advanced/index.md): Build options, dispatch, and graph search.
+- [Non-open-source notice](non-open-source-notice.md): Availability and terms for proprietary features.

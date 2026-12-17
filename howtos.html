@@ -23,6 +23,8 @@
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="I/O and Conversion Tools" href="io.html" />
     <link rel="prev" title="Library Features" href="features.html" /> 
+  <link rel="alternate" type="text/markdown" href="howtos.md">
+  <link rel="describedby" href="llms.txt">
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -365,8 +367,13 @@ the chosen accuracy level.</p>
 </section>
 <section id="choosing-the-right-compression">
 <span id="compression-setting"></span><h2><a class="toc-backref" href="#id5" role="doc-backlink">Choosing the Right Compression</a><a class="headerlink" href="#choosing-the-right-compression" title="Link to this heading"></a></h2>
-<p>The optimal compression strategy depends on the specific workload, but the following diagram can be used as a general guideline.</p>
-<a class="reference internal image-reference" href="_images/compression_selection_flow.png"><img alt="Compression selection flow diagram." src="_images/compression_selection_flow.png" style="width: 1000px;" />
+<p>The optimal compression strategy depends on the workload. Use the following guidelines as a starting point.</p>
+<ul>
+<li><p><strong>512 dimensions or more.</strong> Start with LeanVec using <code>leanvec_dim=dim/2</code>, <code>primary_kind=4</code>, and <code>secondary_kind=8</code>. For more speed at the cost of accuracy, try <code>dim/4</code> or <code>dim/6</code>. If increasing <code>search_window_size</code> gives insufficient recall, try <code>primary_kind=8</code> at a higher memory cost and possible slowdown. If LeanVec performs poorly on your data, try LVQ4x4 or LVQ4x8.</p></li>
+<li><p><strong>Fewer than 200 dimensions.</strong> Start with LVQ8 using <code>primary=8</code> and no residual.</p></li>
+<li><p><strong>200 to 511 dimensions.</strong> Start with LVQ4x4 using <code>primary=4</code> and <code>residual=4</code>. For more speed at a higher memory cost, try <code>residual=8</code>.</p></li>
+</ul>
+<a class="reference internal image-reference" href="_images/compression_selection_flow.png"><img alt="Decision tree for choosing LeanVec, LVQ8, or LVQ4x4 based on the dimensionality of the vectors." src="_images/compression_selection_flow.png" style="width: 1000px;" />
 </a>
 <section id="lvq-implementation-strategy">
 <span id="lvq-strategy"></span><h3>LVQ implementation strategy<a class="headerlink" href="#lvq-implementation-strategy" title="Link to this heading"></a></h3>

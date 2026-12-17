@@ -55,7 +55,7 @@ smaller memory footprint (horizontal axis) than the alternatives [#ft1]_:
 .. image:: figs/SVS_performance_memoryfootprint.png
    :width: 600
    :align: center
-   :alt: SVS performance vs memory footprint.
+   :alt: Deep-1B scatterplot of throughput in queries per second versus memory in GiB, comparing SVS with Vamana, HNSWlib, FAISS-IVFPQfs, and ScaNN.
 
 |
 
@@ -105,7 +105,7 @@ What is Similarity Search?
 
 .. image:: figs/similarity_search.png
    :width: 700
-   :alt: Similarity search diagram.
+   :alt: Indexed images become feature vectors. A nearest-neighbor search with a classic car as its query returns three visually similar cars.
 
 Given a database of high-dimensional feature vectors and a query vector of the same dimension, the objective of similarity
 search is to retrieve the database vectors that are most similar to the query, based on some similarity function. In
