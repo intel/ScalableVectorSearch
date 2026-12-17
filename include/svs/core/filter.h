@@ -32,7 +32,7 @@ namespace svs {
 /// @brief Tracks the share of IDs an ID filter passes during a search, to end a search
 /// whose filter passes fewer IDs than expected.
 ///
-/// Search with ``filter()`` in place of the wrapped filter and with ``stop()`` as the
+/// Search with ``filter()`` in place of the wrapped filter and with ``cancel()`` as the
 /// cancel predicate. Both may be called from any number of threads and stay valid for the
 /// lifetime of this object, which cannot be copied or moved.
 ///
@@ -75,7 +75,7 @@ class HitRateFilter {
 
     /// @brief The predicate to cancel the search with: holds while ``cancel`` holds, or
     /// once ``min_calls`` checks were made and less than ``min_rate`` of them passed.
-    auto stop() const {
+    auto cancel() const {
         return [this]() {
             if (cancel_()) {
                 return true;
@@ -92,7 +92,7 @@ class HitRateFilter {
         };
     }
 
-    /// @brief Whether ``stop()`` ever held because of the rate, not ``cancel``.
+    /// @brief Whether ``cancel()`` held because of the rate, not the caller's ``cancel``.
     bool stopped_by_hit_rate() const {
         return stopped_by_rate_.load(std::memory_order_relaxed);
     }

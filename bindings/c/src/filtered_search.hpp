@@ -231,7 +231,7 @@ svs_error_code_t filtered_topk_search(
             cancel};
         // A search that is cut short keeps the neighbors found so far.
         index.filtered_search(
-            results.view(), queries, params, hit_rate.stop(), hit_rate.filter()
+            results.view(), queries, params, hit_rate.cancel(), hit_rate.filter()
         );
         if (hit_rate.stopped_by_hit_rate()) {
             status = SVS_ERROR_FILTER_TOO_STRICT;
@@ -356,7 +356,7 @@ svs_error_code_t filtered_range_search(
                 radius,
                 limit,
                 params,
-                hit_rate.stop(),
+                hit_rate.cancel(),
                 hit_rate.filter()
             );
             if (hit_rate.stopped_by_hit_rate()) {
