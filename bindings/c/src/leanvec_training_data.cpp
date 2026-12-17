@@ -45,15 +45,9 @@ LeanVecTrainingData::matrices_type LeanVecTrainingData::compute_matrices(
     }
 
     // Else: PCA path (in-distribution)
-    auto means = svs::utils::compute_medioid(data, pool);
-    auto matrix = svs::leanvec::compute_leanvec_matrix<svs::Dynamic, svs::Dynamic>(
-        data, means, pool, svs::lib::MaybeStatic{leanvec_dims}
+    return svs::leanvec::compute_leanvec_matrices_pca<svs::Dynamic, svs::Dynamic>(
+        data, pool, svs::lib::MaybeStatic{leanvec_dims}
     );
-    // A copy is used for the query matrix: in PCA mode data and query
-    // transforms are identical, and passing the same object twice trips
-    // use-after-move warnings and DenseArray double-free issues.
-    auto query_matrix = matrix;
-    return matrices_type{std::move(matrix), std::move(query_matrix)};
 }
 
 } // namespace svs::c_runtime
