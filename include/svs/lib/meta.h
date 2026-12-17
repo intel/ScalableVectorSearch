@@ -141,7 +141,7 @@ std::vector<T> make_vec(Types<Ts...> SVS_UNUSED(types), F&& f) {
 
 namespace detail {
 struct ThrowMismatchError {
-    void operator()(svs::DataType type) const {
+    [[noreturn]] SVS_NOINLINE void operator()(svs::DataType type) const {
         throw ANNEXCEPTION("Type {} is not supported for this operation!", type);
     }
 };
