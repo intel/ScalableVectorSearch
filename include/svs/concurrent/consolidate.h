@@ -183,6 +183,8 @@ class GraphConsolidator {
                 all_candidates.insert(dst);
             }
         }
+        // Pruning skips src, so promoting it can leave a Pending neighbor first.
+        all_candidates.erase(src);
     }
 
     template <
