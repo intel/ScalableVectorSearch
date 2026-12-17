@@ -33,8 +33,10 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -297,40 +299,52 @@ void filtered_range_search(
 
     const float filter_rate = id_filter == nullptr ? 0.0f : id_filter->filter_rate();
 
+    std::exception_ptr search_error = nullptr;
+    std::mutex search_error_mutex;
+
     svs::DistanceDispatcher{distance_type}([&](auto distance) {
         const auto compare = svs::distance::comparator(distance);
         auto search_closure = [&](const auto& range, uint64_t SVS_UNUSED(tid)) {
-            for (auto i : range) {
-                auto& found = neighbors[i];
-                auto iterator = index.batch_iterator(queries.get_datum(i));
-                size_t in_range = 0;
-                bool done = false;
-                do {
-                    iterator.next(batch_size);
-                    for (const auto& neighbor : iterator.results()) {
-                        // Batches are ordered by distance: the first miss ends the range.
-                        if (compare(radius, neighbor.distance())) {
-                            done = true;
-                            // Since iterator.results() are ordered by distance, we
-                            // can stop processing
-                            break;
-                        }
-                        ++in_range;
-                        if (id_filter == nullptr || id_filter->is_member(neighbor.id())) {
-                            found.push_back(neighbor);
-                            if (found.size() == max_results) {
+            try {
+                for (auto i : range) {
+                    auto& found = neighbors[i];
+                    auto iterator = index.batch_iterator(queries.get_datum(i));
+                    size_t in_range = 0;
+                    bool done = false;
+                    do {
+                        iterator.next(batch_size);
+                        for (const auto& neighbor : iterator.results()) {
+                            // Batches are ordered by distance: the first miss ends the range.
+                            if (compare(radius, neighbor.distance())) {
                                 done = true;
+                                // Since iterator.results() are ordered by distance, we
+                                // can stop processing
                                 break;
                             }
+                            ++in_range;
+                            if (id_filter == nullptr || id_filter->is_member(neighbor.id())) {
+                                found.push_back(neighbor);
+                                if (found.size() == max_results) {
+                                    done = true;
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    const bool full = max_results != 0 && found.size() == max_results;
-                    if (!full &&
-                        !hit_rate_sufficient(in_range, found.size(), filter_rate)) {
-                        found.clear();
-                        break;
-                    }
-                } while (!done && !iterator.done());
+                        const bool full = max_results != 0 && found.size() == max_results;
+                        if (!full &&
+                            !hit_rate_sufficient(in_range, found.size(), filter_rate)) {
+                            found.clear();
+                            break;
+                        }
+                    } while (!done && !iterator.done());
+                }
+            } catch (...) {
+                // The native thread pool terminates the process if an exception escapes a
+                // worker; capture it here and rethrow on the calling thread instead.
+                std::lock_guard lock(search_error_mutex);
+                if (!search_error) {
+                    search_error = std::current_exception();
+                }
             }
         };
 
@@ -340,6 +354,10 @@ void filtered_range_search(
             search_closure
         );
     });
+
+    if (search_error) {
+        std::rethrow_exception(search_error);
+    }
 
     results.assign(neighbors);
 }
