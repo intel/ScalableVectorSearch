@@ -271,6 +271,15 @@ CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]")
             run_build_and_search(storage);
         }
 
+        // LeanVec: leanvec_dims = DIMENSION / 2, primary = float32, secondary = float32
+        storage = svs_storage_create_leanvec(
+            DIMENSION / 2, SVS_DATA_TYPE_FLOAT32, SVS_DATA_TYPE_FLOAT32, error
+        );
+        CATCH_REQUIRE(check_storage_support(storage, error) == true);
+        if (storage_usable(storage)) {
+            run_build_and_search(storage);
+        }
+
         // LVQ: primary = int4, residual = int8
         storage = svs_storage_create_lvq(SVS_DATA_TYPE_INT4, SVS_DATA_TYPE_INT8, error);
         CATCH_REQUIRE(check_storage_support(storage, error) == true);
@@ -1200,6 +1209,18 @@ CATCH_TEST_CASE("C API Index Memory Management", "[c_api][index][memory]") {
         {
             svs_storage_h storage = svs_storage_create_leanvec(
                 DIMENSION / 2, SVS_DATA_TYPE_INT4, SVS_DATA_TYPE_INT4, error
+            );
+            CATCH_REQUIRE(check_storage_support(storage, error) == true);
+            if (storage != nullptr) {
+                estimate_and_verify(storage);
+                svs_storage_free(storage);
+            }
+        }
+
+        // LeanVec: leanvec_dims = DIMENSION / 2, primary = float32, secondary = float32.
+        {
+            svs_storage_h storage = svs_storage_create_leanvec(
+                DIMENSION / 2, SVS_DATA_TYPE_FLOAT32, SVS_DATA_TYPE_FLOAT32, error
             );
             CATCH_REQUIRE(check_storage_support(storage, error) == true);
             if (storage != nullptr) {

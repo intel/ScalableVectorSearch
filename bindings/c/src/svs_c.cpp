@@ -571,10 +571,13 @@ svs_storage_create_simple(svs_data_type_t data_type, svs_error_h out_err) {
 namespace {
 // Shared by both LeanVec storage constructors so their accepted types stay in sync.
 void validate_leanvec_data_types(svs_data_type_t primary, svs_data_type_t secondary) {
+    if (primary == SVS_DATA_TYPE_FLOAT32 && secondary == SVS_DATA_TYPE_FLOAT32) {
+        return;
+    }
     NOT_IMPLEMENTED_IF(
         (primary == SVS_DATA_TYPE_FLOAT32 || primary == SVS_DATA_TYPE_FLOAT16 ||
          secondary == SVS_DATA_TYPE_FLOAT32 || secondary == SVS_DATA_TYPE_FLOAT16),
-        "Unsupported simple data types for LeanVec primary and secondary"
+        "LeanVec supports simple data types only as float32 for both primary and secondary"
     );
     INVALID_ARGUMENT_IF(
         (primary != SVS_DATA_TYPE_INT4 && primary != SVS_DATA_TYPE_UINT4 &&

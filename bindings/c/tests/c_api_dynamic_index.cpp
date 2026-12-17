@@ -564,6 +564,18 @@ CATCH_TEST_CASE("C API Dynamic Index Memory", "[c_api][index][memory][dynamic]")
                 svs_storage_free(storage);
             }
         }
+
+        // LeanVec: leanvec_dims = DIMENSION / 2, primary = float32, secondary = float32.
+        {
+            svs_storage_h storage = svs_storage_create_leanvec(
+                DIMENSION / 2, SVS_DATA_TYPE_FLOAT32, SVS_DATA_TYPE_FLOAT32, error
+            );
+            CATCH_REQUIRE(check_storage_support(storage, error) == true);
+            if (storage != nullptr) {
+                estimate_and_verify(storage);
+                svs_storage_free(storage);
+            }
+        }
     }
 
     CATCH_SECTION("Estimate Memory") {

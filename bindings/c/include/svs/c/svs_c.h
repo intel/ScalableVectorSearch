@@ -1109,6 +1109,8 @@ svs_storage_create_simple(svs_data_type_t data_type, svs_error_h out_err);
 /// @param secondary The data type of the secondary quantization
 /// @param out_err An optional error handle to capture errors
 /// @return A handle to the created LeanVec storage
+/// @remarks Primary and secondary are each one of the int4, uint4, int8 or uint8 data
+/// types, or both float32 to store the reduced and full-dimensional vectors uncompressed.
 SVS_API svs_storage_h svs_storage_create_leanvec(
     size_t leanvec_dims,
     svs_data_type_t primary,
@@ -1190,6 +1192,7 @@ SVS_API void svs_leanvec_training_data_free(svs_leanvec_training_data_h training
 /// @param secondary The data type of the secondary quantization
 /// @param out_err An optional error handle to capture errors
 /// @return A handle to the created LeanVec storage
+/// @remarks Accepts the same data types as svs_storage_create_leanvec().
 SVS_API svs_storage_h svs_storage_create_leanvec_trained(
     svs_leanvec_training_data_h training_data,
     svs_data_type_t primary,
