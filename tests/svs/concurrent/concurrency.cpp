@@ -334,6 +334,7 @@ CATCH_TEST_CASE(
     for (size_t id = 0; id < first_wave; ++id) {
         pending.push_back(mark(id));
     }
+    // The race is timing-dependent, so this test may pass without triggering it.
     auto completing = std::async(std::launch::async, drain_batch);
     auto overlapping = mark(first_wave);
     completing.get();

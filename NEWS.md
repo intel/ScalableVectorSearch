@@ -6,6 +6,8 @@
 
 * Experimental fine-grain concurrent Vamana index, `svs::index::vamana::concurrent::MutableVamanaIndex`, supporting lock-free search concurrent with `add_points`, `delete_entries`, and `consolidate` (#369)
 
+* **Breaking change** for concurrent Vamana indexes. `add_points()` now ignores the deprecated `reuse_empty` flag. If you relied on `reuse_empty=true`, call `compact()` periodically to reclaim deleted slots. With `consolidate()` alone, memory usage can grow without bound under repeated insertions and deletions (#525).
+
 * LVQ and LeanVec dataset support for the fine-grain concurrent Vamana index
 
 * `replace_external_id` added to `MutableVamanaIndex` to rename a vector's external ID without re-inserting its data (#383)
