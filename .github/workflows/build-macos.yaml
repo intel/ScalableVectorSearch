@@ -86,4 +86,5 @@ jobs:
       env:
         CTEST_OUTPUT_ON_FAILURE: 1
       working-directory: ${{ runner.temp }}/build/tests
+      # The concurrent index exception guarantees exclude macOS (PR #518).
       run: ctest -C ${{ matrix.build_type }} -LE '^exceptions$'

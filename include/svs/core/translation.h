@@ -262,7 +262,7 @@ template <bool Concurrent> class IDTranslatorBase {
         check_external_not_reserved(&e, &e + 1);
         store_external(i, e);
         try {
-            // Can throw if out-of-memeory at rehashing
+            // Rehashing can throw if the allocator runs out of memory.
             external_to_internal_[e] = i;
         } catch (...) {
             // Undo changes.

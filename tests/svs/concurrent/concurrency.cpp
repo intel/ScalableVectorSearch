@@ -273,6 +273,56 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex quiescent recall", "[concurrent][
 }
 
 CATCH_TEST_CASE(
+    "Concurrent single-point additions keep every point reachable", "[concurrent][index]"
+) {
+    constexpr size_t dim = 8, num_writers = 8, per_writer = 50;
+    constexpr size_t count = num_writers * per_writer + 1;
+    auto points = svs::data::SimpleData<float>(count, dim);
+    for (size_t id = 0; id < count; ++id) {
+        auto row = points.get_datum(id);
+        for (size_t j = 0; j < dim; ++j) {
+            row[j] = 10.0f * (static_cast<float>(id + j) / (count + dim));
+        }
+    }
+
+    svs::index::vamana::VamanaBuildParameters parameters;
+    parameters.alpha = 1.2f;
+    parameters.graph_max_degree = 16;
+    parameters.window_size = 32;
+    auto index =
+        build_index(points.get_datum(count - 1), dim, std::array{count - 1}, 1, parameters);
+    // Run on each writer's calling thread so the pool cannot serialize the additions.
+    index->set_threadpool(svs::threads::SequentialThreadPool{});
+
+    std::array<std::future<void>, num_writers> writers;
+    std::barrier start{static_cast<std::ptrdiff_t>(writers.size())};
+    for (size_t w = 0; w < writers.size(); ++w) {
+        writers[w] = std::async(std::launch::async, [&, w] {
+            start.arrive_and_wait();
+            for (size_t id = w * per_writer; id < (w + 1) * per_writer; ++id) {
+                auto row = points.get_datum(id);
+                index->add_points(
+                    svs::data::ConstSimpleDataView<float>{row.data(), 1, dim},
+                    std::array{id}
+                );
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.get();
+    }
+
+    CATCH_REQUIRE(index->size() == count);
+    auto search = index->get_search_parameters();
+    search.buffer_config({count});
+    auto results = svs::QueryResult<size_t>{count, 1};
+    index->search(results.view(), points, search);
+    for (size_t id = 0; id < count; ++id) {
+        CATCH_REQUIRE(results.index(id, 0) == id);
+    }
+}
+
+CATCH_TEST_CASE(
     "Concurrent two-stage deletion keeps all survivors reachable", "[concurrent][index]"
 ) {
     auto points = svs::data::SimpleData<float>(10, 4);

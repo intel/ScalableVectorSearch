@@ -713,7 +713,7 @@ class MutableVamanaIndex {
     size_t get_max_candidates() const { return max_candidates_; }
     /// @brief Set the max candidate pool size to be used while mutating the graph.
     void set_max_candidates(size_t max_candidates) { max_candidates_ = max_candidates; }
-    /// @brief Get the prune_to value used while mutating the graph.
+    /// @brief Return the effective prune_to value, capped at the graph's maximum degree.
     size_t get_prune_to() const { return prune_to_; }
     /// @brief Set the prune_to value to be used while mutating the graph.
     /// A value above the graph max degree is stored as the max degree: the pruned lists
