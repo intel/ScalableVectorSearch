@@ -1365,20 +1365,17 @@ class MutableVamanaIndex {
             empty_ids_.insert(empty_ids_.end(), slots.begin(), slots.end());
         };
 
-        // Save writes every row. If mapping or copying fails, some rows may
-        // be unwritten. Clear the raw storage without allocating during rollback.
-        auto clear_uncopied = [&]() noexcept {
-            for (auto s : slots) {
-                std::ranges::fill(data_.get_datum(s), typename Data::element_type{});
-            }
-        };
-
-        // Until the commit, a throw releases the reserved slots back to Empty.
+        bool mapped = false;
         auto release_slots = lib::make_dismissable_scope_guard([&]() noexcept {
-            clear_uncopied();
             for (auto s : slots) {
                 std::atomic_ref<SlotMetadata>(status_[s])
                     .store(SlotMetadata::Empty, std::memory_order_release);
+            }
+            if (mapped) {
+                // Leave Pending before taking the lock. A delete can hold it shared
+                // while waiting for this insertion to finish.
+                std::lock_guard lock{*translator_mutex_};
+                translator_.delete_internal(slots, false);
             }
             log_slots();
         });
@@ -1434,22 +1431,11 @@ class MutableVamanaIndex {
                 external_ids, slots, [this](auto internal) { return is_deleted(internal); }
             );
         }
-        release_slots.dismiss();
-
-        // Once mapped, a failed slot stays Deleted until a consolidation reclaims it.
-        auto fail_slots = lib::make_dismissable_scope_guard([&]() noexcept {
-            for (auto s : slots) {
-                auto node_lock = graph_.lock_node(lib::narrow_cast<Idx>(s));
-                std::atomic_ref<SlotMetadata>(status_[s])
-                    .store(SlotMetadata::Deleted, std::memory_order_release);
-            }
-            log_slots();
-        });
+        mapped = true;
 
         // Phase 3: Lock-free data copy and adjacency clearing.
         // Slots are Pending: invisible to search (ValidBuilder filters),
         // reserved against other writers (Empty-slot scan skips Pending).
-        auto clear_on_failure = lib::make_dismissable_scope_guard(clear_uncopied);
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{num_points},
@@ -1462,12 +1448,23 @@ class MutableVamanaIndex {
                 }
             }
         );
-        clear_on_failure.dismiss();
         clear_lists(slots);
         auto& added = first.second;
         for (const auto& worker : others) {
             added += worker.second;
         }
+
+        // After publication another insertion may link to these slots, so a failed
+        // insertion must keep them traversable until consolidation.
+        release_slots.dismiss();
+        auto fail_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            for (auto s : slots) {
+                auto node_lock = graph_.lock_node(lib::narrow_cast<Idx>(s));
+                std::atomic_ref<SlotMetadata>(status_[s])
+                    .store(SlotMetadata::Deleted, std::memory_order_release);
+            }
+            log_slots();
+        });
 
         // Publish only initialized slots: another insertion may immediately use one
         // as a candidate or backlink parent. Batch insertions do not use this registry.
