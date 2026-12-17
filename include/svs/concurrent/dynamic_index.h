@@ -51,6 +51,7 @@
 #include "svs/core/translation.h"
 #include "svs/index/vamana/dynamic_index.h"
 #include "svs/index/vamana/index.h"
+#include "svs/lib/algorithms.h"
 #include "svs/lib/boundscheck.h"
 #include "svs/lib/neighbor.h"
 #include "svs/lib/preprocessor.h"
@@ -1272,6 +1273,9 @@ class MutableVamanaIndex {
         }
         if (num_points == 0) {
             return {};
+        }
+        if (num_points > 1 && !lib::ranges::all_unique(external_ids)) {
+            throw ANNEXCEPTION("External IDs contain repeat elements!");
         }
 
         auto save_lock = lock_save_shared();
