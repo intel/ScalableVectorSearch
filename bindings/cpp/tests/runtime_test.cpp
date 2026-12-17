@@ -601,6 +601,98 @@ CATCH_TEST_CASE("WriteAndReadIndexSVSVamanaLeanVecLVQ8PrimaryOnly", "[runtime]")
     );
 }
 
+namespace {
+// Search, filtered search, and the disabled range search on a primary-only LeanVec index.
+template <typename Index>
+void check_primary_only_search_paths(Index* index) {
+    const auto& test_data = get_test_data();
+    const int nq = 8;
+    const float* xq = test_data.data();
+    const int k = 10;
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> result_labels(nq * k);
+
+    // Regular search: every query is a database vector, so it should find itself.
+    auto status = index->search(nq, xq, k, distances.data(), result_labels.data());
+    CATCH_REQUIRE(status.ok());
+    size_t self_found = 0;
+    for (int q = 0; q < nq; ++q) {
+        auto begin = result_labels.begin() + q * k;
+        auto end = begin + k;
+        for (auto it = begin; it != end; ++it) {
+            CATCH_REQUIRE(*it < test_n);
+        }
+        if (std::find(begin, end, static_cast<size_t>(q)) != end) {
+            ++self_found;
+        }
+    }
+    CATCH_REQUIRE(self_found == static_cast<size_t>(nq));
+
+    // Filtered search: all results come from the selected range.
+    size_t min_id = test_n / 5;
+    size_t max_id = test_n * 4 / 5;
+    test_utils::IDFilterRange selector(min_id, max_id);
+    status = index->search(
+        nq, xq, k, distances.data(), result_labels.data(), nullptr, &selector
+    );
+    CATCH_REQUIRE(status.ok());
+    for (int i = 0; i < nq * k; ++i) {
+        CATCH_REQUIRE(result_labels[i] >= min_id);
+        CATCH_REQUIRE(result_labels[i] < max_id);
+    }
+
+    // Range search is disabled for primary-only storage.
+    test_utils::TestResultsAllocator allocator;
+    status = index->range_search(nq, xq, 5.0f, allocator);
+    CATCH_REQUIRE(!status.ok());
+    CATCH_REQUIRE(status.code == svs::runtime::v0::ErrorCode::NOT_IMPLEMENTED);
+}
+} // namespace
+
+CATCH_TEST_CASE("LeanVecPrimaryOnlySearchDynamic", "[runtime]") {
+    auto kind = GENERATE(
+        svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
+        svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
+    );
+    const auto& test_data = get_test_data();
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::DynamicVamanaIndexLeanVec::build(
+        &index, test_d, svs::runtime::v0::MetricType::L2, kind, 32, build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), test_data.data());
+    CATCH_REQUIRE(status.ok());
+
+    check_primary_only_search_paths(index);
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("LeanVecPrimaryOnlySearchStatic", "[runtime][static_vamana]") {
+    auto kind = GENERATE(
+        svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
+        svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
+    );
+    const auto& test_data = get_test_data();
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::VamanaIndexLeanVec::build(
+        &index, test_d, svs::runtime::v0::MetricType::L2, kind, 32, build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(status.ok());
+
+    check_primary_only_search_paths(index);
+    svs::runtime::v0::VamanaIndex::destroy(index);
+}
+
 CATCH_TEST_CASE("LeanVecWithTrainingData", "[runtime]") {
     const auto& test_data = get_test_data();
     // Build LeanVec index with explicit training

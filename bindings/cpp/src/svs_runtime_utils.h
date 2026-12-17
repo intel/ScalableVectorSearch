@@ -123,6 +123,11 @@ inline constexpr bool is_leanvec_storage(StorageKind kind) {
            kind == StorageKind::LeanVecLVQ8PrimaryOnly;
 }
 
+inline constexpr bool is_leanvec_primary_only_storage(StorageKind kind) {
+    return kind == StorageKind::LeanVecLVQ4PrimaryOnly ||
+           kind == StorageKind::LeanVecLVQ8PrimaryOnly;
+}
+
 inline bool is_supported_storage_kind(StorageKind kind) {
     if (is_lvq_storage(kind) || is_leanvec_storage(kind)) {
         return svs::detail::lvq_leanvec_enabled();
