@@ -861,6 +861,95 @@ CATCH_TEST_CASE("Vamana Index Bugcheck and Regression", "[vamana][index][regress
 }
 
 CATCH_TEMPLATE_TEST_CASE(
+    "Static VamanaIndex Range Search",
+    "[vamana][index][range]",
+    svs::distance::DistanceL2,
+    svs::distance::DistanceIP
+) {
+    using Distance = TestType;
+    using RangeResults = svs::RangeQueryResult<size_t>;
+    const size_t num_threads = 2;
+
+    // Enough queries for each search thread to get a batch of its own.
+    auto reference = svs_test::FilteredSearchReference<Distance>(64);
+    const auto& queries = reference.queries();
+    const auto parameters = reference.range_build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+
+    CATCH_SECTION("Index") {
+        auto index = svs::index::vamana::auto_build(
+            parameters, test_dataset::data_f32(), Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          svs::index::vamana::SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const auto& cancel,
+                          const auto& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+    }
+
+    CATCH_SECTION("Orchestrator") {
+        auto index = svs::Vamana::build<float>(
+            parameters, test_dataset::data_f32(), Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          svs::index::vamana::SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const svs::lib::DefaultPredicate& cancel,
+                          const std::function<bool(size_t)>& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+
+        // Without a filter and a cancel predicate.
+        search_parameters.buffer_config_ = svs::index::vamana::SearchBufferConfig{100};
+        const size_t unlimited = svs::index::vamana::no_result_limit;
+        const float radius = reference.radius_for(200);
+        const auto unfiltered = svs::index::vamana::AcceptAll{};
+        auto results = RangeResults{};
+        CATCH_REQUIRE(index.range_search(
+            results, queries.cview(), radius, unlimited, search_parameters
+        ));
+        CATCH_REQUIRE(
+            reference.check_range(results, radius, unfiltered) > reference.min_range_recall
+        );
+
+        // The index was built for float queries only.
+        auto bytes = svs::data::SimpleData<uint8_t>(queries.size(), queries.dimensions());
+        CATCH_REQUIRE_THROWS_AS(
+            index.range_search(
+                results, bytes.cview(), radius, unlimited, search_parameters
+            ),
+            svs::ANNException
+        );
+    }
+}
+
+CATCH_TEMPLATE_TEST_CASE(
     "Static VamanaIndex Filtered Search",
     "[vamana][index][filtered]",
     svs::distance::DistanceL2,

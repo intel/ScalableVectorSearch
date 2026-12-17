@@ -41,22 +41,23 @@ struct IndexVamana : public Index {
     IndexVamana(const IndexBuilder& builder, svs::Vamana&& index);
     ~IndexVamana() = default;
 
-    std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter,
-        const lib::DefaultPredicate& cancel,
-        std::atomic<bool>* hit_rate_stopped
+        const lib::DefaultPredicate& cancel
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
         size_t max_results,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) override;
 
     void save(const std::filesystem::path& directory) override {
@@ -105,22 +106,23 @@ struct DynamicIndexVamana : public DynamicIndex {
 
     ~DynamicIndexVamana() = default;
 
-    std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter,
-        const lib::DefaultPredicate& cancel,
-        std::atomic<bool>* hit_rate_stopped
+        const lib::DefaultPredicate& cancel
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
         size_t max_results,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) override;
 
     void save(const std::filesystem::path& directory) override;
@@ -201,22 +203,23 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         const IndexBuilder& builder, svs::DynamicVamana&& index, svs_sync_kind_t sync_kind
     );
 
-    std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
         const IDFilterInterface* id_filter,
-        const lib::DefaultPredicate& cancel,
-        std::atomic<bool>* hit_rate_stopped
+        const lib::DefaultPredicate& cancel
     ) override;
 
-    void search_range(
+    svs_error_code_t search_range(
         SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         float radius,
         size_t max_results,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) override;
 
     size_t add_points(

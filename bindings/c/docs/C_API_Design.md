@@ -148,6 +148,9 @@ enum svs_error_code {
     SVS_ERROR_UNSUPPORTED_HW = 6,     // Hardware doesn't support required features
     SVS_ERROR_RUNTIME = 7,            // Runtime error during operation
     SVS_ERROR_INVALID_OPERATION = 8,  // Operation not valid in the current state
+    SVS_ERROR_CANCELLED = 9,          // Search stopped at the request of the caller
+    SVS_ERROR_FILTER_TOO_STRICT = 10, // Search stopped: ID filter passed fewer IDs than
+                                      // its filter_rate estimate; results are partial
     SVS_ERROR_UNKNOWN = 1000          // Unknown/unexpected error
 };
 ```
@@ -551,13 +554,45 @@ svs_search_results_free(&results);
 
 **Range search radius** is in the units of the index metric and is exclusive: Euclidean
 returns distances (squared L2) below `radius`, Dot Product and Cosine return
-similarities above it. Each row is ordered from closest to farthest. A non-zero
-`max_results` keeps at most that many of the closest in-range neighbors per query and
-stops the search for a query once its row is full. The result count is
-not known in advance, so caller-owned buffers
+similarities above it, and a neighbor at exactly `radius` is not returned. The radius
+must be greater than 0 for every metric, otherwise the call fails with
+`SVS_ERROR_INVALID_ARGUMENT`; similarity thresholds of zero and below are therefore not
+available. Each row is ordered from closest to farthest.
+
+**Range search effort and result count** are set separately. The search window size of
+the search parameters sets the effort, as in topk search: the search goes on past the
+window for as long as it finds neighbors within the radius. A non-zero `max_results`
+keeps at most that many of the closest in-range neighbors found per query; reaching the
+limit is a successful search. The search buffer capacity of the search parameters is not
+used. The result count is not known in advance, so caller-owned buffers
 (`SVS_INIT_SEARCH_RESULTS_WITH_BUFFERS()`) that turn out too small fail the call with
 `SVS_ERROR_INVALID_ARGUMENT` and leave the results unchanged; with `max_results` set,
 `num_queries * max_results` results always suffice.
+
+**Cancelling a search.** A cancel interface set on the search parameters with
+`svs_search_params_set_cancel()` lets the caller stop `svs_index_search_topk()` and
+`svs_index_search_range()`; that function documents when the interface is polled.
+
+```c
+static bool my_is_cancelled(void* self) { return atomic_load((atomic_bool*)self); }
+
+static svs_cancel_ops_t my_cancel_ops = SVS_INIT_CANCEL_OPS(my_is_cancelled);
+svs_cancel_t cancel = SVS_MAKE_INTERFACE(&stop_flag, my_cancel_ops);
+svs_search_params_set_cancel(params, &cancel, err);
+```
+
+A search cut short fails, and its results are valid:
+
+| Cut short by | Error code | Rows |
+|---|---|---|
+| the cancel interface, during the search | `SVS_ERROR_CANCELLED` | neighbors found so far |
+| the cancel interface, already set at call start | `SVS_ERROR_CANCELLED` | empty, nothing searched |
+| the filter hit rate, during the search | `SVS_ERROR_FILTER_TOO_STRICT` | neighbors found so far |
+| the filter hit rate, in the pre-search sample | `SVS_ERROR_FILTER_TOO_STRICT` | empty, nothing searched |
+
+If both stop a search, `SVS_ERROR_CANCELLED` is reported. An invalid call reports its own
+error, even when the cancel interface already returns true. The filter hit rate is
+described in [ID Filter](#8-id-filter-optional).
 
 ### 8. ID Filter (optional)
 
@@ -585,12 +620,25 @@ static svs_id_filter_ops_t my_filter_ops =
 static svs_id_filter_t my_filter = SVS_MAKE_INTERFACE(user_state, my_filter_ops);
 ```
 
+Both searches apply the filter inside the index's graph search and return the neighbors
+they find; a topk search may return fewer than `k`.
+
 Providing a non-zero `filter_rate` lets the search check the observed hit rate
-against it. If the observed hit rate ends up lower than the reported estimate, a
-topk search stops and fails with `SVS_ERROR_CANCELLED`, keeping the neighbors found so
-far, and a range search returns an empty result set for the affected queries. A topk
-search applies the filter inside the index's graph search and returns the neighbors it
-finds, which may be fewer than `k`.
+against it: first on a sample of the index IDs, before the search starts, and then on
+the IDs the search asks the filter about, counted over all queries of the call. If the
+observed hit rate ends up lower than the reported estimate, the search stops and fails
+with `SVS_ERROR_FILTER_TOO_STRICT`. The results are valid and hold, per query, the
+neighbors found so far; all rows are empty if the sample alone revealed the hit rate.
+
+The sample of a topk search holds `max(k, 200, 1 / filter_rate)` IDs. The sample of a
+range search holds `max(200, 1 / filter_rate)` IDs and is skipped when that is more than
+1000 IDs, that is for a `filter_rate` below 0.001: such an estimate is checked during
+the search only. During a range search the hit rate is judged once the filter was asked
+`max(max_results, 200, 1 / filter_rate)` times for each query searched at a time, enough
+to fill a row and to tell the hit rate from chance.
+
+The observed hit rate is compared with `filter_rate` as it is, so `filter_rate` should be
+a lower bound of the hit rate expected, not its exact value.
 
 ### 9. Stream Interface
 
