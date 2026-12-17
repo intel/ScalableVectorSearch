@@ -864,26 +864,20 @@ class MutableVamanaIndex {
     size_t translate_to_external(std::span<size_t> ids) {
         // One translator state for all rows, so that no row gets the same label twice.
         std::shared_lock lock{*translator_mutex_};
-        std::atomic<size_t> untranslated{0};
-        threads::parallel_for(
-            threadpool_,
-            threads::StaticPartition{ids.size()},
-            [&](const auto is, uint64_t /*tid*/) {
-                size_t count = 0;
-                for (auto i : is) {
-                    // Skip the invalid-neighbor marker padding a short row.
-                    if (ids[i] == no_external_id) {
-                        continue;
-                    }
-                    ids[i] = unsafe_translate_internal_id(lib::narrow_cast<Idx>(ids[i]));
-                    if (ids[i] == no_external_id) {
-                        ++count;
-                    }
-                }
-                untranslated.fetch_add(count, std::memory_order_relaxed);
+        // Waiting for the pool here can deadlock if all consolidation workers
+        // need this lock exclusively to finish.
+        size_t untranslated = 0;
+        for (auto& id : ids) {
+            // Skip the invalid-neighbor marker padding a short row.
+            if (id == no_external_id) {
+                continue;
             }
-        );
-        return untranslated.load(std::memory_order_relaxed);
+            id = unsafe_translate_internal_id(lib::narrow_cast<Idx>(id));
+            if (id == no_external_id) {
+                ++untranslated;
+            }
+        }
+        return untranslated;
     }
 
     ///
