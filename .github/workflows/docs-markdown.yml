@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+name: Documentation Markdown
+
+on:
+  pull_request:
+    branches: [gh-pages]
+
+permissions:
+  contents: read
+
+jobs:
+  check-markdown:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install Markdown export dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pandoc
+        python -m pip install beautifulsoup4==4.15.0
+    - name: Check the published Markdown and HTML discovery links
+      run: |
+        python .github/scripts/export_markdown.py .
+        git status --short
+        test -z "$(git status --porcelain)"
