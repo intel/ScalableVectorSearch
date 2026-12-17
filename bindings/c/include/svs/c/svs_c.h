@@ -59,7 +59,9 @@ enum svs_error_code {
     /// svs_search_params_set_cancel(). The results hold the neighbors found so far.
     SVS_ERROR_CANCELLED = 9,
     /// A search was stopped because the ID filter passed a smaller share of the IDs than
-    /// its own `filter_rate` estimate. The results hold the neighbors found so far.
+    /// its own `filter_rate` estimate, the lowest at which a graph search stays fast. The
+    /// results hold the neighbors found so far; an exhaustive search over the IDs that
+    /// pass the filter may suit such a filter better.
     SVS_ERROR_FILTER_TOO_STRICT = 10,
     SVS_ERROR_UNKNOWN = 1000
 };
@@ -360,6 +362,39 @@ struct svs_id_filter_interface {
     struct svs_id_filter_interface_ops* ops;
     void* self;
 };
+
+/// @brief Check the @c filter_rate estimate of an ID filter on a set of IDs
+/// @details Calls @c is_member on each of @p ids and compares the share that passes with
+/// @c filter_rate. A search with the filter makes the same comparison on the IDs it asks
+/// the filter about and fails with SVS_ERROR_FILTER_TOO_STRICT if the share is lower;
+/// this check tells it in advance, so that a search that would fail can be skipped, for
+/// example in favor of an exhaustive search over the IDs that pass. A random choice of
+/// max(200, 1 / @c filter_rate) IDs from svs_index_get_all_ids() is enough to tell the
+/// share from chance.
+/// @param id_filter The ID filter interface
+/// @param ids The IDs to check
+/// @param num_ids The number of IDs in @p ids
+/// @return false if less than @c filter_rate of @p ids pass the filter; true otherwise,
+///   also when the filter has no @c filter_rate (NULL or not greater than 0) or
+///   @p num_ids is 0
+static inline bool svs_id_filter_hit_rate_sufficient(
+    const struct svs_id_filter_interface* id_filter, const size_t* ids, size_t num_ids
+) {
+    float filter_rate = 0.0f;
+    if (id_filter->ops->filter_rate) {
+        filter_rate = id_filter->ops->filter_rate(id_filter->self);
+    }
+    if (!(filter_rate > 0.0f) || num_ids == 0) {
+        return true;
+    }
+    size_t hits = 0;
+    for (size_t i = 0; i < num_ids; ++i) {
+        if (id_filter->ops->is_member(id_filter->self, ids[i])) {
+            ++hits;
+        }
+    }
+    return (float)hits / (float)num_ids >= filter_rate;
+}
 
 /// @brief Operations table for a custom search cancellation interface
 /// @remarks The user must ensure that the cancellation implementation is thread-safe and
@@ -1649,6 +1684,33 @@ SVS_API bool svs_index_get_size(
     svs_index_h index, size_t* out_size, svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Get every ID that a search of the index can return
+/// @details A static index has the IDs 0 to size - 1; a dynamic index has the IDs of its
+/// valid (non-deleted) vectors. The order is unspecified. The call takes O(index size)
+/// time and 8 bytes of memory per vector (a FINE_GRAIN index walks its ID map under a
+/// lock), so it is meant for occasional use, such as choosing IDs for
+/// svs_id_filter_hit_rate_sufficient(), not for every search.
+/// @param index The index handle
+/// @param out_ids A caller-provided buffer of @p ids_capacity IDs, or NULL if
+///   @p ids_capacity is 0
+/// @param ids_capacity The number of IDs @p out_ids can hold
+/// @param out_size Receives the number of IDs of the index: the number written on
+///   success, the buffer size needed if @p ids_capacity is too small. A dynamic index
+///   with SVS_SYNC_KIND_FINE_GRAIN can change between svs_index_get_size() and this call.
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p index or @p out_size is NULL, or @p out_ids
+///   is NULL and @p ids_capacity is not 0
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p ids_capacity is less than the number of IDs;
+///   nothing is written to @p out_ids
+SVS_API bool svs_index_get_all_ids(
+    svs_index_h index,
+    size_t* out_ids,
+    size_t ids_capacity,
+    size_t* out_size,
+    svs_error_h out_err /*=NULL*/
+);
+
 /// @brief TopK search the index with the provided queries and an optional ID filter
 /// @details Performs a TopK search on the index with the provided queries and an optional
 /// ID filter. The ID filter allows for filtering the search results based on specific IDs,
@@ -1661,7 +1723,8 @@ SVS_API bool svs_index_get_size(
 /// capacity suffices. If ID filter is provided with `filter_rate > 0.0` then the
 /// search stops early when the observed filter hit rate falls below `filter_rate`; it
 /// returns the hits found so far (possibly fewer than @p k) in @p out_results and fails
-/// with SVS_ERROR_FILTER_TOO_STRICT.
+/// with SVS_ERROR_FILTER_TOO_STRICT. The hit rate is judged as in
+/// svs_index_search_range(), with @p k in place of `max_results`.
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
@@ -1705,18 +1768,17 @@ SVS_API bool svs_index_search_topk(
 /// the results that pass the filter are returned.
 ///
 /// If ID filter is provided with `filter_rate > 0.0`, the function accounts for the
-/// actual filter hit rate, as TopK search does. If the observed hit rate is less than
-/// `filter_rate`, the function fails with SVS_ERROR_FILTER_TOO_STRICT and @p out_results
-/// holds valid rows with the neighbors found so far. The hit rate is observed twice:
-/// * Before the search, on a sample of max(200, 1 / `filter_rate`) index IDs. A failure
-///   here leaves every row empty. A `filter_rate` below 0.001 would need more than 1000
-///   IDs, so it is not checked on a sample but only during the search.
-/// * During the search, on the IDs the search asks the filter about, counted over all
-///   queries of the call. The hit rate is judged once the filter was asked
-///   max(@p max_results, 200, 1 / `filter_rate`) times for each query searched at a
-///   time: enough to fill a row and to tell the hit rate from chance.
-/// The observed hit rate is compared with `filter_rate` as it is, so `filter_rate` should
-/// be a lower bound of the hit rate expected, not its exact value.
+/// actual filter hit rate, as TopK search does. The hit rate is observed on the IDs the
+/// search asks the filter about, counted over all queries of the call, and judged once
+/// the filter was asked max(@p max_results, 200, 1 / `filter_rate`) times for each query
+/// searched at a time: enough to fill a row and to tell the hit rate from chance. If it is
+/// less than `filter_rate`, the search stops, the function fails with
+/// SVS_ERROR_FILTER_TOO_STRICT and @p out_results holds valid rows with the neighbors
+/// found so far. `filter_rate` is the lowest hit rate at which the caller wants a graph
+/// search, so it should be a lower bound of the hit rate expected, not its exact value:
+/// the observed rate is compared with it as it is. A search that ends before the hit rate
+/// is judged did not run long, and succeeds. svs_id_filter_hit_rate_sufficient() checks
+/// the estimate before a search, to skip one that would fail.
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
