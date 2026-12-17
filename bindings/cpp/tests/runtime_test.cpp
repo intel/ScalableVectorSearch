@@ -603,8 +603,7 @@ CATCH_TEST_CASE("WriteAndReadIndexSVSVamanaLeanVecLVQ8PrimaryOnly", "[runtime]")
 
 namespace {
 // Search, filtered search, and the disabled range search on a primary-only LeanVec index.
-template <typename Index>
-void check_primary_only_search_paths(Index* index) {
+template <typename Index> void check_primary_only_search_paths(Index* index) {
     const auto& test_data = get_test_data();
     const int nq = 8;
     const float* xq = test_data.data();
