@@ -164,6 +164,15 @@ class CommonTester(unittest.TestCase):
             RuntimeError, svs.write_vecs, x, os.path.join(self.tempdir_name, "temp.ivecs")
         );
 
+    def test_read_vecs_hvecs(self):
+        x = svs.common.random_dataset(10, 128, dtype = np.float16)
+        file = os.path.join(self.tempdir_name, "test.hvecs")
+        svs.write_vecs(x, file)
+        y = svs.read_vecs(file)
+        self.assertEqual(y.dtype, np.float16)
+        self.assertEqual(y.shape, x.shape)
+        self.assertTrue(np.array_equal(x, y))
+
     def test_generate_test_dataset(self):
         svs.generate_test_dataset(
             10000,
