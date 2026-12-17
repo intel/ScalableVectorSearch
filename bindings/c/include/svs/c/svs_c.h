@@ -55,10 +55,14 @@ enum svs_error_code {
     SVS_ERROR_UNSUPPORTED_HW = 6,
     SVS_ERROR_RUNTIME = 7,
     SVS_ERROR_INVALID_OPERATION = 8,
-    /// A search was stopped early and returned partial results: either by the cancel
-    /// interface set with svs_search_params_set_cancel(), or because the filter hit rate
-    /// fell below the filter's filter_rate. The error message tells them apart.
+    /// A search was stopped by the cancel interface set with
+    /// svs_search_params_set_cancel(). The results hold the neighbors found so far.
     SVS_ERROR_CANCELLED = 9,
+    /// A search was stopped because the ID filter passed a smaller share of the IDs than
+    /// its own `filter_rate` estimate, the lowest at which a graph search stays fast. The
+    /// results hold the neighbors found so far; an exhaustive search over the IDs that
+    /// pass the filter may suit such a filter better.
+    SVS_ERROR_FILTER_TOO_STRICT = 10,
     SVS_ERROR_UNKNOWN = 1000
 };
 
@@ -358,6 +362,39 @@ struct svs_id_filter_interface {
     struct svs_id_filter_interface_ops* ops;
     void* self;
 };
+
+/// @brief Check the @c filter_rate estimate of an ID filter on a set of IDs
+/// @details Calls @c is_member on each of @p ids and compares the share that passes with
+/// @c filter_rate. A search with the filter makes the same comparison on the IDs it asks
+/// the filter about and fails with SVS_ERROR_FILTER_TOO_STRICT if the share is lower;
+/// this check tells it in advance, so that a search that would fail can be skipped, for
+/// example in favor of an exhaustive search over the IDs that pass. A random choice of
+/// max(200, 1 / @c filter_rate) IDs from svs_index_get_all_ids() is enough to tell the
+/// share from chance.
+/// @param id_filter The ID filter interface
+/// @param ids The IDs to check
+/// @param num_ids The number of IDs in @p ids
+/// @return false if less than @c filter_rate of @p ids pass the filter; true otherwise,
+///   also when the filter has no @c filter_rate (NULL or not greater than 0) or
+///   @p num_ids is 0
+static inline bool svs_id_filter_hit_rate_sufficient(
+    const struct svs_id_filter_interface* id_filter, const size_t* ids, size_t num_ids
+) {
+    float filter_rate = 0.0f;
+    if (id_filter->ops->filter_rate) {
+        filter_rate = id_filter->ops->filter_rate(id_filter->self);
+    }
+    if (!(filter_rate > 0.0f) || num_ids == 0) {
+        return true;
+    }
+    size_t hits = 0;
+    for (size_t i = 0; i < num_ids; ++i) {
+        if (id_filter->ops->is_member(id_filter->self, ids[i])) {
+            ++hits;
+        }
+    }
+    return (float)hits / (float)num_ids >= filter_rate;
+}
 
 /// @brief Operations table for a custom search cancellation interface
 /// @remarks The user must ensure that the cancellation implementation is thread-safe and
@@ -982,12 +1019,13 @@ SVS_API svs_search_params_h svs_search_params_create_vamana(
 SVS_API void svs_search_params_free(svs_search_params_h params);
 
 /// @brief Set a cancel interface that lets the caller interrupt searches that use @p params
-/// @details Used by svs_index_search_topk() (also filtered). The interface is polled once
-/// at call start, before each query and once per visited node.
-/// It may be called concurrently from several threads, so it must be thread-safe and
+/// @details Used by svs_index_search_topk() and svs_index_search_range() (also filtered).
+/// The interface is polled once at call start, before each query and once per visited
+/// node. It may be called concurrently from several threads, so it must be thread-safe and
 /// cheap. After it returns true, other threads may still call it a few more times before
 /// they stop. The search then returns false with SVS_ERROR_CANCELLED and @c out_results
-/// holds, per query, the neighbors found so far (possibly fewer than k). Queries that had
+/// holds, per query, the neighbors found so far: possibly fewer than k for TopK search,
+/// and the in-radius neighbors found so far, sorted, for range search. Queries that had
 /// not started when the cancel fired return no results. If the interface already returns
 /// true when the call starts (and the call is otherwise valid), no search is run and
 /// @c out_results holds no results. The call is reported cancelled only if the interface
@@ -1646,6 +1684,33 @@ SVS_API bool svs_index_get_size(
     svs_index_h index, size_t* out_size, svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Get every ID that a search of the index can return
+/// @details A static index has the IDs 0 to size - 1; a dynamic index has the IDs of its
+/// valid (non-deleted) vectors. The order is unspecified. The call takes O(index size)
+/// time and 8 bytes of memory per vector (a FINE_GRAIN index walks its ID map under a
+/// lock), so it is meant for occasional use, such as choosing IDs for
+/// svs_id_filter_hit_rate_sufficient(), not for every search.
+/// @param index The index handle
+/// @param out_ids A caller-provided buffer of @p ids_capacity IDs, or NULL if
+///   @p ids_capacity is 0
+/// @param ids_capacity The number of IDs @p out_ids can hold
+/// @param out_size Receives the number of IDs of the index: the number written on
+///   success, the buffer size needed if @p ids_capacity is too small. A dynamic index
+///   with SVS_SYNC_KIND_FINE_GRAIN can change between svs_index_get_size() and this call.
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p index or @p out_size is NULL, or @p out_ids
+///   is NULL and @p ids_capacity is not 0
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p ids_capacity is less than the number of IDs;
+///   nothing is written to @p out_ids
+SVS_API bool svs_index_get_all_ids(
+    svs_index_h index,
+    size_t* out_ids,
+    size_t ids_capacity,
+    size_t* out_size,
+    svs_error_h out_err /*=NULL*/
+);
+
 /// @brief TopK search the index with the provided queries and an optional ID filter
 /// @details Performs a TopK search on the index with the provided queries and an optional
 /// ID filter. The ID filter allows for filtering the search results based on specific IDs,
@@ -1657,9 +1722,9 @@ SVS_API bool svs_index_get_size(
 /// svs_search_results); library-owned buffers are reused across calls when their
 /// capacity suffices. If ID filter is provided with `filter_rate > 0.0` then the
 /// search stops early when the observed filter hit rate falls below `filter_rate`; it
-/// returns the hits found so far (possibly fewer than @p k) in @p out_results and
-/// reports SVS_ERROR_CANCELLED with the message "Search stopped: filter hit rate below
-/// filter_rate" (a cancel interface stop has the message "Search cancelled by callback").
+/// returns the hits found so far (possibly fewer than @p k) in @p out_results and fails
+/// with SVS_ERROR_FILTER_TOO_STRICT. The hit rate is judged as in
+/// svs_index_search_range(), with @p k in place of `max_results`.
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
@@ -1678,9 +1743,9 @@ SVS_API bool svs_index_get_size(
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
 /// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
 /// @p out_results then holds partial results (see svs_search_params_set_cancel())
-/// @error SVS_ERROR_CANCELLED also if a filtered search with `filter_rate > 0.0` stopped
-/// because the hit rate fell below `filter_rate`; @p out_results holds the hits found so
-/// far. If both happen, the cancel interface message is reported.
+/// @error SVS_ERROR_FILTER_TOO_STRICT if a filtered search with `filter_rate > 0.0`
+/// stopped because the hit rate fell below `filter_rate`; @p out_results holds the hits
+/// found so far. If both happen, SVS_ERROR_CANCELLED is reported.
 SVS_API bool svs_index_search_topk(
     svs_index_h index,
     const float* queries,
@@ -1693,38 +1758,59 @@ SVS_API bool svs_index_search_topk(
 );
 
 /// @brief Range search the index with the provided queries and an optional ID filter
-/// @details Returns, for each query, every neighbor meeting the inclusive radius threshold:
-/// distance <= @p radius for SVS_DISTANCE_METRIC_EUCLIDEAN (squared L2), and similarity >=
-/// @p radius for SVS_DISTANCE_METRIC_DOT_PRODUCT and SVS_DISTANCE_METRIC_COSINE. Results
-/// are approximate, like TopK search; rows are not guaranteed to be sorted by distance.
-/// Rows have a variable number of results, possibly zero, capped by @p max_results;
-/// results are written into
+/// @details Returns, for each query, the neighbors strictly within @p radius: distance <
+/// @p radius for SVS_DISTANCE_METRIC_EUCLIDEAN (squared L2), and similarity > @p radius
+/// for SVS_DISTANCE_METRIC_DOT_PRODUCT and SVS_DISTANCE_METRIC_COSINE. A neighbor at
+/// exactly @p radius is not returned. Results are approximate, like TopK search. Rows are
+/// sorted from the closest neighbor to the farthest and have a variable number of
+/// results, possibly zero, capped by @p max_results; results are written into
 /// @p out_results in CSR layout (see svs_search_results). If ID filter is provided, only
-/// the results that pass the filter are returned. If ID filter is provided with
-/// `filter_rate > 0.0` and the observed filter hit rate is less than `filter_rate`, the
-/// affected rows (or all rows, if detected before the search) are returned empty.
+/// the results that pass the filter are returned.
+///
+/// If ID filter is provided with `filter_rate > 0.0`, the function accounts for the
+/// actual filter hit rate, as TopK search does. The hit rate is observed on the IDs the
+/// search asks the filter about, counted over all queries of the call, and judged once
+/// the filter was asked max(@p max_results, 200, 1 / `filter_rate`) times for each query
+/// searched at a time: enough to fill a row and to tell the hit rate from chance. If it is
+/// less than `filter_rate`, the search stops, the function fails with
+/// SVS_ERROR_FILTER_TOO_STRICT and @p out_results holds valid rows with the neighbors
+/// found so far. `filter_rate` is the lowest hit rate at which the caller wants a graph
+/// search, so it should be a lower bound of the hit rate expected, not its exact value:
+/// the observed rate is compared with it as it is. A search that ends before the hit rate
+/// is judged did not run long, and succeeds. svs_id_filter_hit_rate_sufficient() checks
+/// the estimate before a search, to skip one that would fail.
 /// @note After use, release library-owned buffers with svs_search_results_free().
 /// @param index The index handle
 /// @param queries Pointer to the query data (float array)
 /// @param num_queries The number of query vectors
-/// @param radius The distance (or similarity) threshold, in the units of the index metric
+/// @param radius The distance (or similarity) threshold, in the units of the index
+///   metric. Must be greater than 0 for every metric, so similarity thresholds of zero
+///   and below are not available.
 /// @param max_results The maximum number of results per query, or 0 for no limit. A
-///   limited row holds the closest in-range neighbors and the search for that query stops
-///   once the row is full, so a row of exactly @p max_results results may be truncated.
+///   limited row holds the closest in-range neighbors found; reaching the limit is a
+///   successful search.
 /// @param out_results Pointer to a caller-provided results structure (typically
 ///   initialized with SVS_INIT_SEARCH_RESULTS()). See svs_search_results for
 ///   ownership and buffer-reuse semantics. The number of results is not known in
 ///   advance, so caller-owned buffers must be large enough for the actual result count;
 ///   @p num_queries * @p max_results results always suffice when @p max_results is set.
-/// @param search_params The search parameters handle (can be NULL for defaults); the
-///   search window size also sets the batch size used to walk the graph
+/// @param search_params The search parameters handle (can be NULL for defaults). The
+///   search window size sets the search effort, as in TopK search: the search goes on
+///   past it for as long as it finds neighbors within @p radius. The search buffer
+///   capacity is not used: @p max_results limits the rows.
 /// @param id_filter The ID filter interface (can be NULL for no filtering)
 /// @param out_err An optional error handle to capture errors
 /// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p radius is not greater than 0
 /// @error SVS_ERROR_INVALID_ARGUMENT if caller-owned buffers in @p out_results are too
 /// small for the results; @p out_results is left unchanged
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a dynamic index with
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
+/// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
+/// @p out_results then holds partial results (see svs_search_params_set_cancel())
+/// @error SVS_ERROR_FILTER_TOO_STRICT if the observed hit rate of @p id_filter is less
+/// than its `filter_rate`; @p out_results holds the neighbors found so far. If both
+/// happen, SVS_ERROR_CANCELLED is reported.
 SVS_API bool svs_index_search_range(
     svs_index_h index,
     const float* queries,
