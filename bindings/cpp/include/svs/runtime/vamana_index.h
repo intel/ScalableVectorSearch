@@ -139,7 +139,9 @@ struct SVS_RUNTIME_API VamanaIndex {
 
     // Grouped search: one element per group, `k` counts groups, a null `grouper` is
     // the ungrouped search. No defaults, so the existing overloads stay unambiguous.
-    virtual Status search(
+    // Not virtual: a new virtual here shifts every slot DynamicVamanaIndex declares.
+    // Returns NOT_IMPLEMENTED with a grouper on an index the library did not create.
+    Status search(
         size_t n,
         const float* x,
         size_t k,
@@ -148,10 +150,10 @@ struct SVS_RUNTIME_API VamanaIndex {
         const SearchParams* params,
         IDFilter* filter,
         IDGrouper* grouper
-    ) const noexcept = 0;
+    ) const noexcept;
 
     // Grouped range search: the best element of each group within the radius.
-    virtual Status range_search(
+    Status range_search(
         size_t n,
         const float* x,
         float radius,
@@ -159,7 +161,7 @@ struct SVS_RUNTIME_API VamanaIndex {
         const SearchParams* params,
         IDFilter* filter,
         IDGrouper* grouper
-    ) const noexcept = 0;
+    ) const noexcept;
 
     // Load from a memory-mapped file.
     // The file is expected to be in the format produced by save().
