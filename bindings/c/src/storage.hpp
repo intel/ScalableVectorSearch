@@ -64,8 +64,8 @@ struct StorageSimple : public Storage {
 class LeanVecTrainingData;
 struct StorageLeanVec : public Storage {
     size_t leanvec_dims;
-    size_t primary_bits;
-    size_t secondary_bits;
+    svs_data_type_t primary_type;
+    svs_data_type_t secondary_type;
     // Pre-trained reduction matrices; when set, they are used instead of PCA
     // matrices computed at build time (enables out-of-distribution LeanVec).
     // For trained storage, dimensions are read directly from these matrices;
@@ -75,8 +75,8 @@ struct StorageLeanVec : public Storage {
     StorageLeanVec(size_t leanvec_dims, svs_data_type_t primary, svs_data_type_t secondary)
         : Storage{SVS_STORAGE_KIND_LEANVEC}
         , leanvec_dims(leanvec_dims)
-        , primary_bits(to_bits_number(primary))
-        , secondary_bits(to_bits_number(secondary)) {
+        , primary_type(validate_data_type(primary))
+        , secondary_type(validate_data_type(secondary)) {
 #ifdef SVS_RUNTIME_ENABLE_LVQ_LEANVEC
         if (!enabled()) {
             throw svs::c_runtime::unsupported_hw(
@@ -101,16 +101,14 @@ struct StorageLeanVec : public Storage {
         this->training_data = std::move(training_data);
     }
 
-    static size_t to_bits_number(svs_data_type_t data_type) {
+    static svs_data_type_t validate_data_type(svs_data_type_t data_type) {
         switch (data_type) {
             case SVS_DATA_TYPE_INT4:
             case SVS_DATA_TYPE_UINT4:
-                return 4;
             case SVS_DATA_TYPE_INT8:
             case SVS_DATA_TYPE_UINT8:
-                return 8;
-            case SVS_DATA_TYPE_VOID:
-                return 0;
+            case SVS_DATA_TYPE_FLOAT32:
+                return data_type;
             default:
                 throw std::invalid_argument("Unsupported data type for LeanVec storage");
         }

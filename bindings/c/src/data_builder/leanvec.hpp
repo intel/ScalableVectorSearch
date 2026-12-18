@@ -21,6 +21,7 @@
 
 #ifdef SVS_RUNTIME_ENABLE_LVQ_LEANVEC
 #include "data_builder/lvq.hpp"
+#include "data_builder/simple.hpp"
 #include "leanvec_training_data.hpp"
 #include "storage.hpp"
 #include "types_support.hpp"
@@ -52,7 +53,33 @@
 
 namespace svs {
 
-template <size_t I1, size_t I2, typename Allocator = svs::lib::Allocator<std::byte>>
+namespace c_runtime {
+// Maps a `LeanDataset` component to the `StorageLeanVec` data types that select it.
+template <typename T> struct LeanVecComponent;
+
+template <> struct LeanVecComponent<float> {
+    static bool matches(svs_data_type_t data_type) {
+        return data_type == SVS_DATA_TYPE_FLOAT32;
+    }
+};
+
+template <size_t N> struct LeanVecComponent<leanvec::UsingLVQ<N>> {
+    static_assert(N == 4 || N == 8, "LeanVec LVQ components are 4 or 8 bits");
+    static constexpr size_t bits = N;
+    static bool matches(svs_data_type_t data_type) {
+        if constexpr (N == 4) {
+            return data_type == SVS_DATA_TYPE_INT4 || data_type == SVS_DATA_TYPE_UINT4;
+        } else {
+            return data_type == SVS_DATA_TYPE_INT8 || data_type == SVS_DATA_TYPE_UINT8;
+        }
+    }
+};
+} // namespace c_runtime
+
+template <
+    leanvec::LeanCompatible T1,
+    leanvec::LeanCompatible T2,
+    typename Allocator = svs::lib::Allocator<std::byte>>
 class LeanVecDataBuilder {
     size_t leanvec_dims_;
     // Pre-trained (e.g. out-of-distribution) matrices; empty for PCA reduction.
@@ -67,14 +94,43 @@ class LeanVecDataBuilder {
         : leanvec_dims_(matrices.num_cols())
         , matrices_(std::move(matrices)) {}
 
-    using data_type = svs::leanvec::LeanDataset<
-        svs::leanvec::UsingLVQ<I1>,
-        svs::leanvec::UsingLVQ<I2>,
-        svs::Dynamic,
-        svs::Dynamic,
-        Allocator>;
+    using data_type =
+        svs::leanvec::LeanDataset<T1, T2, svs::Dynamic, svs::Dynamic, Allocator>;
     using allocator_type = Allocator;
 
+  private:
+    // LeanDataset uses primary-only LVQ (ResidualBits == 0).
+    template <typename T>
+        requires leanvec::detail::is_using_lvq_tag_v<T>
+    static size_t estimate_component_size(
+        size_t num_vectors, size_t dimension, const allocator_type& allocator
+    ) {
+        using lvq_data_builder =
+            LVQDataBuilder<c_runtime::LeanVecComponent<T>::bits, 0, allocator_type>;
+        return lvq_data_builder{}.estimate_size(num_vectors, dimension, allocator);
+    }
+
+    template <Arithmetic T>
+    static size_t estimate_component_size(
+        size_t num_vectors, size_t dimension, const allocator_type& allocator
+    ) {
+        using simple_allocator_type =
+            leanvec::detail::select_rebind_allocator_t<T, allocator_type>;
+        using simple_data_builder = SimpleDataBuilder<T, simple_allocator_type>;
+        // Rebinding an empty `AllocatorHandle` dereferences null; only blocking is read.
+        auto simple_allocator = [&]() {
+            if constexpr (leanvec::is_resizeable<allocator_type>) {
+                return simple_allocator_type{allocator.parameters()};
+            } else {
+                return simple_allocator_type{};
+            }
+        }();
+        return simple_data_builder{}.estimate_size(
+            num_vectors, dimension, simple_allocator
+        );
+    }
+
+  public:
     template <svs::data::ImmutableMemoryDataset Dataset>
     data_type build(
         const Dataset& view,
@@ -94,22 +150,10 @@ class LeanVecDataBuilder {
     size_t estimate_size(
         size_t num_vectors, size_t dimension, const allocator_type& allocator = {}
     ) const {
-        // Current version of LeanVecDataBuilder supports LVQ-only datasets, so we can
-        // directly reuse LVQDataBuilder::estimate_size()
-        //
-        // LeanDataset uses primary-only LVQ (ResidualBits == 0), so we can use
-        // LVQDataBuilder<I1, 0> and LVQDataBuilder<I2, 0> to estimate sizes for primary and
-        // secondary datasets.
-
-        // Estimate primary size
-        using primary_data_builder = LVQDataBuilder<I1, 0, allocator_type>;
         const auto primary_size =
-            primary_data_builder{}.estimate_size(num_vectors, leanvec_dims_, allocator);
-
-        // Estimate secondary size
-        using secondary_data_builder = LVQDataBuilder<I2, 0, allocator_type>;
+            estimate_component_size<T1>(num_vectors, leanvec_dims_, allocator);
         const auto secondary_size =
-            secondary_data_builder{}.estimate_size(num_vectors, dimension, allocator);
+            estimate_component_size<T2>(num_vectors, dimension, allocator);
 
         // Note: the following sizes are not included in the current estimate as they are
         // not included in memory breakdown calculations in the current implementation. They
@@ -147,16 +191,17 @@ class LeanVecDataBuilder {
     }
 };
 
-template <size_t I1, size_t I2, typename Alloc>
+template <typename T1, typename T2, typename Alloc>
 struct lib::
-    DispatchConverter<const c_runtime::Storage*, LeanVecDataBuilder<I1, I2, Alloc>> {
+    DispatchConverter<const c_runtime::Storage*, LeanVecDataBuilder<T1, T2, Alloc>> {
     using From = const svs::c_runtime::Storage*;
-    using To = LeanVecDataBuilder<I1, I2, Alloc>;
+    using To = LeanVecDataBuilder<T1, T2, Alloc>;
 
     static int64_t match(From from) {
         if (from->kind == SVS_STORAGE_KIND_LEANVEC) {
             auto leanvec = static_cast<const c_runtime::StorageLeanVec*>(from);
-            if (leanvec->primary_bits == I1 && leanvec->secondary_bits == I2) {
+            if (c_runtime::LeanVecComponent<T1>::matches(leanvec->primary_type) &&
+                c_runtime::LeanVecComponent<T2>::matches(leanvec->secondary_type)) {
                 return svs::lib::perfect_match;
             }
         }
@@ -178,13 +223,16 @@ struct lib::
 template <c_runtime::BlockKind Kind, typename F> void for_leanvec_specializations(F&& f) {
     using byte_alloc =
         svs::c_runtime::MaybeBlockedAlloc<std::byte, Kind, AllocatorHandle<std::byte>>;
+    using LVQ4 = svs::leanvec::UsingLVQ<4>;
+    using LVQ8 = svs::leanvec::UsingLVQ<8>;
 #define X(P, S, D) f.template operator()<LeanVecDataBuilder<P, S, byte_alloc>, D>();
 #define XX(P, S) X(P, S, DistanceL2) X(P, S, DistanceIP) X(P, S, DistanceCosineSimilarity)
     // Pattern:
-    // PrimaryBits, SecondaryBits, Distance
-    XX(4, 4)
-    XX(4, 8)
-    XX(8, 8)
+    // Primary, Secondary, Distance
+    XX(LVQ4, LVQ4)
+    XX(LVQ4, LVQ8)
+    XX(LVQ8, LVQ8)
+    XX(float, float)
 #undef XX
 #undef X
 }

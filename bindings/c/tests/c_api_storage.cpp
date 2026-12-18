@@ -96,6 +96,38 @@ CATCH_TEST_CASE("C API Storage", "[c_api][storage]") {
         svs_error_free(error);
     }
 
+    CATCH_SECTION("LeanVec Storage FLOAT32") {
+        svs_error_h error = svs_error_create();
+
+        size_t leanvec_dims = 64;
+        svs_storage_h storage = svs_storage_create_leanvec(
+            leanvec_dims, SVS_DATA_TYPE_FLOAT32, SVS_DATA_TYPE_FLOAT32, error
+        );
+        CATCH_REQUIRE(check_storage_support(storage, error) == true);
+
+        svs_storage_free(storage);
+        svs_error_free(error);
+    }
+
+    CATCH_SECTION("LeanVec Storage mixed FLOAT32 and UINT8") {
+        svs_error_h error = svs_error_create();
+
+        size_t leanvec_dims = 64;
+        svs_storage_h storage = svs_storage_create_leanvec(
+            leanvec_dims, SVS_DATA_TYPE_FLOAT32, SVS_DATA_TYPE_UINT8, error
+        );
+        CATCH_REQUIRE(storage == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_NOT_IMPLEMENTED);
+
+        storage = svs_storage_create_leanvec(
+            leanvec_dims, SVS_DATA_TYPE_UINT8, SVS_DATA_TYPE_FLOAT32, error
+        );
+        CATCH_REQUIRE(storage == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_NOT_IMPLEMENTED);
+
+        svs_error_free(error);
+    }
+
     CATCH_SECTION("LVQ Storage UINT4") {
         svs_error_h error = svs_error_create();
 

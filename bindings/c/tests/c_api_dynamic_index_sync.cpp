@@ -740,7 +740,7 @@ CATCH_TEST_CASE(
 }
 
 CATCH_TEST_CASE("C API Dynamic Index Fine Grain Storage", "[c_api][index][dynamic][sync]") {
-    const int storage_id = GENERATE(0, 1, 2, 3, 4);
+    const int storage_id = GENERATE(0, 1, 2, 3, 4, 5);
     CATCH_CAPTURE(storage_id);
 
     SyncFixture fx;
@@ -760,9 +760,14 @@ CATCH_TEST_CASE("C API Dynamic Index Fine Grain Storage", "[c_api][index][dynami
             storage =
                 svs_storage_create_lvq(SVS_DATA_TYPE_INT8, SVS_DATA_TYPE_VOID, fx.error);
             break;
-        default:
+        case 4:
             storage = svs_storage_create_leanvec(
                 DIMENSION / 2, SVS_DATA_TYPE_INT4, SVS_DATA_TYPE_INT8, fx.error
+            );
+            break;
+        default:
+            storage = svs_storage_create_leanvec(
+                DIMENSION / 2, SVS_DATA_TYPE_FLOAT32, SVS_DATA_TYPE_FLOAT32, fx.error
             );
             break;
     }
