@@ -31,9 +31,6 @@ concurrency:
 jobs:
   changes:
     uses: ./.github/workflows/detect-changes.yml
-    permissions:
-      contents: read
-      pull-requests: read
 
   build:
     name: ${{ matrix.toolchain.cxx }}, ${{ matrix.build_type }}, ivf=${{ matrix.ivf }}, asan=${{ matrix.asan }}
@@ -45,6 +42,7 @@ jobs:
         build_type: [RelWithDebInfo]
         ivf: [OFF, ON]
         # cc rides with cxx in one object so the pull request exclusions below can't strand an include.
+        # The exclude JSON below repeats these objects; a toolchain change must be mirrored there or the exclusions silently stop matching.
         toolchain:
         - {cxx: g++-11, cc: gcc-11}
         - {cxx: g++-12, cc: gcc-12}

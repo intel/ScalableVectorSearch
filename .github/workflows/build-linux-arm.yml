@@ -33,9 +33,6 @@ jobs:
   changes:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/detect-changes.yml
-    permissions:
-      contents: read
-      pull-requests: read
 
   build:
     name: ${{ matrix.cxx }}, ${{ matrix.build_type }}
