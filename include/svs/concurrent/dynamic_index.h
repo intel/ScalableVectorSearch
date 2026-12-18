@@ -301,11 +301,13 @@ class MutableVamanaIndex {
     // valid_sum_mutex_ is a leaf lock.
     std::vector<double> valid_sum_;
     std::unique_ptr<std::mutex> valid_sum_mutex_{std::make_unique<std::mutex>()};
-    // Since the last compaction: slots that left Valid, and Empty slots valid_sum_ never
-    // counted. Every Deleted or Empty slot is in one of them.
+    // Every Deleted or Empty slot belongs to one log. Compaction subtracts only
+    // deleted_ids_ because valid_sum_ already excludes the slots in empty_ids_.
     std::vector<Idx> deleted_ids_;
     std::vector<Idx> empty_ids_;
-    // Leaf lock for appends to the logs.
+    // Slots of in-flight adds. empty_ids_ has room to log them all if the adds fail.
+    size_t reserved_ids_ = 0;
+    // Leaf lock for the logs and reserved_ids_.
     std::unique_ptr<std::mutex> changed_ids_mutex_{std::make_unique<std::mutex>()};
     // Protects translator access: exclusive for writes (add/consolidate/compact), shared
     // for external->internal reads and traversals. Internal->external reads take no lock.
@@ -553,7 +555,8 @@ class MutableVamanaIndex {
         , search_parameters_{config.search_parameters}
         , construction_window_size_{config.build_parameters.window_size}
         , max_candidates_{config.build_parameters.max_candidate_pool_size}
-        , prune_to_{config.build_parameters.prune_to}
+        // Clamped as in set_prune_to().
+        , prune_to_{std::min(config.build_parameters.prune_to, graph_.max_degree())}
         , alpha_{config.build_parameters.alpha}
         , use_full_search_history_{config.build_parameters.use_full_search_history}
         , logger_{std::move(logger)} {
@@ -577,15 +580,14 @@ class MutableVamanaIndex {
                     }
                     break;
                 }
-                case SlotMetadata::Deleted: {
-                    // Counted by init_valid_sum(); compact() subtracts it.
-                    deleted_ids_.push_back(id);
-                    break;
-                }
+                case SlotMetadata::Deleted:
                 case SlotMetadata::Empty: {
-                    // Clear now so stale edges do not leak into the reverse-edge index.
-                    graph_.clear_node(id);
-                    // A hole that valid_sum_ never counted.
+                    // Deleted slots can still route searches. Only Empty slots
+                    // have stale edges that must stay out of the reverse index.
+                    if (s == SlotMetadata::Empty) {
+                        graph_.clear_node(id);
+                    }
+                    // init_valid_sum() excludes both, so compact() must not subtract them.
                     empty_ids_.push_back(id);
                     break;
                 }
@@ -616,7 +618,9 @@ class MutableVamanaIndex {
         num_valid_->store(num_valid);
         if (n != 0) {
             const auto ep = entry_point_[0];
-            if (ep >= n || status[ep] == SlotMetadata::Empty) {
+            // A failed add or compaction can leave no Valid slot and no entry point.
+            const bool no_live_entry = ep == NO_ENTRY && num_valid == 0;
+            if (!no_live_entry && (ep >= n || status[ep] == SlotMetadata::Empty)) {
                 throw ANNEXCEPTION("Entry point {} is not an occupied slot", ep);
             }
         }
@@ -709,10 +713,14 @@ class MutableVamanaIndex {
     size_t get_max_candidates() const { return max_candidates_; }
     /// @brief Set the max candidate pool size to be used while mutating the graph.
     void set_max_candidates(size_t max_candidates) { max_candidates_ = max_candidates; }
-    /// @brief Get the prune_to value used while mutating the graph.
+    /// @brief Return the effective prune_to value, capped at the graph's maximum degree.
     size_t get_prune_to() const { return prune_to_; }
     /// @brief Set the prune_to value to be used while mutating the graph.
-    void set_prune_to(size_t prune_to) { prune_to_ = prune_to; }
+    /// A value above the graph max degree is stored as the max degree: the pruned lists
+    /// stay the same, and a huge value would make every prune throw.
+    void set_prune_to(size_t prune_to) {
+        prune_to_ = std::min(prune_to, graph_.max_degree());
+    }
 
     /// @brief Get the window size used while mutating the graph.
     size_t get_construction_window_size() const { return construction_window_size_; }
@@ -1295,6 +1303,19 @@ class MutableVamanaIndex {
         };
     }
 
+    // Search still starts at a Pending or Deleted anchor. Pruning it can leave
+    // a new point reachable only through an insertion that later fails.
+    auto settled(Idx anchor) {
+        return [this, anchor](Idx id) {
+            if (id == anchor) {
+                return true;
+            }
+            auto state =
+                std::atomic_ref<SlotMetadata>(status_[id]).load(std::memory_order_acquire);
+            return state == SlotMetadata::Valid;
+        };
+    }
+
   public:
     template <data::ImmutableMemoryDataset Points>
     void copy_points(const Points& points, const std::vector<size_t>& slots) {
@@ -1335,6 +1356,13 @@ class MutableVamanaIndex {
     /// as `deleted`. When `consolidate` is called, the state of these deleted entries
     /// becomes `empty`, except for the routing anchor retained until `compact()`.
     /// Empty entries are reused only by `compact()`.
+    ///
+    /// If this call throws, none of the points is added. Its slots may stay Deleted until
+    /// a full consolidation or a compaction; a slot that became the entry point stays
+    /// until `compact()`.
+    /// If one of the IDs was soft-deleted, the call may remove the mapping to its old
+    /// slot. Then `consolidate(ids)` no longer reaches that slot, but a full
+    /// consolidation or a compaction does.
     ///
     /// @param points Dataset of points to add.
     /// @param external_ids The external IDs of the corresponding points. Must be a
@@ -1395,6 +1423,40 @@ class MutableVamanaIndex {
         std::vector<size_t> slots{};
         slots.reserve(num_points);
 
+        // Room in empty_ids_ for these slots, so the guards below log them without
+        // allocating.
+        {
+            std::lock_guard lock{*changed_ids_mutex_};
+            empty_ids_.reserve(empty_ids_.size() + reserved_ids_ + num_points);
+            reserved_ids_ += num_points;
+        }
+        auto unreserve = lib::make_scope_guard([&]() noexcept {
+            std::lock_guard lock{*changed_ids_mutex_};
+            reserved_ids_ -= num_points;
+        });
+        // valid_sum_ never counted these slots; compact() reclaims them.
+        auto log_slots = [&]() noexcept {
+            std::lock_guard lock{*changed_ids_mutex_};
+            empty_ids_.insert(empty_ids_.end(), slots.begin(), slots.end());
+        };
+
+        bool mapped = false;
+        auto release_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            // A row whose copy did not finish goes back to Empty with stale bytes, and a
+            // save writes those bytes as they are.
+            for (auto s : slots) {
+                std::atomic_ref<SlotMetadata>(status_[s])
+                    .store(SlotMetadata::Empty, std::memory_order_release);
+            }
+            if (mapped) {
+                // Leave Pending before taking the lock. A delete can hold it shared
+                // while waiting for this insertion to finish.
+                std::lock_guard lock{*translator_mutex_};
+                translator_.delete_internal(slots, false);
+            }
+            log_slots();
+        });
+
         {
             std::lock_guard lock{*slot_alloc_mutex_};
 
@@ -1412,9 +1474,16 @@ class MutableVamanaIndex {
                 size_t needed = num_points - slots.size();
                 size_t current_size = data_.size();
                 size_t new_size = current_size + needed;
-                data_.resize(new_size);
-                graph_.unsafe_resize(new_size);
-                status_.resize(new_size, SlotMetadata::Empty);
+                try {
+                    data_.resize(new_size);
+                    graph_.unsafe_resize(new_size);
+                    status_.resize(new_size, SlotMetadata::Empty);
+                } catch (...) {
+                    // Shrink what grew: the new rows have no edges and no readers yet.
+                    graph_.unsafe_resize(current_size);
+                    data_.resize(current_size);
+                    throw;
+                }
                 for (size_t i = current_size; i < new_size; ++i) {
                     std::atomic_ref<SlotMetadata>(status_[i])
                         .store(SlotMetadata::Pending, std::memory_order_release);
@@ -1433,22 +1502,13 @@ class MutableVamanaIndex {
         //
         // replace_stale_and_insert throws if any external id already
         // maps to a live slot.
-        try {
+        {
             std::lock_guard lock{*translator_mutex_};
             translator_.replace_stale_and_insert(
                 external_ids, slots, [this](auto internal) { return is_deleted(internal); }
             );
-        } catch (...) {
-            // Release the reserved slots back to Empty.
-            for (auto s : slots) {
-                std::atomic_ref<SlotMetadata>(status_[s])
-                    .store(SlotMetadata::Empty, std::memory_order_release);
-            }
-            // valid_sum_ never counted them; compact() reclaims them.
-            std::lock_guard lock{*changed_ids_mutex_};
-            empty_ids_.insert(empty_ids_.end(), slots.begin(), slots.end());
-            throw;
         }
+        mapped = true;
 
         // Phase 3: Lock-free data copy and adjacency clearing.
         // Slots are Pending: invisible to search (ValidBuilder filters),
@@ -1470,6 +1530,18 @@ class MutableVamanaIndex {
         for (const auto& worker : others) {
             added += worker.second;
         }
+
+        // After publication another insertion may link to these slots, so a failed
+        // insertion must keep them traversable until consolidation.
+        release_slots.dismiss();
+        auto fail_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            for (auto s : slots) {
+                auto node_lock = graph_.lock_node(lib::narrow_cast<Idx>(s));
+                std::atomic_ref<SlotMetadata>(status_[s])
+                    .store(SlotMetadata::Deleted, std::memory_order_release);
+            }
+            log_slots();
+        });
 
         // Publish only initialized slots: another insertion may immediately use one
         // as a candidate or backlink parent. Batch insertions do not use this registry.
@@ -1537,9 +1609,11 @@ class MutableVamanaIndex {
                 logger_,
                 logging::Level::Trace,
                 eligible,
-                lib::as_const_span(pending_candidates)};
+                lib::as_const_span(pending_candidates),
+                settled(seed)};
             builder.construct(alpha_, seed, build_slots, logging::Level::Trace, logger_);
         }
+        fail_slots.dismiss();
 
         // Mark added entries as valid.
         for (const auto& i : slots) {
@@ -1603,7 +1677,9 @@ class MutableVamanaIndex {
             if (is_deleted(internal)) {
                 continue; // Already soft-deleted, translator entry not yet consolidated.
             }
-            delete_entry(internal);
+            if (!delete_entry(internal)) {
+                continue; // Its add failed, or a concurrent delete won.
+            }
             ++deleted;
             if (response != nullptr) {
                 response->internal_ids.push_back(internal);
@@ -1615,7 +1691,8 @@ class MutableVamanaIndex {
         return deleted;
     }
 
-    void delete_entry(size_t i) {
+    // On Valid -> Deleted, logs the slot and returns true.
+    bool delete_entry(size_t i) {
         auto& meta = getindex(status_, i);
         auto ref = std::atomic_ref<SlotMetadata>(meta);
         // Wait without the node lock: the Pending insertion needs it to finish.
@@ -1628,7 +1705,7 @@ class MutableVamanaIndex {
         auto node_lock = graph_.lock_node(id);
         // Only delete_entry leaves Valid, under this lock.
         if (ref.load(std::memory_order_acquire) != SlotMetadata::Valid) {
-            return;
+            return false;
         }
         {
             // Recorded first: a throwing push leaves the slot Valid.
@@ -1637,6 +1714,7 @@ class MutableVamanaIndex {
         }
         ref.store(SlotMetadata::Deleted, std::memory_order_release);
         num_valid_->fetch_sub(1, std::memory_order_acq_rel);
+        return true;
     }
 
     bool is_deleted(size_t i) const {
@@ -1676,12 +1754,12 @@ class MutableVamanaIndex {
     }
 
   private:
-    // The load constructor logs Deleted slots for subtraction at the next compact().
-    // Slots loaded as Empty were never counted.
+    // Constructors only. The load constructor logs Deleted slots in empty_ids_, which
+    // compact() does not subtract, so they must stay out of the sum.
     void init_valid_sum() {
         valid_sum_ =
             sum_vectors(threads::UnitRange<size_t>{0, status_.size()}, [&](size_t id) {
-                return status_[id] != SlotMetadata::Empty;
+                return status_[id] == SlotMetadata::Valid;
             });
     }
 
@@ -1763,6 +1841,8 @@ class MutableVamanaIndex {
     ///
     /// @brief Compact the data and the graph.
     ///
+    /// If this call throws, no slot has moved, and a later call can compact again.
+    ///
     /// @param batch_size Not used. Kept so that existing calls still compile.
     ///
     void compact([[maybe_unused]] Idx batch_size = 1'000) {
@@ -1777,12 +1857,15 @@ class MutableVamanaIndex {
         ids_empty.insert(ids_empty.end(), empty_ids_.begin(), empty_ids_.end());
         std::ranges::sort(ids_empty);
 
-        // The successor search needs the centroid of the surviving vectors.
-        for (size_t j = 0, jmax = valid_sum_.size(); j < jmax; ++j) {
-            valid_sum_[j] -= deleted_sum[j];
+        // The sum without the deleted vectors, swapped back if the consolidation throws.
+        auto valid_sum = valid_sum_;
+        for (size_t j = 0, jmax = valid_sum.size(); j < jmax; ++j) {
+            valid_sum[j] -= deleted_sum[j];
         }
-        deleted_ids_.clear();
-        empty_ids_.clear();
+        valid_sum_.swap(valid_sum);
+        auto restore_sum = lib::make_dismissable_scope_guard([&]() noexcept {
+            valid_sum_.swap(valid_sum);
+        });
         retire_deleted_anchor();
 
         std::vector<Idx> ids_deleted;
@@ -1794,7 +1877,13 @@ class MutableVamanaIndex {
 
         consolidate_locked(ids_deleted);
 
-        compact_locked(ids_empty);
+        restore_sum.dismiss();
+        // Every listed slot is Empty now and out of the sum. They stay in empty_ids_ until
+        // compact_locked() succeeds, so a later call can retry.
+        deleted_ids_.clear();
+        empty_ids_.swap(ids_empty);
+        compact_locked(empty_ids_);
+        empty_ids_.clear();
         // No Empty slots are left.
         first_empty_->store(status_.size(), std::memory_order_release);
     }
@@ -1859,6 +1948,11 @@ class MutableVamanaIndex {
         // An in-neighbor at or above new_size is moved: a dropped slot is Empty and has no
         // edges.
         auto new_in_id = [&](Idx m) { return m < new_size ? m : new_ids.at(m); };
+
+        // A throw before the finishing steps undoes the moves.
+        auto undo = lib::make_dismissable_scope_guard([&]() noexcept {
+            undo_moves(moves, new_size);
+        });
 
         // Compact the data.
         data_.compact(lib::as_const_span(moves), threadpool_);
@@ -1932,6 +2026,7 @@ class MutableVamanaIndex {
                 }
             }
         );
+        undo.dismiss();
 
         ///// Finishing steps.
         {
@@ -1964,6 +2059,33 @@ class MutableVamanaIndex {
 
         reverse_edges->set_recording(true);
         ++compaction_epoch_;
+    }
+
+    // Undoes the graph and R writes of compact_locked() before its finishing steps, with no
+    // allocation and no pool. Nothing pointed at a hole before, so every hole ID found was
+    // written there. `moves` is sorted by hole.
+    void undo_moves(std::span<const std::pair<Idx, Idx>> moves, size_t new_size) noexcept {
+        auto* reverse_edges = graph_.reverse_edges();
+        auto old_id_of = [&](Idx id) noexcept {
+            auto it = std::lower_bound(
+                moves.begin(),
+                moves.end(),
+                id,
+                [](const auto& move, Idx hole) { return move.second < hole; }
+            );
+            return it != moves.end() && it->second == id ? it->first : id;
+        };
+        for (const auto& move : moves) {
+            graph_.clear_node(move.second);
+            reverse_edges->reset_node(move.second);
+        }
+        for (size_t i = 0; i < new_size; ++i) {
+            graph_.remap_node(lib::narrow_cast<Idx>(i), old_id_of);
+        }
+        for (size_t i = 0, imax = graph_.n_nodes(); i < imax; ++i) {
+            reverse_edges->remap(lib::narrow_cast<Idx>(i), old_id_of);
+        }
+        reverse_edges->set_recording(true);
     }
 
   public:
@@ -2121,7 +2243,8 @@ class MutableVamanaIndex {
             claimed,
             should_remove,
             [&](Idx i) { return !should_remove(i); },
-            scratch
+            scratch,
+            settled(anchor)
         );
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).
@@ -2756,6 +2879,8 @@ auto auto_dynamic_assemble(
     bool SVS_UNUSED(debug_load_from_static) = false,
     svs::logging::logger_ptr logger = svs::logging::get()
 ) {
+    // Without it, the caller's stream swallows its failures, including a failed allocation.
+    auto throwing = lib::ThrowingStreamScope{is};
     // Read the combined TOML (parameters + translation)
     // and the translator binary data.
     auto table = lib::detail::read_metadata(is);

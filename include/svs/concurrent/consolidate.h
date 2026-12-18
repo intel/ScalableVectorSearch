@@ -183,13 +183,16 @@ class GraphConsolidator {
                 all_candidates.insert(dst);
             }
         }
+        // Pruning skips src, so promoting it can leave a Pending neighbor first.
+        all_candidates.erase(src);
     }
 
     template <
         data::AccessorFor<Data> Accessor,
         typename SelfDistance,
         typename Deleted,
-        typename Eligible = lib::ReturnsTrueType>
+        typename Eligible = lib::ReturnsTrueType,
+        typename Settled = lib::ReturnsTrueType>
     bool filter_candidates(
         neighbor_vector_type& valid_candidates,
         const set_type& all_candidates,
@@ -197,7 +200,8 @@ class GraphConsolidator {
         const Accessor& accessor,
         SelfDistance& distance,
         const Deleted& is_deleted,
-        const Eligible& eligible = {}
+        const Eligible& eligible = {},
+        const Settled& settled = {}
     ) const {
         distance::maybe_fix_argument(distance, src_data);
         valid_candidates.clear();
@@ -216,17 +220,18 @@ class GraphConsolidator {
             );
         }
 
-        std::sort(valid_candidates.begin(), valid_candidates.end(), Compare{});
+        sort_settled_first(valid_candidates, Compare{}, settled);
         return true;
     }
 
-    template <typename GlobalIds, typename Deleted, typename Eligible>
+    template <typename GlobalIds, typename Deleted, typename Eligible, typename Settled>
     void generate_updates(
         const GlobalIds& global_ids,
         const threads::UnitRange<size_t>& local_ids,
         ConsolidateThreadLocal<I>& tls,
         const Deleted& is_deleted,
-        const Eligible& eligible
+        const Eligible& eligible,
+        const Settled& settled
     ) const {
         auto& [all_candidates, valid_candidates, final_candidates, walk, visited] = tls;
 
@@ -263,7 +268,8 @@ class GraphConsolidator {
                         accessor,
                         general_distance,
                         is_deleted,
-                        eligible
+                        eligible,
+                        settled
                     )) {
                     continue;
                 }
@@ -318,9 +324,12 @@ class GraphConsolidator {
     ///
     /// Update an explicit list of source nodes `work_ids`.
     ///
-    template <typename Deleted, typename Eligible>
+    template <typename Deleted, typename Eligible, typename Settled>
     void run_driver(
-        const std::vector<I>& work_ids, const Deleted& is_deleted, const Eligible& eligible
+        const std::vector<I>& work_ids,
+        const Deleted& is_deleted,
+        const Eligible& eligible,
+        const Settled& settled
     ) {
         const size_t num_work = work_ids.size();
         const size_t update_batch_size = std::min(params_.update_batch_size, num_work);
@@ -346,7 +355,8 @@ class GraphConsolidator {
                         threads::UnitRange(local_ids),
                         thread_local_scratch,
                         is_deleted,
-                        eligible
+                        eligible,
+                        settled
                     );
                 }
             );
@@ -361,25 +371,32 @@ class GraphConsolidator {
     /// `eligible` returns `true` if a vertex may get a new edge.
     /// With worker-local `scratch`, repair the sources inline to avoid a nested pool
     /// dispatch.
+    /// `settled` selects candidates for the first position in `sort_settled_first`.
     ///
-    template <typename DeletedSet, typename Deleted, typename Eligible>
+    template <
+        typename DeletedSet,
+        typename Deleted,
+        typename Eligible,
+        typename Settled = lib::ReturnsTrueType>
     void operator()(
         const DeletedSet& deleted_ids,
         const Deleted& is_deleted,
         const Eligible& eligible,
-        scratch_type* scratch = nullptr
+        scratch_type* scratch = nullptr,
+        const Settled& settled = {}
     ) {
         auto work_ids = gather_work_set(deleted_ids, is_deleted);
         assert(int(work_ids.size()) > -1);
         if (scratch == nullptr) {
-            run_driver(work_ids, is_deleted, eligible);
+            run_driver(work_ids, is_deleted, eligible, settled);
         } else if (!work_ids.empty()) {
             generate_updates(
                 std::span<const I>{work_ids},
                 {0, work_ids.size()},
                 *scratch,
                 is_deleted,
-                eligible
+                eligible,
+                settled
             );
         }
     }
@@ -412,6 +429,7 @@ class GraphConsolidator {
                         threads::UnitRange(local_ids),
                         thread_local_scratch,
                         is_deleted,
+                        lib::ReturnsTrueType{},
                         lib::ReturnsTrueType{}
                     );
                 }
@@ -449,6 +467,7 @@ void consolidate(
 /// `graph.reverse_edges() != nullptr`; only the in-neighbors of `deleted_ids` are visited.
 /// `eligible` returns `true` if a vertex may get a new edge.
 /// See `GraphConsolidator::operator()` for the worker-local `scratch` contract.
+/// `settled` selects candidates for the first position in `sort_settled_first`.
 ///
 template <
     graphs::MemoryGraph Graph,
@@ -457,7 +476,8 @@ template <
     typename Distance,
     typename DeletedSet,
     typename Deleted,
-    typename Eligible>
+    typename Eligible,
+    typename Settled = lib::ReturnsTrueType>
 void consolidate(
     Graph& graph,
     const Data& data,
@@ -469,11 +489,12 @@ void consolidate(
     const DeletedSet& deleted_ids,
     Deleted&& is_deleted,
     const Eligible& eligible,
-    ConsolidateThreadLocal<typename Graph::index_type>* scratch = nullptr
+    ConsolidateThreadLocal<typename Graph::index_type>* scratch = nullptr,
+    const Settled& settled = {}
 ) {
     ConsolidationParameters params{200'000, prune_to, max_candidate_pool_size, alpha};
     auto consolidator = GraphConsolidator{graph, data, threadpool, distance, params};
-    consolidator(deleted_ids, is_deleted, eligible, scratch);
+    consolidator(deleted_ids, is_deleted, eligible, scratch, settled);
 }
 
 } // namespace svs::index::vamana::concurrent
