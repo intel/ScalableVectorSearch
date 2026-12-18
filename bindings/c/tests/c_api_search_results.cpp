@@ -26,6 +26,7 @@
 
 // Standard library
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -60,6 +61,22 @@ std::vector<float> random_vectors(size_t count, unsigned seed) {
 bool filter_is_odd(void* /*self*/, size_t id) { return (id % 2) == 1; }
 // Well above the true selectivity of filter_is_odd (0.5).
 float filter_rate_overestimated(void* /*self*/) { return 0.9f; }
+
+// ID filter callback: accepts its first checks, counted in `self`, and rejects the later
+// ones, whatever the ID.
+constexpr size_t NUM_ACCEPTED_CHECKS = 250;
+bool filter_first_checks(void* self, size_t /*id*/) {
+    return static_cast<std::atomic<size_t>*>(self)->fetch_add(1) < NUM_ACCEPTED_CHECKS;
+}
+float filter_rate_half(void* /*self*/) { return 0.5f; }
+
+// ID filter callback: counts its checks in `self` and rejects every ID.
+bool filter_none_counted(void* self, size_t /*id*/) {
+    static_cast<std::atomic<size_t>*>(self)->fetch_add(1);
+    return false;
+}
+// Too low for the hit rate to be judged within the IDs one query meets.
+float filter_rate_tiny(void* /*self*/) { return 0.0005f; }
 
 using Keep = std::function<bool(size_t)>;
 const Keep keep_all = [](size_t) { return true; };
@@ -122,8 +139,8 @@ struct SearchFixture {
         return metric == SVS_DISTANCE_METRIC_EUCLIDEAN ? a < b : a > b;
     }
 
-    // Range search includes neighbors exactly at the radius.
-    bool within(float a, float radius) const { return !closer(radius, a); }
+    // Range search excludes neighbors exactly at the radius.
+    bool within(float a, float radius) const { return closer(a, radius); }
 
     float pick_radius() const {
         std::vector<float> kth;
@@ -133,19 +150,20 @@ struct SearchFixture {
                 dists[id] = distance(q, id);
             }
             auto cmp = [&](float a, float b) { return closer(a, b); };
+            // The radius is exclusive: take the first neighbor left out.
             std::nth_element(
-                dists.begin(), dists.begin() + NEIGHBORS_IN_RANGE - 1, dists.end(), cmp
+                dists.begin(), dists.begin() + NEIGHBORS_IN_RANGE, dists.end(), cmp
             );
-            kth.push_back(dists[NEIGHBORS_IN_RANGE - 1]);
+            kth.push_back(dists[NEIGHBORS_IN_RANGE]);
         }
         auto cmp = [&](float a, float b) { return closer(a, b); };
         std::nth_element(kth.begin(), kth.begin() + NUM_QUERIES / 2, kth.end(), cmp);
         return kth[NUM_QUERIES / 2];
     }
 
-    // A radius no vector can be within: squared L2 is never negative.
+    // A valid radius no vector is within.
     float empty_radius() const {
-        return metric == SVS_DISTANCE_METRIC_EUCLIDEAN ? -1.0f
+        return metric == SVS_DISTANCE_METRIC_EUCLIDEAN ? std::numeric_limits<float>::min()
                                                        : std::numeric_limits<float>::max();
     }
 
@@ -638,8 +656,10 @@ CATCH_TEST_CASE("C API Range Search", "[c_api][index][search][range]") {
             SVS_INIT_ID_FILTER_OPS(filter_is_odd, filter_rate_overestimated);
         svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(nullptr, odd_ops);
 
+        // The search sees the hit rate fall below the estimate: the call fails and the
+        // rows are valid and hold the neighbors found so far.
         svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
-        CATCH_REQUIRE(svs_index_search_range(
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
             index,
             fx.queries.data(),
             NUM_QUERIES,
@@ -650,9 +670,205 @@ CATCH_TEST_CASE("C API Range Search", "[c_api][index][search][range]") {
             &id_filter,
             fx.error
         ));
-        CATCH_REQUIRE(svs_error_ok(fx.error));
-        require_empty_rows(results, NUM_QUERIES);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_FILTER_TOO_STRICT);
+        CATCH_REQUIRE(results.num_queries == NUM_QUERIES);
+        const Keep keep_odd = [](size_t id) { return (id % 2) == 1; };
+        RecallCounter recall;
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            check_range_row(fx, results, q, q, radius, keep_odd, recall);
+        }
         svs_search_results_free(&results);
+    }
+
+    CATCH_SECTION("Filter that passes nothing") {
+        std::atomic<size_t> filter_checks{0};
+        svs_id_filter_interface_ops no_rate_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_none_counted);
+        svs_id_filter_interface no_rate = SVS_MAKE_INTERFACE(&filter_checks, no_rate_ops);
+        svs_id_filter_interface_ops half_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_none_counted, filter_rate_half);
+        svs_id_filter_interface half = SVS_MAKE_INTERFACE(&filter_checks, half_ops);
+
+        // The hit rate is judged after 200 checks for each query searched at a time: the
+        // 2 threads of the fixture's pool search 2 queries at a time.
+        const size_t judged_after = 2 * 200;
+        const size_t k = 10;
+        auto range = [&](svs_id_filter_i id_filter, svs_search_results_t* results) {
+            return svs_index_search_range(
+                index,
+                fx.queries.data(),
+                NUM_QUERIES,
+                radius,
+                0,
+                results,
+                nullptr,
+                id_filter,
+                fx.error
+            );
+        };
+        auto topk = [&](svs_id_filter_i id_filter, svs_search_results_t* results) {
+            return svs_index_search_topk(
+                index,
+                fx.queries.data(),
+                NUM_QUERIES,
+                k,
+                results,
+                nullptr,
+                id_filter,
+                fx.error
+            );
+        };
+        for (auto search :
+             {std::function<bool(svs_id_filter_i, svs_search_results_t*)>(range),
+              std::function<bool(svs_id_filter_i, svs_search_results_t*)>(topk)}) {
+            // Without a filter_rate the search runs to its end, past the number of checks
+            // the hit rate is judged on: otherwise the stop below could not happen.
+            svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+            filter_checks = 0;
+            CATCH_REQUIRE(search(&no_rate, &results));
+            require_empty_rows(results, NUM_QUERIES);
+            const size_t full_checks = filter_checks;
+            CATCH_CAPTURE(full_checks, judged_after);
+            CATCH_REQUIRE(full_checks > judged_after);
+
+            // With it, the search stops once the hit rate is judged, long before its end.
+            filter_checks = 0;
+            CATCH_REQUIRE_FALSE(search(&half, &results));
+            CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_FILTER_TOO_STRICT);
+            require_empty_rows(results, NUM_QUERIES);
+            CATCH_REQUIRE(filter_checks >= judged_after);
+            CATCH_REQUIRE(filter_checks < full_checks);
+            svs_search_results_free(&results);
+        }
+    }
+
+    CATCH_SECTION("Filter hit rate falling during the search") {
+        // The filter accepts the first checks of the search, which then sees the hit rate
+        // fall below the filter_rate estimate.
+        std::atomic<size_t> filter_checks{0};
+        svs_id_filter_interface_ops first_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_first_checks, filter_rate_half);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(&filter_checks, first_ops);
+
+        // Wide enough to hold some of the vectors the filter accepted.
+        const float wide_radius = metric == SVS_DISTANCE_METRIC_EUCLIDEAN
+                                      ? std::numeric_limits<float>::max()
+                                      : std::numeric_limits<float>::min();
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
+            index,
+            fx.queries.data(),
+            NUM_QUERIES,
+            wide_radius,
+            0,
+            &results,
+            nullptr,
+            &id_filter,
+            fx.error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_FILTER_TOO_STRICT);
+
+        // The search gave up long before it had checked every vector for every query.
+        CATCH_REQUIRE(filter_checks > NUM_ACCEPTED_CHECKS);
+        CATCH_REQUIRE(filter_checks < NUM_QUERIES * NUM_VECTORS / 2);
+
+        // The rows hold the neighbors found before that: those the filter accepted.
+        CATCH_REQUIRE(results.num_queries == NUM_QUERIES);
+        CATCH_REQUIRE(results.total_results > 0);
+        CATCH_REQUIRE(results.total_results <= NUM_ACCEPTED_CHECKS);
+        RecallCounter recall;
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            check_range_row(fx, results, q, q, wide_radius, keep_all, recall);
+        }
+        svs_search_results_free(&results);
+    }
+
+    CATCH_SECTION("Filter rate too low to judge within one query") {
+        std::atomic<size_t> filter_checks{0};
+        svs_id_filter_interface_ops none_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_none_counted, filter_rate_tiny);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(&filter_checks, none_ops);
+
+        // One query checks fewer IDs than the hit rate is judged on, so the search runs
+        // to its end, and the filter is asked about the IDs the search meets only.
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_range(
+            index, fx.queries.data(), 1, radius, 0, &results, nullptr, &id_filter, fx.error
+        ));
+        CATCH_REQUIRE(svs_error_ok(fx.error));
+        require_empty_rows(results, 1);
+        CATCH_REQUIRE(filter_checks > 0);
+        // Fewer than the `1 / filter_rate` checks the hit rate is judged on.
+        CATCH_REQUIRE(filter_checks < 2000);
+        svs_search_results_free(&results);
+    }
+
+    CATCH_SECTION("Radius is exclusive") {
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_range(
+            index,
+            fx.queries.data(),
+            NUM_QUERIES,
+            radius,
+            0,
+            &results,
+            nullptr,
+            nullptr,
+            fx.error
+        ));
+        const size_t* ids = nullptr;
+        const float* dists = nullptr;
+        size_t count = 0;
+        svs_search_results_row(&results, 0, &ids, &dists, &count);
+        CATCH_REQUIRE(count > 1);
+        const size_t nearest = ids[0];
+        const float nearest_distance = dists[0];
+
+        // The nearest neighbor is exactly at the new radius: it is left out.
+        CATCH_REQUIRE(svs_index_search_range(
+            index,
+            fx.queries.data(),
+            1,
+            nearest_distance,
+            0,
+            &results,
+            nullptr,
+            nullptr,
+            fx.error
+        ));
+        CATCH_REQUIRE(svs_error_ok(fx.error));
+        CATCH_REQUIRE(results.total_results == 0);
+
+        // The second nearest is the first one outside of its own distance.
+        svs_search_results_row(&results, 0, &ids, &dists, &count);
+        CATCH_REQUIRE(count == 0);
+        CATCH_REQUIRE(svs_index_search_range(
+            index, fx.queries.data(), 1, radius, 1, &results, nullptr, nullptr, fx.error
+        ));
+        CATCH_REQUIRE(results.total_results == 1);
+        CATCH_REQUIRE(results.indices[0] == nearest);
+        svs_search_results_free(&results);
+    }
+
+    CATCH_SECTION("Radius must be positive") {
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        const float invalid_radii[] = {
+            0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN()};
+        for (float invalid : invalid_radii) {
+            CATCH_REQUIRE_FALSE(svs_index_search_range(
+                index,
+                fx.queries.data(),
+                NUM_QUERIES,
+                invalid,
+                0,
+                &results,
+                nullptr,
+                nullptr,
+                fx.error
+            ));
+            CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_INVALID_ARGUMENT);
+            CATCH_REQUIRE(results.offsets == nullptr);
+        }
     }
 
     CATCH_SECTION("Radius excluding every vector") {
@@ -811,6 +1027,39 @@ CATCH_TEST_CASE("C API Range Search", "[c_api][index][search][range]") {
         svs_search_results_free(&unlimited);
     }
 
+    CATCH_SECTION("Result limit above the search window") {
+        const size_t window = 5;
+        const size_t limit = NEIGHBORS_IN_RANGE - 5;
+        svs_search_params_h params = svs_search_params_create_vamana(window, fx.error);
+        CATCH_REQUIRE(params != nullptr);
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_range(
+            index,
+            fx.queries.data(),
+            NUM_QUERIES,
+            radius,
+            limit,
+            &results,
+            params,
+            nullptr,
+            fx.error
+        ));
+        CATCH_REQUIRE(svs_error_ok(fx.error));
+
+        // The limit, not the search window, sets the length of a row.
+        RecallCounter recall;
+        size_t longest = 0;
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            const size_t count = results.offsets[q + 1] - results.offsets[q];
+            CATCH_REQUIRE(count <= limit);
+            longest = std::max(longest, count);
+            check_range_row(fx, results, q, q, radius, keep_all, recall);
+        }
+        CATCH_REQUIRE(longest == limit);
+        svs_search_results_free(&results);
+        svs_search_params_free(params);
+    }
+
     CATCH_SECTION("Result limit with ID filter") {
         svs_id_filter_interface_ops odd_ops = SVS_INIT_ID_FILTER_OPS(filter_is_odd);
         svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(nullptr, odd_ops);
@@ -956,6 +1205,37 @@ CATCH_TEST_CASE("C API Dynamic Range Search", "[c_api][index][dynamic][search][r
 
     CATCH_SECTION("Result limit") {
         CATCH_REQUIRE(search_all(nullptr, MAX_RESULTS, keep_live).found > 0);
+    }
+
+    CATCH_SECTION("Filter rate above the observed hit rate") {
+        svs_id_filter_interface_ops odd_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_is_odd, filter_rate_overestimated);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(nullptr, odd_ops);
+        const size_t batch = fine_grain ? 1 : NUM_QUERIES;
+
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
+            index,
+            fx.queries.data(),
+            batch,
+            radius,
+            0,
+            &results,
+            nullptr,
+            &id_filter,
+            fx.error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_FILTER_TOO_STRICT);
+        // Stopped during the search: the rows hold the neighbors found so far.
+        CATCH_REQUIRE(results.num_queries == batch);
+        const Keep keep_odd_live = [](size_t id) {
+            return id >= NUM_DELETED && (id % 2) == 1;
+        };
+        RecallCounter recall;
+        for (size_t q = 0; q < batch; ++q) {
+            check_range_row(fx, results, q, q, radius, keep_odd_live, recall);
+        }
+        svs_search_results_free(&results);
     }
 
     CATCH_SECTION("Batch size limits") {
