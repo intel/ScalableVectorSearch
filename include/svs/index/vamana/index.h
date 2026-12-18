@@ -27,6 +27,7 @@
 #include "svs/index/vamana/dynamic_search_buffer.h"
 #include "svs/index/vamana/extensions.h"
 #include "svs/index/vamana/greedy_search.h"
+#include "svs/index/vamana/range_search.h"
 #include "svs/index/vamana/search_buffer.h"
 #include "svs/index/vamana/search_params.h"
 #include "svs/index/vamana/vamana_build.h"
@@ -703,6 +704,99 @@ class VamanaIndex {
                 }
             }
         );
+        return completed;
+    }
+
+    ///
+    /// @brief Find the neighbors of each query that are within ``radius`` of it.
+    ///
+    /// @param results Row `i` receives the neighbors of the `i`th query, ordered from
+    ///     nearest to furthest. The previous contents are discarded.
+    /// @param queries A dense collection of queries in R^n.
+    /// @param radius The bound of the search. A neighbor is within the radius if it is
+    ///     strictly closer to the query than ``radius`` under the distance of the index:
+    ///     a smaller distance for L2, a larger similarity for inner product and cosine
+    ///     similarity.
+    /// @param max_results The most neighbors returned for a query, the nearest ones
+    ///     found: ``no_result_limit`` returns all of those found. It must be at least 1.
+    /// @param search_parameters search parameters to use for the search.
+    ///     The search window is the number of candidates the search visits before the
+    ///     radius may end it, as in ``search``: the search then goes on for as long as
+    ///     unvisited candidates lie within the radius. It must be at least 1.
+    ///     The total buffer capacity is not used.
+    /// @param cancel A predicate to end the search early. See ``search``.
+    /// @param filter Predicate over ids. Only the neighbors it accepts are returned.
+    ///
+    /// @returns ``false`` if ``cancel`` ended the search of any query early, and ``true``
+    ///     otherwise. Such a query keeps the neighbors found so far, so a query starting
+    ///     while ``cancel`` holds has none. Reaching ``max_results`` is not ending early.
+    ///
+    /// The results are approximate, as those of ``search``: a larger search window finds
+    /// more of the neighbors within the radius.
+    ///
+    template <
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        const Queries& queries,
+        float radius,
+        size_t max_results,
+        const search_parameters_type& search_parameters,
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
+    ) {
+        const size_t search_window_size =
+            search_parameters.buffer_config_.get_search_window_size();
+        check_range_search_config(search_window_size, max_results);
+        auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
+        std::atomic<bool> completed{true};
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{queries.size()},
+            [&](const auto is, uint64_t SVS_UNUSED(tid)) {
+                auto search_buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
+                    search_window_size,
+                    max_results,
+                    radius,
+                    distance::comparator(distance_),
+                    search_parameters.search_buffer_visited_set_};
+
+                auto prefetch_parameters = GreedySearchPrefetchParameters{
+                    search_parameters.prefetch_lookahead_,
+                    search_parameters.prefetch_step_};
+
+                auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
+
+                const auto thread_indices = threads::UnitRange{is};
+                // `per_thread_range_search` collects the queries of `thread_indices` in
+                // order.
+                size_t next_query = thread_indices.start();
+
+                bool thread_completed = true;
+                extensions::per_thread_range_search(
+                    data_,
+                    search_buffer,
+                    scratch,
+                    queries,
+                    thread_indices,
+                    greedy_search_closure(
+                        FilteredNeighborBuilder<Filter>{filter},
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    ),
+                    [&]() {
+                        search_buffer.append_results(rows[next_query++], std::identity{});
+                    }
+                );
+                if (!thread_completed) {
+                    completed = false;
+                }
+            }
+        );
+        results.assign(rows);
         return completed;
     }
 
