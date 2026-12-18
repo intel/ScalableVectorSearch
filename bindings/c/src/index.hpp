@@ -18,6 +18,7 @@
 #include "svs/c/svs_c.h"
 
 #include "algorithm.hpp"
+#include "search_results.hpp"
 #include "threadpool.hpp"
 #include "types_support.hpp"
 
@@ -47,13 +48,24 @@ struct Index {
         : builder(std::move(builder)) {}
     virtual ~Index() = default;
     const IndexBuilder& get_builder() const { return *builder; }
-    virtual std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    // Both searches return SVS_ERROR_FILTER_TOO_STRICT if the filter hit rate ended them,
+    // else SVS_OK, also when `cancel` did. `out_results` holds the neighbors found so far.
+    virtual svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter = nullptr,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>()),
-        std::atomic<bool>* hit_rate_stopped = nullptr
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
+    ) = 0;
+    virtual svs_error_code_t search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) = 0;
     virtual void save(const std::filesystem::path& directory) = 0;
     virtual void save(std::ostream& stream) = 0;
@@ -66,6 +78,8 @@ struct Index {
     virtual svs::index::vamana::MemoryBreakdown get_memory_breakdown() const = 0;
     virtual svs::index::vamana::VamanaSearchParameters get_search_parameters() const = 0;
     virtual size_t size() const = 0;
+    // Every ID a search can return, in no particular order.
+    virtual std::vector<size_t> get_all_ids() const = 0;
 };
 
 using DeleteResponse = svs::index::vamana::DeleteResponse;

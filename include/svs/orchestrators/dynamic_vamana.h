@@ -647,6 +647,47 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
 
     /// @brief Check if the index has been consolidated - no `Deleted` entries remain.
     bool is_consolidated() const { return impl_->is_consolidated(); }
+
+    /// @brief Filtered search: only ids for which ``filter(id)`` is true are returned.
+    /// Rows with fewer passing entries than requested are padded with id ``size_t(-1)``.
+    /// ``filter`` must be thread-safe and must not call into the same index.
+    /// See ``svs::Vamana::filtered_search`` for ``cancel`` and the returned value.
+    template <typename QueryType>
+    bool filtered_search(
+        QueryResultView<size_t> results,
+        data::ConstSimpleDataView<QueryType> queries,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) {
+        return impl_->filtered_search(
+            results, AnonymousArray<2>(queries), search_parameters, cancel, filter
+        );
+    }
+
+    /// @brief Range search: find the neighbors of each query that are strictly closer to
+    /// it than ``radius``. Deleted points are never returned.
+    /// See ``svs::Vamana::range_search`` for the arguments and the returned value.
+    template <typename QueryType>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        data::ConstSimpleDataView<QueryType> queries,
+        float radius,
+        size_t max_results,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{},
+        const std::function<bool(size_t)>& filter = {}
+    ) {
+        return impl_->range_search(
+            results,
+            AnonymousArray<2>(queries),
+            radius,
+            max_results,
+            search_parameters,
+            cancel,
+            filter
+        );
+    }
 };
 
 ///

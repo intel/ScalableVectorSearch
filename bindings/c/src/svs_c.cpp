@@ -23,6 +23,7 @@
 #include "index_builder.hpp"
 #include "leanvec_training_data.hpp"
 #include "logger.hpp"
+#include "search_results.hpp"
 #include "storage.hpp"
 #include "stream.hpp"
 #include "task.hpp"
@@ -1568,56 +1569,79 @@ extern "C" bool svs_index_get_size(
     );
 }
 
-namespace {
-
-// Ensures out_results has at least `min_capacity` results and
-// `min_offsets_capacity` offset entries; grows library-owned buffers as needed.
-// For caller-owned buffers, insufficient capacity is a hard error.
-inline void ensure_search_results_capacity(
-    svs_search_results_t* r, size_t min_offsets_capacity, size_t min_results_capacity
+extern "C" bool svs_index_get_all_ids(
+    svs_index_h index,
+    size_t* out_ids,
+    size_t ids_capacity,
+    size_t* out_size,
+    svs_error_h out_err /*=NULL*/
 ) {
-    if (r->owns_buffers) {
-        if (r->offsets_capacity < min_offsets_capacity) {
-            delete[] r->offsets;
-            r->offsets = nullptr;
-            r->offsets_capacity = 0;
-            r->offsets = new size_t[min_offsets_capacity];
-            r->offsets_capacity = min_offsets_capacity;
-        }
-        if (r->results_capacity < min_results_capacity) {
-            delete[] r->indices;
-            delete[] r->distances;
-            r->indices = nullptr;
-            r->distances = nullptr;
-            r->results_capacity = 0;
-            // Use temporary unique_ptr to ensure exception safety during allocation.
-            auto indices = std::make_unique_for_overwrite<size_t[]>(min_results_capacity);
-            auto distances = std::make_unique_for_overwrite<float[]>(min_results_capacity);
-            r->indices = indices.release();
-            r->distances = distances.release();
-            r->results_capacity = min_results_capacity;
-        }
-    } else if (r->offsets == nullptr && r->indices == nullptr && r->distances == nullptr) {
-        // Descriptor was zero-initialized: take ownership and allocate.
-        // Use temporary unique_ptr to ensure exception safety during allocation.
-        auto offsets = std::make_unique_for_overwrite<size_t[]>(min_offsets_capacity);
-        auto indices = std::make_unique_for_overwrite<size_t[]>(min_results_capacity);
-        auto distances = std::make_unique_for_overwrite<float[]>(min_results_capacity);
-        r->offsets = offsets.release();
-        r->offsets_capacity = min_offsets_capacity;
-        r->indices = indices.release();
-        r->distances = distances.release();
-        r->results_capacity = min_results_capacity;
-        r->owns_buffers = true;
-    } else {
-        INVALID_ARGUMENT_IF(
-            r->offsets_capacity < min_offsets_capacity ||
-                r->results_capacity < min_results_capacity,
-            "Caller-provided svs_search_results buffers are too small"
-        );
-    }
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            EXPECT_ARG_NOT_NULL(out_size);
+            INVALID_ARGUMENT_IF(
+                out_ids == nullptr && ids_capacity > 0,
+                "out_ids is NULL but ids_capacity is not 0"
+            );
+            const auto ids = index->impl->get_all_ids();
+            *out_size = ids.size();
+            INVALID_ARGUMENT_IF(
+                ids.size() > ids_capacity, "ids_capacity is smaller than the index size"
+            );
+            std::copy(ids.begin(), ids.end(), out_ids);
+            return true;
+        },
+        out_err
+    );
 }
 
+namespace {
+// The cancel interface of `search_params` as a search predicate. The first `true` is
+// latched so every search thread stops, and so the call can report it.
+class SearchCancel {
+  public:
+    explicit SearchCancel(svs_search_params_h search_params) {
+        if (search_params == nullptr || search_params->impl->cancel_fn == nullptr) {
+            return;
+        }
+        predicate_ = [this,
+                      fn = search_params->impl->cancel_fn,
+                      self = search_params->impl->cancel_self]() {
+            if (fired_.load(std::memory_order_relaxed)) {
+                return true;
+            }
+            if (fn(self)) {
+                fired_.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        };
+    }
+    // The predicate points back at this object.
+    SearchCancel(const SearchCancel&) = delete;
+    SearchCancel& operator=(const SearchCancel&) = delete;
+
+    const svs::lib::DefaultPredicate& predicate() const { return predicate_; }
+
+    // Reports how the search ended: a fired interface wins over the status it returned.
+    bool report(svs_error_code_t status, svs_error_h out_err) const {
+        if (fired_.load(std::memory_order_relaxed)) {
+            SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+            return false;
+        }
+        if (status == SVS_ERROR_FILTER_TOO_STRICT) {
+            SET_ERROR(out_err, status, "Search stopped: filter hit rate below filter_rate");
+            return false;
+        }
+        return true;
+    }
+
+  private:
+    std::atomic<bool> fired_{false};
+    svs::lib::DefaultPredicate predicate_ = svs::lib::Returns(svs::lib::Const<false>());
+};
 } // namespace
 
 extern "C" bool svs_index_search_topk(
@@ -1640,83 +1664,76 @@ extern "C" bool svs_index_search_topk(
             EXPECT_ARG_NOT_NULL(out_results);
             auto& index_ptr = index->impl;
             INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
-            INVALID_ARGUMENT_IF(
-                out_results->version > svs_get_version(),
-                "Incompatible svs_search_results_t version"
-            );
-            INVALID_ARGUMENT_IF(
-                out_results->struct_size > sizeof(svs_search_results_t),
-                "Incompatible svs_search_results_t struct_size"
-            );
+            SearchResults results{*out_results};
+            results.validate();
             // Early fail if no enough capacity in caller-owned buffers.
-            ensure_search_results_capacity(out_results, num_queries + 1, num_queries * k);
+            results.reserve(num_queries, k);
 
             auto queries_view = svs::data::ConstSimpleDataView<float>(
                 queries, num_queries, index_ptr->dimensions()
             );
 
             IDFilterAdapter id_filter_adapter(id_filter);
+            SearchCancel cancel(search_params);
 
-            // Latch the first `true` so every thread stops and we can report it below.
-            std::atomic<bool> fired{false};
-            svs::lib::DefaultPredicate cancel = svs::lib::Returns(svs::lib::Const<false>());
-            if (search_params != nullptr && search_params->impl->cancel_fn != nullptr) {
-                cancel = [&,
-                          fn = search_params->impl->cancel_fn,
-                          self = search_params->impl->cancel_self]() {
-                    if (fired.load(std::memory_order_relaxed)) {
-                        return true;
-                    }
-                    if (fn(self)) {
-                        fired.store(true, std::memory_order_relaxed);
-                        return true;
-                    }
-                    return false;
-                };
-            }
-
-            // Set when a filtered search stops because the hit rate fell below filter_rate.
-            std::atomic<bool> hit_rate_stopped{false};
-            auto [search_results, found_neighbors_per_query] = index_ptr->search(
+            const auto status = index_ptr->search(
+                results,
                 queries_view,
                 k,
                 search_params == nullptr ? nullptr : search_params->impl,
                 id_filter == nullptr ? nullptr : &id_filter_adapter,
-                cancel,
-                &hit_rate_stopped
+                cancel.predicate()
+            );
+            return cancel.report(status, out_err);
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_index_search_range(
+    svs_index_h index,
+    const float* queries,
+    size_t num_queries,
+    float radius,
+    size_t max_results,
+    svs_search_results_t* out_results,
+    svs_search_params_h search_params,
+    svs_id_filter_i id_filter,
+    svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            EXPECT_ARG_NOT_NULL(queries);
+            EXPECT_ARG_GT_THAN(num_queries, 0);
+            // Written to reject NaN as well.
+            INVALID_ARGUMENT_IF(!(radius > 0.0f), "radius should be greater than 0");
+            EXPECT_ARG_NOT_NULL(out_results);
+            auto& index_ptr = index->impl;
+            INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
+            SearchResults results{*out_results};
+            results.validate();
+            // Early fail if no enough offsets capacity in caller-owned buffers.
+            results.reserve(num_queries, 0);
+
+            auto queries_view = svs::data::ConstSimpleDataView<float>(
+                queries, num_queries, index_ptr->dimensions()
             );
 
-            out_results->num_queries = num_queries;
-            out_results->total_results = std::accumulate(
-                found_neighbors_per_query.begin(),
-                found_neighbors_per_query.end(),
-                size_t{0}
+            IDFilterAdapter id_filter_adapter(id_filter);
+            SearchCancel cancel(search_params);
+
+            const auto status = index_ptr->search_range(
+                results,
+                queries_view,
+                radius,
+                max_results,
+                search_params == nullptr ? nullptr : search_params->impl,
+                id_filter == nullptr ? nullptr : &id_filter_adapter,
+                cancel.predicate()
             );
-
-            size_t result_index = 0;
-            for (size_t i = 0; i < num_queries; ++i) {
-                out_results->offsets[i] = result_index;
-                for (size_t j = 0; j < found_neighbors_per_query[i]; ++j) {
-                    out_results->indices[result_index] = search_results.index(i, j);
-                    out_results->distances[result_index] = search_results.distance(i, j);
-                    ++result_index;
-                }
-            }
-            out_results->offsets[num_queries] = result_index; // sentinel
-
-            if (fired.load(std::memory_order_relaxed)) {
-                SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
-                return false;
-            }
-            if (hit_rate_stopped.load(std::memory_order_relaxed)) {
-                SET_ERROR(
-                    out_err,
-                    SVS_ERROR_CANCELLED,
-                    "Search stopped: filter hit rate below filter_rate"
-                );
-                return false;
-            }
-            return true;
+            return cancel.report(status, out_err);
         },
         out_err
     );
@@ -1726,20 +1743,7 @@ extern "C" void svs_search_results_free(svs_search_results_t* results) {
     if (results == nullptr) {
         return;
     }
-    results->num_queries = 0;
-    results->total_results = 0;
-    if (!results->owns_buffers) {
-        return; // caller-owned: leave pointers/capacities intact.
-    }
-    delete[] results->offsets;
-    delete[] results->indices;
-    delete[] results->distances;
-    results->offsets = nullptr;
-    results->indices = nullptr;
-    results->distances = nullptr;
-    results->offsets_capacity = 0;
-    results->results_capacity = 0;
-    results->owns_buffers = false;
+    svs::c_runtime::SearchResults{*results}.reset();
 }
 
 extern "C" bool
