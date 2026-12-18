@@ -291,10 +291,13 @@ class GraphConsolidator {
     }
 
     ///
-    /// Gather a superset of the live nodes with an edge to some deleted node in `D`.
+    /// Gather the live nodes with an edge to some deleted node in `D`.
     ///
-    /// The in-neighbors of a deleted `d` are contained in `out(d) union R(d)`, so we hand
-    /// the driver every non-deleted node from both.
+    /// `R(d)` holds every in-neighbor of `d`, except one that drops its edge to `d` right
+    /// now. A consolidation can then free `d` while that edge is still visible. This is
+    /// safe: without `reuse_empty`, only compaction reuses a freed slot, and it waits for
+    /// all writers. `R(d)` is not reset: freed slots keep their lists and `R` must match
+    /// them, and a failed repair needs `R(d)` to retry.
     ///
     template <typename DeletedSet, typename Deleted>
     std::vector<I>
@@ -306,12 +309,6 @@ class GraphConsolidator {
         for (auto d : deleted_ids) {
             if (!is_deleted(d)) {
                 continue;
-            }
-            const auto& neighbors = graph_.get_node(lib::narrow_cast<I>(d));
-            for (auto a : neighbors) {
-                if (!is_deleted(a)) {
-                    work.insert(a);
-                }
             }
             reverse_edges->collect(lib::narrow_cast<I>(d), work, is_deleted);
         }
@@ -384,12 +381,6 @@ class GraphConsolidator {
                 is_deleted,
                 eligible
             );
-        }
-        // A failed repair needs its incoming edges for retry.
-        for (auto d : deleted_ids) {
-            if (is_deleted(d)) {
-                graph_.reverse_edges()->reset_node(lib::narrow_cast<I>(d));
-            }
         }
     }
 
