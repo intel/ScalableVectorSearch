@@ -48,6 +48,9 @@ namespace svs::lib {
 /// reaches the caller unchanged, and any other failed read or write throws
 /// `std::ios_base::failure`. The stream's own mask is restored on exit.
 ///
+/// libc++'s `std::stringbuf` catches its own failed allocation and reports a failed write
+/// instead, so with that buffer the caller gets `std::ios_base::failure`.
+///
 class ThrowingStreamScope {
   public:
     explicit ThrowingStreamScope(std::ios& stream)

@@ -402,7 +402,7 @@ CATCH_TEST_CASE("Concurrent index add_points heap failures", "[concurrent][excep
 CATCH_TEST_CASE(
     "Concurrent index add_points repeated ID in a batch", "[concurrent][exceptions]"
 ) {
-    // No ID is live, so the slots are reserved before the commit rejects the batch.
+    // The repeated ID is rejected before any slot is reserved.
     auto index = build(random_points(63, 1));
     const auto one = random_points(1, 2);
     auto points = Points(2, kDim);
@@ -427,11 +427,8 @@ CATCH_TEST_CASE("Concurrent index add_points pool failures", "[concurrent][excep
         try {
             index->add_points(points, ids);
         } catch (const InjectedFailure&) {
-            // A Pending slot would make a later delete of the ID wait forever.
-            const auto status = index->status_snapshot();
-            CATCH_REQUIRE(
-                std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0
-            );
+            check_unchanged(*index, points, ids, base.size());
+            check_recovery(*index, points, ids, base.size());
             continue;
         }
         break;

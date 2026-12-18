@@ -1288,6 +1288,9 @@ class MutableVamanaIndex {
     /// If this call throws, none of the points is added. Its slots may stay Deleted until
     /// a full consolidation or a compaction; a slot that became the entry point stays
     /// until `compact()`.
+    /// If one of the IDs was soft-deleted, the call may remove the mapping to its old
+    /// slot. Then `consolidate(ids)` no longer reaches that slot, but a full
+    /// consolidation or a compaction does.
     ///
     /// @param points Dataset of points to add.
     /// @param external_ids The external IDs of the corresponding points. Must be a
@@ -1367,6 +1370,8 @@ class MutableVamanaIndex {
 
         bool mapped = false;
         auto release_slots = lib::make_dismissable_scope_guard([&]() noexcept {
+            // A row whose copy did not finish goes back to Empty with stale bytes, and a
+            // save writes those bytes as they are.
             for (auto s : slots) {
                 std::atomic_ref<SlotMetadata>(status_[s])
                     .store(SlotMetadata::Empty, std::memory_order_release);
@@ -1677,8 +1682,8 @@ class MutableVamanaIndex {
     }
 
   private:
-    // Constructors only. A restored Deleted slot may come from a failed copy,
-    // so its payload cannot participate in the centroid.
+    // Constructors only. The load constructor logs Deleted slots in empty_ids_, which
+    // compact() does not subtract, so they must stay out of the sum.
     void init_valid_sum() {
         valid_sum_ =
             sum_vectors(threads::UnitRange<size_t>{0, status_.size()}, [&](size_t id) {
