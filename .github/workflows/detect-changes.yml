@@ -1,0 +1,61 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Detect changes
+
+# Replaces paths-ignore, which leaves a required check pending instead of passing when it skips a workflow.
+on:
+  workflow_call:
+    outputs:
+      relevant:
+        description: "'true' unless every changed file is under bindings/ or is Markdown"
+        value: ${{ jobs.changes.outputs.relevant }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      relevant: ${{ steps.filter.outputs.relevant }}
+    steps:
+    - id: filter
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+      run: |
+        set -euo pipefail
+        case "$EVENT" in
+        pull_request)
+          # A rename lists only its destination, so include the source too.
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" \
+                    --jq '.[] | .filename, (.previous_filename // empty)') ;;
+        merge_group)
+          # Trees only, so the fetch stays small; --no-renames lists a rename's source and destination.
+          git init -q .
+          git fetch -q --depth=1 --filter=blob:none "https://github.com/${{ github.repository }}" "$BASE_SHA" "$HEAD_SHA"
+          files=$(git diff --name-only --no-renames "$BASE_SHA" "$HEAD_SHA") ;;
+        *)
+          echo relevant=true >> "$GITHUB_OUTPUT"
+          exit 0 ;;
+        esac
+        if grep -qvE '^bindings/|\.md$' <<< "$files"; then echo relevant=true; else echo relevant=false; fi >> "$GITHUB_OUTPUT"

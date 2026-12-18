@@ -30,9 +30,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/detect-changes.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   build:
     name: ${{ matrix.cxx }}, ${{ matrix.build_type }}
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
     runs-on: macos-latest
     strategy:
       matrix:
@@ -87,13 +95,13 @@ jobs:
       run: ctest -C ${{ matrix.build_type }}
 
   macos-passed:
-    # Skipped (shown grey) when nothing ran, so the PR page doesn't show a green check for unbuilt work.
+    # Skipped (shown grey) when nothing ran; still runs if change detection itself failed.
     name: macos-passed
-    if: always() && github.event_name != 'pull_request'
-    needs: build
+    if: always() && github.event_name != 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.relevant == 'true')
+    needs: [changes, build]
     runs-on: ubuntu-22.04
     steps:
-    - name: Require the build to have run and succeeded
+    - name: Require every job to have run and succeeded
       run: |
-        echo "build=${{ needs.build.result }}"
-        [[ "${{ needs.build.result }}" == success ]]
+        echo "changes=${{ needs.changes.result }} build=${{ needs.build.result }}"
+        [[ "${{ needs.changes.result }}" == success && "${{ needs.build.result }}" == success ]]
