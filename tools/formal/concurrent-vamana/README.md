@@ -240,3 +240,31 @@ workload numbers. The pools differ in both dispatch and internal parallelism.
 cmake --build build-experiments --target cleanup-pools -j4
 ./build-experiments/cleanup-pools
 ```
+
+## Slot reuse policy from review
+
+[ReusePolicy.tla](ReusePolicy.tla) models the reverse-edge removal and forward
+publication as separate steps. It follows one deleted slot, one source writer,
+one cached edge, one append and one compaction. Generation tags represent object
+identity at the physical slot. The model abstracts the packed row and graph
+remapping. It assumes that a reader holding a cached edge participates in the
+storage gate. It does not model the centroid calculation in #525.
+
+| Configuration | Expected TLC result |
+| --- | --- |
+| CompactionOnlyReuse | The #525 append policy preserves edge identity and packs only after holders drain. Requested compaction finishes under weak fairness. |
+| ImmediateReuse | A forward edge still names the old generation when insertion reuses its slot. |
+| ReuseWithoutDrain | A cached edge can survive packing and resolve to the replacement row. |
+| PackWithActiveWriter | Packing overlaps a writer that has removed the reverse entry but has yet to publish. |
+| AppendDuringUnlink | The #525 profile reaches the review window with a published old forward edge and a successful tail append. The deliberately false invariant makes the runner require this witness. |
+
+The Lean theorem `sharedHolderPreventsRebinding` shows that any positive number
+of shared holders prevents a generation change in the abstract gate protocol.
+The C++ connection depends on the corresponding operations holding the real
+storage guard throughout the lifetime of their cached references.
+
+To derive scenarios for a changed reuse policy, identify where a reference is
+captured, when a slot becomes logically empty, and which action gives that
+position a new identity. Pause the holder at each publication boundary, run the
+allocation or packing step, and check the identity when the holder resumes.
+The cleanup ownership, overlap and retry configurations remain in the runner.

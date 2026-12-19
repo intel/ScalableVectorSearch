@@ -58,4 +58,17 @@ theorem closedGateDoesNotAddHolders (step : Step before after)
     (closed : before.phase ≠ .open) : after.holders ≤ before.holders := by
   cases step <;> simp_all [Nat.le_succ]
 
+/-- Packing can advance a slot generation only in the exclusive phase. A
+shared holder pins every cached reference until it releases the gate. -/
+inductive GenerationStep : State → Nat → State → Nat → Prop where
+  | gate (step : Step before after) : GenerationStep before generation after generation
+  | pack : GenerationStep ⟨.exclusive, 0⟩ generation ⟨.exclusive, 0⟩ (generation + 1)
+
+theorem sharedHolderPreventsRebinding
+    (step : GenerationStep before generation after nextGeneration)
+    (pinned : 0 < before.holders) : nextGeneration = generation := by
+  cases step with
+  | gate => rfl
+  | pack => exact (Nat.lt_irrefl 0 pinned).elim
+
 end SVS.CompactionGate

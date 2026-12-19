@@ -110,3 +110,9 @@ check CleanupProgress OwnedOverlapProgress
 check CleanupSharedSource CleanupSharedSource
 check CleanupSharedSource CleanupUnlockedSource NoLostPrune
 check CleanupSharedSource CleanupLostRetry RetryReclaims temporal
+
+check ReusePolicy CompactionOnlyReuse
+check ReusePolicy ImmediateReuse NoReboundEdge
+check ReusePolicy ReuseWithoutDrain NoReboundEdge
+check ReusePolicy PackWithActiveWriter PackedAfterDrain
+check ReusePolicy AppendDuringUnlink NoAppendDuringUnlink
