@@ -24,9 +24,7 @@
 #include <svs/orchestrators/dynamic_vamana.h>
 #include <svs/orchestrators/vamana.h>
 
-#include <atomic>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <ostream>
 #include <span>
@@ -40,11 +38,23 @@ struct IndexVamana : public Index {
     IndexVamana(const IndexBuilder& builder, svs::Vamana&& index);
     ~IndexVamana() = default;
 
-    std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
+    ) override;
+
+    svs_error_code_t search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) override;
 
     void save(const std::filesystem::path& directory) override {
@@ -77,14 +87,12 @@ struct IndexVamana : public Index {
     }
 
     size_t size() const override { return index.size(); }
+
+    std::vector<size_t> get_all_ids() const override;
 };
 
 struct DynamicIndexVamana : public DynamicIndex {
     svs::DynamicVamana index;
-    // Bounds of the IDs ever added, used to sample IDs for filtered search. Atomic since
-    // ConcurrentIndexVamana adds points under a shared lock.
-    std::atomic<size_t> min_id = std::numeric_limits<size_t>::max();
-    std::atomic<size_t> max_id = std::numeric_limits<size_t>::min();
     DynamicIndexVamana(
         const IndexBuilder& builder,
         svs::DynamicVamana&& index,
@@ -93,11 +101,23 @@ struct DynamicIndexVamana : public DynamicIndex {
 
     ~DynamicIndexVamana() = default;
 
-    std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
+    ) override;
+
+    svs_error_code_t search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) override;
 
     void save(const std::filesystem::path& directory) override;
@@ -134,6 +154,10 @@ struct DynamicIndexVamana : public DynamicIndex {
 
     void consolidate() override;
 
+    size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) override;
+
+    size_t consolidate_edges_of(const DeleteResponse& response) override;
+
     void compact(size_t batchsize) override;
 
     size_t get_num_threads() const override {
@@ -158,29 +182,38 @@ struct DynamicIndexVamana : public DynamicIndex {
         return index.size();
     }
 
+    std::vector<size_t> get_all_ids() const override;
+
   protected:
-    void track_id_range(std::span<const size_t> ids);
     size_t delete_points_unlocked(std::span<const size_t> ids);
     void compact_unlocked(size_t batchsize);
 };
 
 /// Dynamic index backed by svs::ConcurrentDynamicVamana.
 ///
-/// The index synchronizes add/delete/consolidate/compact itself, so they take the shared
-/// lock alongside searches. save() also takes the shared lock: the index excludes its own
-/// writers while saving. Operations that are not thread-safe in the index
-/// (set_num_threads) and whole-index reads (memory breakdown, use as a conversion source)
-/// take the exclusive lock.
+/// See `svs_sync_kind` for the handle's locking contract.
 struct ConcurrentIndexVamana : public DynamicIndexVamana {
     ConcurrentIndexVamana(
         const IndexBuilder& builder, svs::DynamicVamana&& index, svs_sync_kind_t sync_kind
     );
 
-    std::pair<svs::QueryResult<size_t>, std::vector<size_t>> search(
+    svs_error_code_t search(
+        SearchResults& out_results,
         svs::data::ConstSimpleDataView<float> queries,
         size_t num_neighbors,
         const std::shared_ptr<Algorithm::SearchParams>& search_params,
-        const IDFilterInterface* id_filter
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
+    ) override;
+
+    svs_error_code_t search_range(
+        SearchResults& out_results,
+        svs::data::ConstSimpleDataView<float> queries,
+        float radius,
+        size_t max_results,
+        const std::shared_ptr<Algorithm::SearchParams>& search_params,
+        const IDFilterInterface* id_filter,
+        const lib::DefaultPredicate& cancel
     ) override;
 
     size_t add_points(
@@ -204,9 +237,13 @@ struct ConcurrentIndexVamana : public DynamicIndexVamana {
         index.consolidate();
     }
 
+    size_t delete_points(std::span<const size_t> ids, DeleteResponse& response) override;
+
+    size_t consolidate_edges_of(const DeleteResponse& response) override;
+
     void compact(size_t batchsize) override {
-        // exclusive lock prevents potential deadlock in case of custom threadpool takes
-        // internal mutex in parallel_for method
+        // Drain filtered searches before taking the storage lock. Their pool workers
+        // can wait for that lock while compaction needs the same pool to finish.
         auto lock = write_lock();
         compact_unlocked(batchsize);
     }
