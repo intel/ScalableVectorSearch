@@ -89,6 +89,7 @@ jobs:
         chmod +x llvm.sh
         sudo ./llvm.sh 18
 
+    # PQ shares IVF's MKL dependency, so it rides the ivf axis instead of doubling the matrix.
     - name: Configure build
       working-directory: ${{ runner.temp }}
       env:
@@ -101,6 +102,7 @@ jobs:
               -DSVS_BUILD_TESTS=YES \
               -DSVS_NO_AVX512=NO \
               -DSVS_EXPERIMENTAL_ENABLE_IVF=${{ matrix.ivf }} \
+              -DSVS_EXPERIMENTAL_ENABLE_PQ=${{ matrix.ivf }} \
               ${{ matrix.cmake_extra_args }}
 
     - name: Build Tests and Utilities

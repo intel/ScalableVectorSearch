@@ -59,6 +59,11 @@ if [ -n "$SVS_URL" ]; then
     CMAKE_ARGS+=("-DSVS_URL=$SVS_URL")
 fi
 
+# PQ builds only from source, so only the leg without the pre-built LVQ/LeanVec library has it.
+if [ "${ENABLE_LVQ_LEANVEC:-ON}" != "ON" ]; then
+    CMAKE_ARGS+=("-DSVS_RUNTIME_ENABLE_PQ=ON")
+fi
+
 # Build and install runtime bindings library (from bindings/cpp)
 CC=gcc CXX=g++ cmake .. "${CMAKE_ARGS[@]}"
 cmake --build . -j

@@ -20,6 +20,10 @@
 #include "svs/core/distance/euclidean.h"
 #include "svs/core/distance/inner_product.h"
 #include "svs/multi-arch/x86/preprocessor.h"
+// Same MKL constraint as avx512.cpp: pq.h is only usable when SVS_ENABLE_PQ=1.
+#if SVS_ENABLE_PQ
+#include "svs/quantization/pq/pq.h"
+#endif
 
 namespace svs::distance {
 
@@ -28,5 +32,11 @@ SVS_FOR_EACH_SUPPORTED_DIM(SVS_DEFINE_FOR_DIM)
 #undef SVS_DEFINE_FOR_DIM
 
 } // namespace svs::distance
+
+#if SVS_ENABLE_PQ
+namespace svs::quantization::pq::detail {
+template struct PQTableLookupImpl<AVX_AVAILABILITY::AVX2>;
+}
+#endif
 
 #endif
