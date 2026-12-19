@@ -38,6 +38,7 @@
 #include "catch2/catch_test_macros.hpp"
 
 // stl
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -86,6 +87,123 @@ CATCH_TEST_CASE("PQ Training", "[quantization][pq]") {
                 CATCH_REQUIRE(std::isfinite(v));
             }
         }
+    }
+}
+
+namespace {
+
+double reconstruction_error(
+    const svs::data::SimpleData<float>& data,
+    const pq::Codebooks& codebooks,
+    svs::threads::DefaultThreadPool& threadpool
+) {
+    auto codes = pq::encode(data, codebooks, threadpool);
+    pq::Decoder decode{codebooks};
+    double total = 0.0;
+    for (size_t i = 0; i < data.size(); ++i) {
+        auto original = data.get_datum(i);
+        auto decoded = decode(codes.get_datum(i));
+        for (size_t d = 0; d < data.dimensions(); ++d) {
+            double diff = double(original[d]) - double(decoded[d]);
+            total += diff * diff;
+        }
+    }
+    return total;
+}
+
+bool same_codebooks(const pq::Codebooks& a, const pq::Codebooks& b) {
+    if (a.num_subspaces() != b.num_subspaces() || a.num_centroids() != b.num_centroids()) {
+        return false;
+    }
+    for (size_t sp = 0; sp < a.num_subspaces(); ++sp) {
+        for (size_t c = 0; c < a.num_centroids(); ++c) {
+            auto x = a.centroid(sp, c);
+            auto y = b.centroid(sp, c);
+            if (!std::equal(x.begin(), x.end(), y.begin())) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+CATCH_TEST_CASE("PQ Trainer Defaults To E-Means", "[quantization][pq]") {
+    CATCH_REQUIRE(pq::PQTrainingParameters{}.trainer == pq::PQTrainer::EMeans);
+}
+
+CATCH_TEST_CASE("PQ E-Means Matches Lloyd Quality", "[quantization][pq]") {
+    const size_t n = 4000;
+    const size_t dims = 32;
+    auto data = random_dataset(n, dims, 0xabcd);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+
+    auto params_emeans = pq::PQTrainingParameters{};
+    params_emeans.trainer = pq::PQTrainer::EMeans;
+    auto params_lloyd = pq::PQTrainingParameters{};
+    params_lloyd.trainer = pq::PQTrainer::Lloyd;
+
+    auto emeans = pq::train_codebooks(data, 8, 32, threadpool, params_emeans);
+    auto lloyd = pq::train_codebooks(data, 8, 32, threadpool, params_lloyd);
+    double err_emeans = reconstruction_error(data, emeans, threadpool);
+    double err_lloyd = reconstruction_error(data, lloyd, threadpool);
+
+    // Loose bound: e-means is a different optimizer, so only a gross regression fails.
+    CATCH_REQUIRE(err_emeans < 1.15 * err_lloyd);
+    for (size_t sp = 0; sp < emeans.num_subspaces(); ++sp) {
+        for (size_t c = 0; c < emeans.num_centroids(); ++c) {
+            for (float v : emeans.centroid(sp, c)) {
+                CATCH_REQUIRE(std::isfinite(v));
+            }
+        }
+    }
+}
+
+CATCH_TEST_CASE("PQ Lloyd Trainer Can Be Selected", "[quantization][pq]") {
+    const size_t n = 2000;
+    const size_t dims = 32;
+    const size_t num_centroids = 32;
+    auto data = random_dataset(n, dims, 0xbeef);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    auto params = pq::PQTrainingParameters{};
+    params.trainer = pq::PQTrainer::Lloyd;
+
+    auto codebooks = pq::train_codebooks(data, 8, num_centroids, threadpool, params);
+    CATCH_REQUIRE(codebooks.num_centroids() == num_centroids);
+    CATCH_REQUIRE(codebooks.dimensions() == dims);
+    CATCH_REQUIRE(
+        !same_codebooks(codebooks, pq::train_codebooks(data, 8, num_centroids, threadpool))
+    );
+
+    // Same sanity check as "PQ Encode and Decode Error": better than a random assignment.
+    double error = reconstruction_error(data, codebooks, threadpool);
+    double random_error = 0.0;
+    std::mt19937 rng(1234);
+    std::uniform_int_distribution<size_t> rand_code(0, num_centroids - 1);
+    for (size_t i = 0; i < n; ++i) {
+        auto original = data.get_datum(i);
+        for (size_t sp = 0; sp < codebooks.num_subspaces(); ++sp) {
+            auto centroid = codebooks.centroid(sp, rand_code(rng));
+            for (size_t d = 0; d < 8; ++d) {
+                double diff = double(original[sp * 8 + d]) - double(centroid[d]);
+                random_error += diff * diff;
+            }
+        }
+    }
+    CATCH_REQUIRE(error < random_error);
+}
+
+CATCH_TEST_CASE("PQ Training Is Deterministic Per Seed", "[quantization][pq]") {
+    auto data = random_dataset(2000, 32, 0xf00d);
+    auto threadpool = svs::threads::DefaultThreadPool(4);
+    for (auto trainer : {pq::PQTrainer::EMeans, pq::PQTrainer::Lloyd}) {
+        auto params = pq::PQTrainingParameters{};
+        params.trainer = trainer;
+        auto first = pq::train_codebooks(data, 8, 16, threadpool, params);
+        auto single_thread = svs::threads::DefaultThreadPool(1);
+        auto second = pq::train_codebooks(data, 8, 16, single_thread, params);
+        CATCH_REQUIRE(same_codebooks(first, second));
     }
 }
 

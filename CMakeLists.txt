@@ -80,7 +80,7 @@ include("cmake/fmt.cmake")
 include("cmake/spdlog.cmake")
 include("cmake/toml.cmake")
 
-# IVF and PQ train k-means codebooks (svs/core/kmeans_training.h), which need
+# IVF and PQ train k-means codebooks (kmeans_training.h; PQ also kmeans_emeans.h), which need
 # Intel(R) MKL support.
 if(SVS_EXPERIMENTAL_ENABLE_IVF OR SVS_EXPERIMENTAL_ENABLE_PQ)
     include("cmake/mkl.cmake")
