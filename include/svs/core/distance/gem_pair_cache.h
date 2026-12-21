@@ -26,10 +26,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -64,6 +66,41 @@ class PairDistanceCache {
                             ? budget_slots
                             : num_documents * kPairsPerDoc;
         return std::max(wanted / kWays * kWays, kWays);
+    }
+
+    /// `slots_for_documents` per document; 0 for no documents.
+    static constexpr double
+    slots_per_document(size_t num_documents, size_t budget_bytes = kDefaultBudgetBytes) {
+        return num_documents == 0
+                   ? 0.0
+                   : static_cast<double>(slots_for_documents(num_documents, budget_bytes)) /
+                         static_cast<double>(num_documents);
+    }
+
+    /// Hit rate a graph build is expected to reach with `slots_per_doc` slots per document
+    /// over `num_documents` documents, in [0, 1]. Calibrated on MS MARCO passage builds
+    /// (R 24, L 80, s 0.1) only; other text or build settings may differ.
+    static double predicted_hit_rate(double slots_per_doc, size_t num_documents) {
+        double x = std::clamp(std::log2(std::max(slots_per_doc, 1.0)), 0.0, kFitPeakLog2);
+        double y = std::log10(static_cast<double>(std::max<size_t>(num_documents, 1)));
+        return std::clamp(kFitA + kFitB * x + kFitC * x * x + kFitD * y, 0.0, 1.0);
+    }
+
+    /// Smallest slots per document at which `predicted_hit_rate` reaches `hit_rate` for
+    /// `num_documents` documents; +infinity if it never does.
+    static double slots_per_doc_for_hit_rate(double hit_rate, size_t num_documents) {
+        if (hit_rate <= predicted_hit_rate(1.0, num_documents)) {
+            return 1.0;
+        }
+        double y = std::log10(static_cast<double>(std::max<size_t>(num_documents, 1)));
+        double constant = kFitA + kFitD * y - hit_rate;
+        double discriminant = kFitB * kFitB - 4.0 * kFitC * constant;
+        if (discriminant < 0.0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        // kFitC < 0, so this root is the rising branch below the peak.
+        double x = (-kFitB + std::sqrt(discriminant)) / (2.0 * kFitC);
+        return std::exp2(std::max(x, 0.0));
     }
 
     /// Throws if `budget_bytes` cannot hold one bucket.
@@ -155,6 +192,15 @@ class PairDistanceCache {
     }
 
   private:
+    // h = A + B x + C x^2 + D y, x = log2 slots per doc, y = log10 documents: least squares
+    // on the seven points in tests/svs/core/distances/gem.cpp, worst error 0.050.
+    static constexpr double kFitA = -0.414915;
+    static constexpr double kFitB = 0.199383;
+    static constexpr double kFitC = -0.008497;
+    static constexpr double kFitD = -0.009999;
+    // The fit falls past its peak (about 3,400 slots per doc), where no data point lies.
+    static constexpr double kFitPeakLog2 = -kFitB / (2.0 * kFitC);
+
     // state is (sequence << 33) | (used << 32) | value bits, and an odd sequence marks an
     // insert in progress. All-zero is empty: lo == 0 never matches, so value-init suffices.
     struct alignas(64) Bucket {
@@ -266,10 +312,13 @@ class PairDistanceCache {
 };
 
 /// Copyable handle to a shared `PairDistanceCache` that counts its own lookups and hits
-/// and adds them to the cache's `usage()` when destroyed or reassigned. A copy starts at
-/// zero, so per-thread copies count without touching a shared line on the lookup path.
+/// and adds them to the cache's `usage()` every `kFlushLookups` lookups and when destroyed
+/// or reassigned. A copy starts at zero, so per-thread copies rarely touch a shared line.
 class CountedPairCache {
   public:
+    /// Lookups between two flushes, so `usage()` lags a thread by at most this many.
+    static constexpr uint64_t kFlushLookups = uint64_t{1} << 16;
+
     explicit CountedPairCache(std::shared_ptr<PairDistanceCache> cache)
         : cache_{std::move(cache)} {}
 
@@ -300,10 +349,12 @@ class CountedPairCache {
     const std::shared_ptr<PairDistanceCache>& cache() const { return cache_; }
 
     std::optional<float> find(const void* a, const void* b) const {
-        bump(lookups_);
         auto hit = cache_->find(a, b);
         if (hit) {
             bump(hits_);
+        }
+        if (bump(lookups_) == kFlushLookups) {
+            flush();
         }
         return hit;
     }
@@ -315,14 +366,16 @@ class CountedPairCache {
   private:
     // Load and store rather than fetch_add: a copy serves one thread, so it needs no
     // locked instruction; a copy shared across threads would only undercount.
-    static void bump(std::atomic<uint64_t>& count) {
-        count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    static uint64_t bump(std::atomic<uint64_t>& count) {
+        uint64_t bumped = count.load(std::memory_order_relaxed) + 1;
+        count.store(bumped, std::memory_order_relaxed);
+        return bumped;
     }
     static uint64_t take(std::atomic<uint64_t>& count) {
         return count.exchange(0, std::memory_order_relaxed);
     }
 
-    void flush() {
+    void flush() const {
         uint64_t lookups = take(lookups_);
         uint64_t hits = take(hits_);
         if (cache_ && lookups != 0) {
@@ -339,7 +392,7 @@ class CountedPairCache {
 /// document's token address, so every argument must be a view into one dataset that is
 /// neither changed nor freed while this object or a copy of it is in use. Returns
 /// `QEmd::compute` of the address-ordered pair, whether or not it hits. Its lookups and
-/// hits reach the cache's `usage()` only once this object and each copy are destroyed.
+/// hits reach the cache's `usage()` in batches, and in full once every copy is destroyed.
 class PairCachedQEmd {
   public:
     using compare = compare_t<QEmd>;

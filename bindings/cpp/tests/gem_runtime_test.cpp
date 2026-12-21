@@ -30,6 +30,7 @@
 #include <svs/lib/saveload.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1463,6 +1464,121 @@ CATCH_TEST_CASE("GemIndex build runs on the injected pool", "[runtime][gem]") {
     }
 
     GemIndex::destroy(index);
+}
+
+// Records every pair-cache call GemIndex::build makes, in order.
+struct RecordingObserver : svs::runtime::GemBuildObserver {
+    std::vector<std::string> calls;
+    svs::runtime::GemPairCacheStatistics sized;
+    svs::runtime::GemPairCacheStatistics finished;
+    std::vector<svs::runtime::GemPairCacheReading> readings;
+
+    void pair_cache_sized(const svs::runtime::GemPairCacheStatistics& s) noexcept override {
+        calls.emplace_back("sized");
+        sized = s;
+    }
+    void pair_cache_reading(const svs::runtime::GemPairCacheReading& r) noexcept override {
+        calls.emplace_back("reading");
+        readings.push_back(r);
+    }
+    void pair_cache_finished(const svs::runtime::GemPairCacheStatistics& s
+    ) noexcept override {
+        calls.emplace_back("finished");
+        finished = s;
+    }
+};
+
+CATCH_TEST_CASE(
+    "GemIndex build reports pair-cache statistics to its observer", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xcace);
+
+    CATCH_SECTION("With the cache on: sized, six readings, then finished") {
+        RecordingObserver observer;
+        auto params = small_build_params();
+        params.qemd_pair_cache = true;
+        params.qemd_pair_cache_gib = 1;
+        params.observer = &observer;
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        );
+        CATCH_REQUIRE(status.ok());
+        GemIndex::destroy(index);
+
+        CATCH_REQUIRE(observer.calls.size() == 8);
+        CATCH_REQUIRE(observer.calls.front() == "sized");
+        CATCH_REQUIRE(observer.calls.back() == "finished");
+        CATCH_REQUIRE(observer.sized.budget_bytes == size_t{1} << 30);
+        CATCH_REQUIRE(observer.sized.slots_per_doc == 1000.0);
+        CATCH_REQUIRE(observer.sized.lookups == 0);
+        CATCH_REQUIRE(
+            observer.sized.predicted_hit_rate ==
+            svs::runtime::gem_pair_cache_predicted_hit_rate(1000.0, kNumDocs)
+        );
+        CATCH_REQUIRE(observer.readings.size() == 6);
+        CATCH_REQUIRE(observer.readings[2].target_fraction == 0.05);
+        CATCH_REQUIRE(observer.readings.back().lookups <= observer.finished.lookups);
+        CATCH_REQUIRE(observer.finished.lookups > 0);
+        CATCH_REQUIRE(observer.finished.hits <= observer.finished.lookups);
+        CATCH_REQUIRE(observer.finished.slots == observer.sized.slots);
+    }
+
+    CATCH_SECTION("A fractional budget is used as given; 0 and NaN are rejected") {
+        RecordingObserver observer;
+        auto params = small_build_params();
+        params.qemd_pair_cache = true;
+        params.qemd_pair_cache_gib = 1.0 / 1024; // 1 MiB: under 1,000 slots per document
+        params.observer = &observer;
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        );
+        CATCH_REQUIRE(status.ok());
+        GemIndex::destroy(index);
+        CATCH_REQUIRE(observer.sized.budget_bytes == size_t{1} << 20);
+        CATCH_REQUIRE(observer.sized.slots_per_doc < 1000.0);
+
+        for (double gib : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+            params.qemd_pair_cache_gib = gib;
+            index = nullptr;
+            status = GemIndex::build(
+                &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+            );
+            CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+            CATCH_REQUIRE(index == nullptr);
+        }
+    }
+
+    CATCH_SECTION("With the cache off: no call") {
+        RecordingObserver observer;
+        auto params = small_build_params();
+        params.qemd_pair_cache = false;
+        params.observer = &observer;
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        );
+        CATCH_REQUIRE(status.ok());
+        GemIndex::destroy(index);
+        CATCH_REQUIRE(observer.calls.empty());
+    }
+}
+
+CATCH_TEST_CASE(
+    "gem_pair_cache_gib_for_hit_rate inverts the prediction", "[runtime][gem]"
+) {
+    // 1M documents at 8 GiB: about 358 slots per document.
+    constexpr size_t n = 1000000;
+    double gib = svs::runtime::gem_pair_cache_gib_for_hit_rate(0.6, n);
+    CATCH_REQUIRE(gib > 1.0);
+    CATCH_REQUIRE(gib < 8.0);
+    double slots = gib * double(size_t{1} << 30) / 24.0 / double(n);
+    CATCH_REQUIRE(
+        std::abs(svs::runtime::gem_pair_cache_predicted_hit_rate(slots, n) - 0.6) < 1e-9
+    );
+    // Past the most the cache holds per document (1,000 slots) no budget reaches it.
+    CATCH_REQUIRE(std::isinf(svs::runtime::gem_pair_cache_gib_for_hit_rate(0.69, n)));
 }
 
 CATCH_TEST_CASE(

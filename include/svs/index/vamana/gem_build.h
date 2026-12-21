@@ -32,8 +32,10 @@
 
 // stl
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -81,6 +83,25 @@ gem_insert_order(const svs::distance::GemRouter& router, size_t num_documents) {
     return order;
 }
 
+/// Cumulative pair-cache counts read once `inserted_fraction` of the documents had their
+/// first-pass insert; `target_fraction` is the `kPairCacheReadingFractions` entry it
+/// serves.
+struct GemPairCacheReading {
+    double target_fraction = 0.0;
+    double inserted_fraction = 0.0;
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+
+    double hit_rate() const {
+        return lookups == 0 ? 0.0
+                            : static_cast<double>(hits) / static_cast<double>(lookups);
+    }
+};
+
+/// Shares of the first construction pass after which `build_gem_graph` takes a reading.
+inline constexpr std::array<double, 6> kPairCacheReadingFractions{
+    0.01, 0.02, 0.05, 0.10, 0.25, 0.50};
+
 /// Outcome of `build_gem_graph`. `edges_added` is the safe total; `edges_forced_unsafe`
 /// and `stalled` pass through from the connectivity report so a caller can see whether
 /// the repair orphaned a node, or gave up early after making no more progress.
@@ -96,6 +117,13 @@ struct GemBuildReport {
     /// qEMD pair-cache lookups and hits over the whole build; both zero with it off.
     uint64_t pair_cache_lookups = 0;
     uint64_t pair_cache_hits = 0;
+    /// Pair-cache sizing, known before construction starts; all zero with the cache off.
+    size_t pair_cache_budget_bytes = 0;
+    size_t pair_cache_slots = 0;
+    double pair_cache_slots_per_doc = 0.0;
+    double pair_cache_predicted_hit_rate = 0.0;
+    /// One entry per `kPairCacheReadingFractions` share the first pass reached.
+    std::vector<GemPairCacheReading> pair_cache_readings;
 
     double pair_cache_hit_rate() const {
         return pair_cache_lookups == 0 ? 0.0
@@ -117,6 +145,14 @@ struct GemPairCache {
 };
 inline constexpr GemPairCache GemPairCache::Off{false};
 inline constexpr GemPairCache GemPairCache::On{true};
+
+/// Options of `build_gem_graph`. With the cache on, `on_pair_cache_progress` receives the
+/// report so far once its sizing is set and again after each new reading, on the calling
+/// thread. An exception from it aborts the build.
+struct GemBuildOptions {
+    GemPairCache pair_cache = GemPairCache::Off;
+    std::function<void(const GemBuildReport&)> on_pair_cache_progress;
+};
 
 namespace gem_build_detail {
 // VamanaBuilder and the skips select behaviour from these traits, so a decorator that
@@ -147,7 +183,8 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
     Pool& threadpool,
     uint32_t entry_point,
     const Allocator& graph_allocator,
-    svs::logging::logger_ptr logger
+    svs::logging::logger_ptr logger,
+    const std::function<void(size_t)>& after_first_pass_batch = {}
 ) {
     using Idx = uint32_t;
     size_t num_documents = data.size();
@@ -180,10 +217,14 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
 
     if (router) {
         auto order = gem_insert_order<Idx>(*router, num_documents);
-        builder.construct(1.0F, entry_point, order, logging::Level::Trace, logger);
+        builder.construct(
+            1.0F, entry_point, order, logging::Level::Trace, logger, after_first_pass_batch
+        );
         builder.construct(params.alpha, entry_point, order, logging::Level::Trace, logger);
     } else {
-        builder.construct(1.0F, entry_point, logging::Level::Trace, logger);
+        builder.construct(
+            1.0F, entry_point, logging::Level::Trace, logger, after_first_pass_batch
+        );
         builder.construct(params.alpha, entry_point, logging::Level::Trace, logger);
     }
 
@@ -203,10 +244,115 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
 }
 } // namespace gem_build_detail
 
+namespace gem_build_detail {
+inline void set_pair_cache_sizing(
+    GemBuildReport& report, size_t num_documents, size_t budget_bytes, size_t slots
+) {
+    using svs::distance::PairDistanceCache;
+    report.pair_cache_budget_bytes = budget_bytes;
+    report.pair_cache_slots = slots;
+    report.pair_cache_slots_per_doc =
+        PairDistanceCache::slots_per_document(num_documents, budget_bytes);
+    report.pair_cache_predicted_hit_rate = PairDistanceCache::predicted_hit_rate(
+        report.pair_cache_slots_per_doc, num_documents
+    );
+}
+
+// Appends a reading for every fraction `inserted` reached since the last call, and
+// notifies after each; a batch can cross several, which then share the same counts.
+inline void take_pair_cache_readings(
+    GemBuildReport& report,
+    const svs::distance::PairDistanceCache& cache,
+    size_t inserted,
+    const std::function<void(const GemBuildReport&)>& notify
+) {
+    double inserted_fraction =
+        static_cast<double>(inserted) / static_cast<double>(report.documents);
+    while (report.pair_cache_readings.size() < kPairCacheReadingFractions.size()) {
+        double target = kPairCacheReadingFractions[report.pair_cache_readings.size()];
+        if (inserted_fraction < target) {
+            return;
+        }
+        auto usage = cache.usage();
+        report.pair_cache_readings.push_back(
+            {target, inserted_fraction, usage.lookups, usage.hits}
+        );
+        if (notify) {
+            notify(report);
+        }
+    }
+}
+} // namespace gem_build_detail
+
 /// Builds a Vamana graph over `data` (centroid-id sets) with `distance` (QEmd). With a
 /// router, `gem_insert_order` picks the insert order; otherwise the ascending full range.
-/// Repair roots are `entry_point` plus every valid representative. `pair_cache` caches
-/// qEMD solves for this call only, which is safe because `data` cannot change during it.
+/// Repair roots are `entry_point` plus every valid representative. `options.pair_cache`
+/// caches qEMD solves for this call only, which is safe because `data` cannot change
+/// during it.
+template <
+    data::ImmutableMemoryDataset IdSets,
+    threads::ThreadPool Pool,
+    typename Allocator = HugepageAllocator<uint32_t>>
+std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_graph(
+    const IdSets& data,
+    const svs::distance::QEmd& distance,
+    const VamanaBuildParameters& params,
+    Pool& threadpool,
+    uint32_t entry_point,
+    const GemBuildOptions& options,
+    const Allocator& graph_allocator = {},
+    svs::logging::logger_ptr logger = svs::logging::get()
+) {
+    const GemPairCache& pair_cache = options.pair_cache;
+    if (pair_cache.enabled) {
+        gem_build_detail::require_same_distance_traits<
+            svs::distance::QEmd,
+            svs::distance::PairCachedQEmd,
+            typename IdSets::const_value_type>();
+        size_t num_documents = data.size();
+        auto cache = svs::distance::PairDistanceCache::for_documents(
+            num_documents, pair_cache.budget_bytes
+        );
+        GemBuildReport progress{};
+        progress.documents = num_documents;
+        gem_build_detail::set_pair_cache_sizing(
+            progress, num_documents, pair_cache.budget_bytes, cache->size()
+        );
+        const auto& notify = options.on_pair_cache_progress;
+        if (notify) {
+            notify(progress);
+        }
+        auto after_batch = [&](size_t inserted) {
+            gem_build_detail::take_pair_cache_readings(progress, *cache, inserted, notify);
+        };
+        // The decorator is a temporary so that it and every copy have reported their
+        // counts by the time `usage()` is read; a named one would undercount.
+        auto result = gem_build_detail::build_gem_graph_with(
+            data,
+            svs::distance::PairCachedQEmd{distance, cache},
+            params,
+            threadpool,
+            entry_point,
+            graph_allocator,
+            std::move(logger),
+            after_batch
+        );
+        auto& report = result.second;
+        auto usage = cache->usage();
+        report.pair_cache_lookups = usage.lookups;
+        report.pair_cache_hits = usage.hits;
+        gem_build_detail::set_pair_cache_sizing(
+            report, num_documents, pair_cache.budget_bytes, cache->size()
+        );
+        report.pair_cache_readings = std::move(progress.pair_cache_readings);
+        return result;
+    }
+    return gem_build_detail::build_gem_graph_with(
+        data, distance, params, threadpool, entry_point, graph_allocator, std::move(logger)
+    );
+}
+
+/// `build_gem_graph` with the cache setting only and no progress callback.
 template <
     data::ImmutableMemoryDataset IdSets,
     threads::ThreadPool Pool,
@@ -221,32 +367,15 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
     const Allocator& graph_allocator = {},
     svs::logging::logger_ptr logger = svs::logging::get()
 ) {
-    if (pair_cache.enabled) {
-        gem_build_detail::require_same_distance_traits<
-            svs::distance::QEmd,
-            svs::distance::PairCachedQEmd,
-            typename IdSets::const_value_type>();
-        auto cache = svs::distance::PairDistanceCache::for_documents(
-            data.size(), pair_cache.budget_bytes
-        );
-        // The decorator is a temporary so that it and every copy have reported their
-        // counts by the time `usage()` is read; a named one would undercount.
-        auto result = gem_build_detail::build_gem_graph_with(
-            data,
-            svs::distance::PairCachedQEmd{distance, cache},
-            params,
-            threadpool,
-            entry_point,
-            graph_allocator,
-            std::move(logger)
-        );
-        auto usage = cache->usage();
-        result.second.pair_cache_lookups = usage.lookups;
-        result.second.pair_cache_hits = usage.hits;
-        return result;
-    }
-    return gem_build_detail::build_gem_graph_with(
-        data, distance, params, threadpool, entry_point, graph_allocator, std::move(logger)
+    return build_gem_graph(
+        data,
+        distance,
+        params,
+        threadpool,
+        entry_point,
+        GemBuildOptions{pair_cache, {}},
+        graph_allocator,
+        std::move(logger)
     );
 }
 

@@ -21,9 +21,11 @@
 #include "gem_token_precision.h"
 #include "svs_runtime_utils.h"
 
+#include <svs/core/distance/gem_pair_cache.h>
 #include <svs/third-party/fmt.h>
 
 #include <cassert>
+#include <limits>
 #include <memory>
 #include <type_traits>
 
@@ -639,3 +641,22 @@ Status GemFlatIndex::load(GemFlatIndex** index, std::istream& in) noexcept {
 
 } // namespace runtime
 } // namespace svs
+
+// Qualified so the definitions bind to the declarations in the inline version namespace.
+double svs::runtime::gem_pair_cache_predicted_hit_rate(
+    double slots_per_doc, size_t n_docs
+) noexcept {
+    return svs::distance::PairDistanceCache::predicted_hit_rate(slots_per_doc, n_docs);
+}
+
+double
+svs::runtime::gem_pair_cache_gib_for_hit_rate(double hit_rate, size_t n_docs) noexcept {
+    using svs::distance::PairDistanceCache;
+    double slots_per_doc = PairDistanceCache::slots_per_doc_for_hit_rate(hit_rate, n_docs);
+    if (slots_per_doc > static_cast<double>(PairDistanceCache::kPairsPerDoc)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return slots_per_doc * static_cast<double>(n_docs) *
+           static_cast<double>(PairDistanceCache::kBytesPerSlot) /
+           static_cast<double>(size_t{1} << 30);
+}

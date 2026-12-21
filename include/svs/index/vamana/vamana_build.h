@@ -46,6 +46,7 @@
 #include <atomic>
 #include <bit>
 #include <concepts>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -227,20 +228,29 @@ class VamanaBuilder {
         float alpha,
         Idx entry_point,
         logging::Level level = logging::Level::Trace,
-        logging::logger_ptr logger = svs::logging::get()
+        logging::logger_ptr logger = svs::logging::get(),
+        const std::function<void(size_t)>& after_batch = {}
     ) {
         construct(
-            alpha, entry_point, threads::UnitRange<size_t>{0, data_.size()}, level, logger
+            alpha,
+            entry_point,
+            threads::UnitRange<size_t>{0, data_.size()},
+            level,
+            logger,
+            after_batch
         );
     }
 
+    /// `after_batch`, if set, runs on the calling thread after each batch with the number
+    /// of `range` elements inserted so far.
     template <typename R>
     void construct(
         float alpha,
         Idx entry_point,
         const R& range,
         logging::Level level = logging::Level::Trace,
-        logging::logger_ptr logger = svs::logging::get()
+        logging::logger_ptr logger = svs::logging::get(),
+        const std::function<void(size_t)>& after_batch = {}
     ) {
         size_t num_nodes = range.size();
         size_t num_batches = std::max(
@@ -296,6 +306,9 @@ class VamanaBuilder {
             auto y = timer.push_back("reverse edges");
             add_reverse_edges(threads::IteratorPair{start, stop}, alpha, timer);
             reverse_time += lib::as_seconds(y.finish());
+            if (after_batch) {
+                after_batch(batch_bounds[batch_id + 1]);
+            }
 
             auto this_progress = lib::narrow_cast<double>(batch_id) * 1e2 /
                                  lib::narrow_cast<double>(num_batches);
