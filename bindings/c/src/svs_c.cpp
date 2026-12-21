@@ -1569,6 +1569,21 @@ extern "C" bool svs_index_get_size(
     );
 }
 
+extern "C" bool svs_index_get_dimension(
+    svs_index_h index, size_t* out_dimension, svs_error_h out_err /*=NULL*/
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_ARG_NOT_NULL(index);
+            EXPECT_ARG_NOT_NULL(out_dimension);
+            *out_dimension = index->impl->dimensions();
+            return true;
+        },
+        out_err
+    );
+}
+
 extern "C" bool svs_index_get_all_ids(
     svs_index_h index,
     size_t* out_ids,

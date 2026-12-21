@@ -58,6 +58,7 @@ set(C_API_TEST_SOURCES
     c_api_logging.cpp
     c_api_dynamic_index_sync.cpp
     c_api_stream.cpp
+    c_api_cpp_wrapper.cpp
 )
 
 # Create test executable

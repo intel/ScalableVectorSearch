@@ -720,6 +720,7 @@ for full signatures, parameters, and Doxygen documentation.
 ### Headers
 
 - `svs/c/svs_c.h` — main C API (all functions and types below)
+- `svs/c/svs_c.hpp` — optional header-only C++20 wrappers of the C API (namespace `svs::c`)
 - `svs/c/svs_c_config.h` — configuration macros (`SVS_API`, `SVS_DEPRECATED`)
 - `svs/c/svs_c_version.h` — generated; `SVS_C_API_VERSION[_MAJOR|_MINOR|_PATCH|_STRING]`
 
@@ -749,7 +750,7 @@ for full signatures, parameters, and Doxygen documentation.
 | **Memory estimation** | `svs_index_builder_estimate_memory`, `svs_index_builder_estimate_memory_dynamic[_ex]`, `svs_index_builder_estimate_search_memory`, `svs_index_builder_estimate_search_memory_dynamic[_ex]`, `svs_index_builder_get_default_blocksize_bytes` |
 | **Index lifecycle** | `svs_index_build`, `svs_index_build_dynamic[_ex]`, `svs_index_convert`, `svs_index_convert_dynamic[_ex]`, `svs_index_load`, `svs_index_load_dynamic[_ex]`, `svs_index_load_stream`, `svs_index_load_stream_dynamic[_ex]`, `svs_index_save`, `svs_index_save_stream`, `svs_index_free` |
 | **Dynamic ops** | `svs_index_dynamic_{add_points,delete_points,has_id,consolidate,compact,get_sync_kind}` |
-| **Introspection** | `svs_index_get_num_threads` / `set_num_threads`, `svs_index_get_search_params`, `svs_index_get_distance`, `svs_index_reconstruct`, `svs_index_get_memory_usage`, `svs_index_get_memory_breakdown`, `svs_index_get_size`, `svs_index_get_all_ids` |
+| **Introspection** | `svs_index_get_num_threads` / `set_num_threads`, `svs_index_get_search_params`, `svs_index_get_distance`, `svs_index_reconstruct`, `svs_index_get_memory_usage`, `svs_index_get_memory_breakdown`, `svs_index_get_size`, `svs_index_get_dimension`, `svs_index_get_all_ids` |
 | **Search** | `svs_index_search_topk` (+ deprecated `svs_index_search`), `svs_index_search_range`, `svs_search_results_row`, `svs_search_results_free`, `svs_id_filter_hit_rate_sufficient` |
 
 ### Conventions
