@@ -86,6 +86,4 @@ jobs:
       env:
         CTEST_OUTPUT_ON_FAILURE: 1
       working-directory: ${{ runner.temp }}/build/tests
-      # libc++'s std::stringbuf breaks the save and load exception guarantees, see
-      # ThrowingStreamScope in include/svs/lib/stream.h.
-      run: ctest -C ${{ matrix.build_type }} -LE '^exceptions$'
+      run: ctest -C ${{ matrix.build_type }}

@@ -840,10 +840,9 @@ class LimitedBuffer : public std::streambuf {
 
 } // namespace
 
-// Every failed heap allocation during a save or a load reaches the caller as
-// `std::bad_alloc`, also in toml++ and in the caller's stream. Any other failure of the
-// caller's stream makes the call throw. A save or load that returns has written or read
-// the whole index.
+// Allocation failures propagate as `std::bad_alloc` except when libc++'s stringbuf
+// reports a failed write (see ThrowingStreamScope). Accept that stream error only
+// when the injected allocation failed. Short writes and truncated reads must throw.
 CATCH_TEST_CASE(
     "Concurrent index save and load heap failures", "[concurrent][exceptions]"
 ) {
@@ -861,7 +860,17 @@ CATCH_TEST_CASE(
                 auto failure = FailNthAllocation(n);
                 try {
                     index->save(stream);
-                } catch (const std::bad_alloc&) { threw = true; }
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+#ifdef _LIBCPP_VERSION
+                catch (const std::ios_base::failure&) {
+                    if (!failure.failed()) {
+                        throw;
+                    }
+                    threw = true;
+                }
+#endif
                 failed = failure.failed();
             }
             if (threw) {
@@ -889,7 +898,17 @@ CATCH_TEST_CASE(
                 auto failure = FailNthAllocation(n);
                 try {
                     size = load_index(stream).size();
-                } catch (const std::bad_alloc&) { threw = true; }
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+#ifdef _LIBCPP_VERSION
+                catch (const std::ios_base::failure&) {
+                    if (!failure.failed()) {
+                        throw;
+                    }
+                    threw = true;
+                }
+#endif
                 failed = failure.failed();
             }
             if (threw) {
