@@ -318,8 +318,12 @@ void check_recovery(
     CATCH_REQUIRE(deserializer.is_native());
     auto loaded = cc::auto_dynamic_assemble(
         stream,
-        [&]() -> Graph { return Graph::load(stream); },
-        [&]() -> Data { return svs::lib::load_from_stream<Data>(stream); },
+        [&]() -> Graph { return Graph::load(stream, Graph::allocator_type{kBlocking}); },
+        [&]() -> Data {
+            return svs::lib::load_from_stream<Data>(
+                stream, Data::allocator_type{kBlocking}
+            );
+        },
         Distance{},
         CallingThreadPool{kPoolSize}
     );
@@ -809,8 +813,12 @@ Index load_index(std::istream& stream) {
     svs::lib::detail::Deserializer::build(stream);
     return cc::auto_dynamic_assemble(
         stream,
-        [&]() -> Graph { return Graph::load(stream); },
-        [&]() -> Data { return svs::lib::load_from_stream<Data>(stream); },
+        [&]() -> Graph { return Graph::load(stream, Graph::allocator_type{kBlocking}); },
+        [&]() -> Data {
+            return svs::lib::load_from_stream<Data>(
+                stream, Data::allocator_type{kBlocking}
+            );
+        },
         Distance{},
         CallingThreadPool{kPoolSize}
     );
