@@ -79,24 +79,32 @@ class PairDistanceCache {
     }
 
     /// Hit rate a graph build is expected to reach with `slots_per_doc` slots per document
-    /// over `num_documents` documents, in [0, 1]. Calibrated on MS MARCO passage builds
-    /// (R 24, L 80, s 0.1) only; other text or build settings may differ.
+    /// over `num_documents` documents, in [0, 1]; 0 for a NaN `slots_per_doc`. Calibrated
+    /// on MS MARCO passage builds (R 24, L 80, s 0.1) only; other text or settings may
+    /// differ.
     static double predicted_hit_rate(double slots_per_doc, size_t num_documents) {
+        if (std::isnan(slots_per_doc)) {
+            return 0.0;
+        }
         double x = std::clamp(std::log2(std::max(slots_per_doc, 1.0)), 0.0, kFitPeakLog2);
         double y = std::log10(static_cast<double>(std::max<size_t>(num_documents, 1)));
         return std::clamp(kFitA + kFitB * x + kFitC * x * x + kFitD * y, 0.0, 1.0);
     }
 
     /// Smallest slots per document at which `predicted_hit_rate` reaches `hit_rate` for
-    /// `num_documents` documents; +infinity if it never does.
+    /// `num_documents` documents; +infinity if it never does, also for a NaN `hit_rate`.
     static double slots_per_doc_for_hit_rate(double hit_rate, size_t num_documents) {
+        // The prediction is clamped to [0, 1]; +infinity would also break the root below.
+        if (std::isnan(hit_rate) || hit_rate > 1.0) {
+            return std::numeric_limits<double>::infinity();
+        }
         if (hit_rate <= predicted_hit_rate(1.0, num_documents)) {
             return 1.0;
         }
         double y = std::log10(static_cast<double>(std::max<size_t>(num_documents, 1)));
         double constant = kFitA + kFitD * y - hit_rate;
         double discriminant = kFitB * kFitB - 4.0 * kFitC * constant;
-        if (discriminant < 0.0) {
+        if (!(discriminant >= 0.0)) {
             return std::numeric_limits<double>::infinity();
         }
         // kFitC < 0, so this root is the rising branch below the peak.
@@ -104,10 +112,13 @@ class PairDistanceCache {
         return std::exp2(std::max(x, 0.0));
     }
 
+    /// Smallest budget `for_documents` accepts: one bucket.
+    static constexpr size_t kMinBudgetBytes = kWays * kBytesPerSlot;
+
     /// Throws if `budget_bytes` cannot hold one bucket.
     static std::shared_ptr<PairDistanceCache>
     for_documents(size_t num_documents, size_t budget_bytes = kDefaultBudgetBytes) {
-        if (budget_bytes < kWays * kBytesPerSlot) {
+        if (budget_bytes < kMinBudgetBytes) {
             throw ANNEXCEPTION(
                 "PairDistanceCache: a budget of {} bytes is below one bucket of {} bytes",
                 budget_bytes,

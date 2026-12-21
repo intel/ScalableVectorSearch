@@ -1127,6 +1127,30 @@ CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
         CATCH_REQUIRE(std::isinf(PairDistanceCache::slots_per_doc_for_hit_rate(0.9, 1000)));
     }
 
+    CATCH_SECTION("Non-finite inputs give 0 or infinity, never NaN") {
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+        CATCH_REQUIRE(PairDistanceCache::predicted_hit_rate(nan, 1000) == 0.0);
+        CATCH_REQUIRE(
+            PairDistanceCache::predicted_hit_rate(-inf, 1000) ==
+            PairDistanceCache::predicted_hit_rate(1.0, 1000)
+        );
+        double at_inf = PairDistanceCache::predicted_hit_rate(inf, 1000);
+        CATCH_REQUIRE((at_inf >= 0.0 && at_inf <= 1.0));
+        CATCH_REQUIRE(std::isinf(PairDistanceCache::slots_per_doc_for_hit_rate(nan, 1000)));
+        CATCH_REQUIRE(std::isinf(PairDistanceCache::slots_per_doc_for_hit_rate(inf, 1000)));
+        CATCH_REQUIRE(PairDistanceCache::slots_per_doc_for_hit_rate(-inf, 1000) == 1.0);
+    }
+
+    CATCH_SECTION("for_documents rejects a budget below one bucket") {
+        constexpr size_t min_bytes = PairDistanceCache::kMinBudgetBytes;
+        CATCH_REQUIRE_THROWS(PairDistanceCache::for_documents(10, min_bytes - 1));
+        CATCH_REQUIRE(
+            PairDistanceCache::for_documents(10, min_bytes)->size() ==
+            PairDistanceCache::kWays
+        );
+    }
+
     CATCH_SECTION("A live counted handle reports every kFlushLookups lookups") {
         constexpr uint64_t batch = CountedPairCache::kFlushLookups;
         auto cache = std::make_shared<PairDistanceCache>(64);

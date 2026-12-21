@@ -473,6 +473,18 @@ template <typename Precision> class GemIndexImpl {
                 "qemd_pair_cache_gib must be in (0, " + std::to_string(kMaxPairCacheGib) +
                     "], got " + std::to_string(build_params.qemd_pair_cache_gib)};
         }
+        // Checked here so a tiny budget is INVALID_ARGUMENT, not the exception
+        // for_documents throws.
+        if (build_params.qemd_pair_cache &&
+            pair_cache_from(build_params).budget_bytes <
+                svs::distance::PairDistanceCache::kMinBudgetBytes) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "qemd_pair_cache_gib " + std::to_string(build_params.qemd_pair_cache_gib) +
+                    " is below one cache bucket (" +
+                    std::to_string(svs::distance::PairDistanceCache::kMinBudgetBytes) +
+                    " bytes)"};
+        }
     }
 
     // Far above any host's memory; it only keeps the GiB-to-bytes product in size_t range.

@@ -1558,7 +1558,9 @@ CATCH_TEST_CASE(
         CATCH_REQUIRE(observer.finished.slots == observer.sized.slots);
     }
 
-    CATCH_SECTION("A fractional budget is used as given; 0 and NaN are rejected") {
+    CATCH_SECTION(
+        "A fractional budget is used as given; 0, NaN and under one bucket are rejected"
+    ) {
         RecordingObserver observer;
         auto params = small_build_params();
         params.qemd_pair_cache = true;
@@ -1573,7 +1575,7 @@ CATCH_TEST_CASE(
         CATCH_REQUIRE(observer.sized.budget_bytes == size_t{1} << 20);
         CATCH_REQUIRE(observer.sized.slots_per_doc < 1000.0);
 
-        for (double gib : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+        for (double gib : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(), 1e-9}) {
             params.qemd_pair_cache_gib = gib;
             index = nullptr;
             status = GemIndex::build(
