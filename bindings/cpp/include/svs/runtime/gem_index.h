@@ -105,6 +105,48 @@ struct SVS_RUNTIME_API GemTrainingData {
 /// the same optimum; they differ only in pivot count, not graph quality.
 enum class GemTransportStart { NorthWest, CheapestRow };
 
+/// Pair-cache sizing of one graph build and its counts so far. The predicted hit rate is
+/// calibrated on MS MARCO passage builds only.
+struct GemPairCacheStatistics {
+    size_t budget_bytes = 0;
+    size_t slots = 0;
+    double slots_per_doc = 0.0;
+    double predicted_hit_rate = 0.0;
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+};
+
+/// Cumulative pair-cache counts once `inserted_fraction` of the documents had their
+/// first-pass graph insert; `target_fraction` is the 1, 2, 5, 10, 25 or 50% mark it serves.
+struct GemPairCacheReading {
+    double target_fraction = 0.0;
+    double inserted_fraction = 0.0;
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+};
+
+/// Receives build statistics during `GemIndex::build`, on the thread that called it. With
+/// `qemd_pair_cache` off, no method is called. The build never acts on what it reports.
+struct SVS_RUNTIME_API_INTERFACE GemBuildObserver {
+    /// Before graph construction; `lookups` and `hits` are 0.
+    virtual void pair_cache_sized(const GemPairCacheStatistics&) noexcept {}
+    virtual void pair_cache_reading(const GemPairCacheReading&) noexcept {}
+    /// After graph construction, with the whole build's counts.
+    virtual void pair_cache_finished(const GemPairCacheStatistics&) noexcept {}
+    virtual ~GemBuildObserver() = default;
+};
+
+/// The predicted hit rate of `GemPairCacheStatistics` for `slots_per_doc` slots per
+/// document over `n_docs` documents.
+SVS_RUNTIME_API double
+gem_pair_cache_predicted_hit_rate(double slots_per_doc, size_t n_docs) noexcept;
+
+/// Smallest `qemd_pair_cache_gib`, unrounded, whose predicted hit rate over `n_docs`
+/// documents reaches `hit_rate`; +infinity if no budget does, since the cache holds at most
+/// a fixed number of slots per document.
+SVS_RUNTIME_API double
+gem_pair_cache_gib_for_hit_rate(double hit_rate, size_t n_docs) noexcept;
+
 /// Parameters for `GemIndex::build`. See `GEM_MILVUS_DESIGN.md`'s "Layer 1" for the
 /// pipeline each field feeds: codebook training, graph construction, and the optional
 /// router.
@@ -133,9 +175,11 @@ struct GemBuildParameters {
     float qemd_skip_s = 0.0f;
     // Caches exact qEMD solves during the graph build only. Not saved with the index.
     bool qemd_pair_cache = false;
-    // Pair cache memory budget, held for the graph build only; read only when
-    // `qemd_pair_cache` is set.
-    size_t qemd_pair_cache_gib = 8;
+    // Pair cache memory budget in GiB, fractions allowed, held for the graph build only;
+    // read only when `qemd_pair_cache` is set. Must be positive.
+    double qemd_pair_cache_gib = 8;
+    // Borrowed for the build() call only; null reports nothing.
+    GemBuildObserver* observer = nullptr;
 };
 
 /// Parameters for `GemIndex::search`. `native_rerank` is rejected with

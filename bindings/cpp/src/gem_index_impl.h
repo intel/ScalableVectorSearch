@@ -452,22 +452,62 @@ template <typename Precision> class GemIndexImpl {
         if (n_docs == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
         }
+        // The negated range test also rejects NaN.
         if (build_params.qemd_pair_cache &&
-            (build_params.qemd_pair_cache_gib == 0 ||
-             build_params.qemd_pair_cache_gib > kMaxPairCacheGib)) {
+            !(build_params.qemd_pair_cache_gib > 0.0 &&
+              build_params.qemd_pair_cache_gib <= kMaxPairCacheGib)) {
             throw StatusException{
                 ErrorCode::INVALID_ARGUMENT,
-                "qemd_pair_cache_gib must be in [1, " + std::to_string(kMaxPairCacheGib) +
+                "qemd_pair_cache_gib must be in (0, " + std::to_string(kMaxPairCacheGib) +
                     "], got " + std::to_string(build_params.qemd_pair_cache_gib)};
         }
     }
 
-    // Far above any host's memory; it only keeps the GiB-to-bytes shift from overflowing.
-    static constexpr size_t kMaxPairCacheGib = size_t{1} << 20;
+    // Far above any host's memory; it only keeps the GiB-to-bytes product in size_t range.
+    static constexpr double kMaxPairCacheGib = double(size_t{1} << 20);
 
     static svs::index::vamana::GemPairCache
     pair_cache_from(const GemBuildParameters& build_params) {
-        return {build_params.qemd_pair_cache, build_params.qemd_pair_cache_gib << 30};
+        return {
+            build_params.qemd_pair_cache,
+            static_cast<size_t>(
+                build_params.qemd_pair_cache_gib * static_cast<double>(size_t{1} << 30)
+            )};
+    }
+
+    static GemPairCacheStatistics
+    pair_cache_statistics(const svs::index::vamana::GemBuildReport& report) {
+        return {
+            report.pair_cache_budget_bytes,
+            report.pair_cache_slots,
+            report.pair_cache_slots_per_doc,
+            report.pair_cache_predicted_hit_rate,
+            report.pair_cache_lookups,
+            report.pair_cache_hits};
+    }
+
+    // The core calls back once sized (no readings yet) and after each new reading.
+    static svs::index::vamana::GemBuildOptions
+    build_options_from(const GemBuildParameters& build_params) {
+        svs::index::vamana::GemBuildOptions options{pair_cache_from(build_params), {}};
+        GemBuildObserver* observer = build_params.observer;
+        if (observer != nullptr) {
+            options.on_pair_cache_progress =
+                [observer](const svs::index::vamana::GemBuildReport& report) {
+                    if (report.pair_cache_readings.empty()) {
+                        observer->pair_cache_sized(pair_cache_statistics(report));
+                        return;
+                    }
+                    const auto& last = report.pair_cache_readings.back();
+                    observer->pair_cache_reading(
+                        {last.target_fraction,
+                         last.inserted_fraction,
+                         last.lookups,
+                         last.hits}
+                    );
+                };
+        }
+        return options;
     }
 
     static std::vector<uint64_t> make_offsets64(const size_t* offsets, size_t n_docs) {
@@ -600,10 +640,13 @@ template <typename Precision> class GemIndexImpl {
             vamana_params,
             pool,
             entry_point,
-            pair_cache_from(build_params),
+            build_options_from(build_params),
             svs::HugepageAllocator<uint32_t>()
         );
         double graph_s = elapsed_s(graph_start);
+        if (build_params.observer != nullptr && build_params.qemd_pair_cache) {
+            build_params.observer->pair_cache_finished(pair_cache_statistics(report));
+        }
         int64_t graph_hwm_kib = svs::lib::peak_rss_kib();
         progress("graph", graph_s, graph_hwm_kib);
 
@@ -714,7 +757,7 @@ template <typename Precision> class GemIndexImpl {
             "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
             "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
             "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f "
-            "qemd_skip_s=%.3f refine_epochs=%zu pair_cache=%d pair_cache_gib=%zu "
+            "qemd_skip_s=%.3f refine_epochs=%zu pair_cache=%d pair_cache_gib=%g "
             "pair_cache_hit_rate=%.4f token_dtype=%s hwm_start_kib=%lld "
             "hwm_train_kib=%lld hwm_refine_kib=%lld hwm_assign_kib=%lld "
             "hwm_ground_kib=%lld hwm_entry_kib=%lld hwm_router_kib=%lld "

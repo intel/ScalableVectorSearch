@@ -211,6 +211,66 @@ CATCH_TEST_CASE("build_gem_graph with the qEMD pair cache", "[vamana][gem][gem_b
         CATCH_REQUIRE(report.pair_cache_hit_rate() == 0.0);
     }
 
+    CATCH_SECTION("Sizing and the first-pass readings reach the report and the callback") {
+        size_t budget = size_t{1} << 16;
+        std::vector<v::GemBuildReport> seen;
+        v::GemBuildOptions options{
+            v::GemPairCache{true, budget},
+            [&](const v::GemBuildReport& progress) { seen.push_back(progress); }};
+        auto [graph, report] =
+            v::build_gem_graph(docs, distance, params, pool, entry_point, options);
+
+        CATCH_REQUIRE(report.pair_cache_budget_bytes == budget);
+        CATCH_REQUIRE(
+            report.pair_cache_slots ==
+            PairDistanceCache::slots_for_documents(n_docs, budget)
+        );
+        CATCH_REQUIRE(
+            report.pair_cache_slots_per_doc ==
+            PairDistanceCache::slots_per_document(n_docs, budget)
+        );
+        CATCH_REQUIRE(
+            report.pair_cache_predicted_hit_rate ==
+            PairDistanceCache::predicted_hit_rate(report.pair_cache_slots_per_doc, n_docs)
+        );
+
+        const auto& readings = report.pair_cache_readings;
+        CATCH_REQUIRE(readings.size() == v::kPairCacheReadingFractions.size());
+        for (size_t i = 0; i < readings.size(); ++i) {
+            CATCH_REQUIRE(readings[i].target_fraction == v::kPairCacheReadingFractions[i]);
+            CATCH_REQUIRE(readings[i].inserted_fraction >= readings[i].target_fraction);
+            CATCH_REQUIRE(readings[i].hits <= readings[i].lookups);
+            CATCH_REQUIRE(readings[i].lookups <= report.pair_cache_lookups);
+            if (i > 0) {
+                CATCH_REQUIRE(readings[i].lookups >= readings[i - 1].lookups);
+            }
+        }
+        CATCH_REQUIRE(readings.back().lookups > 0);
+
+        // One call once sized, then one per reading, each with the readings so far.
+        CATCH_REQUIRE(seen.size() == readings.size() + 1);
+        CATCH_REQUIRE(seen.front().pair_cache_readings.empty());
+        CATCH_REQUIRE(seen.front().pair_cache_slots == report.pair_cache_slots);
+        for (size_t i = 1; i < seen.size(); ++i) {
+            CATCH_REQUIRE(seen[i].pair_cache_readings.size() == i);
+            CATCH_REQUIRE(
+                seen[i].pair_cache_readings.back().lookups == readings[i - 1].lookups
+            );
+        }
+    }
+
+    CATCH_SECTION("With the cache off, the callback never runs and sizing stays zero") {
+        bool called = false;
+        v::GemBuildOptions options{
+            v::GemPairCache::Off, [&](const v::GemBuildReport&) { called = true; }};
+        auto [graph, report] =
+            v::build_gem_graph(docs, distance, params, pool, entry_point, options);
+        CATCH_REQUIRE(!called);
+        CATCH_REQUIRE(report.pair_cache_slots == 0);
+        CATCH_REQUIRE(report.pair_cache_predicted_hit_rate == 0.0);
+        CATCH_REQUIRE(report.pair_cache_readings.empty());
+    }
+
     CATCH_SECTION("A budget-bounded cache builds a connected, degree-bounded graph") {
         auto [graph, report] = v::build_gem_graph(
             docs, distance, params, pool, entry_point, v::GemPairCache{true, 1 << 16}

@@ -56,6 +56,7 @@
 namespace {
 
 using svs::distance::CentroidTable;
+using svs::distance::CountedPairCache;
 using svs::distance::FineCentroids;
 using svs::distance::Ground;
 using svs::distance::PairCachedQEmd;
@@ -1048,6 +1049,104 @@ CATCH_TEST_CASE("PairDistanceCache", "[distance][gem][pair_cache]") {
             PairDistanceCache::for_documents(1, ways * slot - 1), svs::ANNException
         );
     }
+
+    CATCH_SECTION("Slots per document divide slots_for_documents by the document count") {
+        constexpr size_t slot = PairDistanceCache::kBytesPerSlot;
+        CATCH_STATIC_REQUIRE(PairDistanceCache::slots_per_document(0) == 0.0);
+        CATCH_STATIC_REQUIRE(PairDistanceCache::slots_per_document(28900) == 1000.0);
+        // 8 GiB over 1M documents: the 16 Dec 1M build's 358 slots per document.
+        constexpr double at_1m = PairDistanceCache::slots_per_document(1000000);
+        CATCH_STATIC_REQUIRE(at_1m > 357.9);
+        CATCH_STATIC_REQUIRE(at_1m < 358.0);
+        CATCH_STATIC_REQUIRE(
+            PairDistanceCache::slots_per_document(4, 1001 * slot) == 1000.0 / 4
+        );
+    }
+
+    // MS MARCO points (documents, slots per doc, measured hit rate, prediction): 11 and 16
+    // Dec builds, and the 28.9k-slice simulation at fit weight 0.5. 4,644 is past the
+    // clamp.
+    struct HitPoint {
+        size_t documents;
+        double slots_per_doc;
+        double measured;
+        double fitted;
+    };
+    const std::vector<HitPoint> hit_points{
+        {8840000, 40, 0.330, 0.3361},
+        {28900, 580, 0.605, 0.6547},
+        {28900, 1161, 0.669, 0.6897},
+        {28900, 4644, 0.728, 0.7101},
+        {1000000, 358, 0.650, 0.6050},
+        {1000000, 1000, 0.690, 0.6682},
+        {8840000, 1012, 0.624, 0.6593},
+    };
+
+    CATCH_SECTION("The hit-rate prediction is within 0.05 of each calibration point") {
+        for (const auto& p : hit_points) {
+            double predicted =
+                PairDistanceCache::predicted_hit_rate(p.slots_per_doc, p.documents);
+            CATCH_REQUIRE(predicted == Catch::Approx(p.fitted).margin(5e-4));
+            CATCH_REQUIRE(std::abs(predicted - p.measured) <= 0.05);
+        }
+        // The 16 Dec 1M build at 8 GiB reached 0.650 and should not fall under 0.6.
+        CATCH_REQUIRE(PairDistanceCache::predicted_hit_rate(358, 1000000) > 0.6);
+        CATCH_REQUIRE(PairDistanceCache::predicted_hit_rate(40, 8840000) < 0.45);
+    }
+
+    CATCH_SECTION("The hit-rate prediction rises with slots and stays in [0, 1]") {
+        for (size_t documents : {size_t{1}, size_t{100000}, size_t{1} << 40}) {
+            double last = -1.0;
+            for (double slots = 0.0; slots < 1e6; slots = slots * 1.5 + 1.0) {
+                double h = PairDistanceCache::predicted_hit_rate(slots, documents);
+                CATCH_REQUIRE(h >= 0.0);
+                CATCH_REQUIRE(h <= 1.0);
+                CATCH_REQUIRE(h >= last);
+                last = h;
+            }
+        }
+        CATCH_REQUIRE(
+            PairDistanceCache::predicted_hit_rate(358, 100000) >
+            PairDistanceCache::predicted_hit_rate(358, 10000000)
+        );
+    }
+
+    CATCH_SECTION("slots_per_doc_for_hit_rate inverts the prediction") {
+        for (size_t documents : {size_t{100000}, size_t{1000000}, size_t{8840000}}) {
+            for (double target : {0.2, 0.45, 0.6, 0.65}) {
+                double slots =
+                    PairDistanceCache::slots_per_doc_for_hit_rate(target, documents);
+                CATCH_REQUIRE(std::isfinite(slots));
+                CATCH_REQUIRE(
+                    PairDistanceCache::predicted_hit_rate(slots, documents) ==
+                    Catch::Approx(target).margin(1e-9)
+                );
+            }
+        }
+        CATCH_REQUIRE(PairDistanceCache::slots_per_doc_for_hit_rate(0.0, 1000) == 1.0);
+        CATCH_REQUIRE(std::isinf(PairDistanceCache::slots_per_doc_for_hit_rate(0.9, 1000)));
+    }
+
+    CATCH_SECTION("A live counted handle reports every kFlushLookups lookups") {
+        constexpr uint64_t batch = CountedPairCache::kFlushLookups;
+        auto cache = std::make_shared<PairDistanceCache>(64);
+        std::array<int, 2> keys{};
+        cache->insert(&keys[0], &keys[1], 1.0F);
+        {
+            CountedPairCache counted{cache};
+            for (uint64_t i = 0; i + 1 < batch; ++i) {
+                counted.find(&keys[0], &keys[1]);
+            }
+            CATCH_REQUIRE(cache->usage().lookups == 0);
+            counted.find(&keys[0], &keys[1]);
+            CATCH_REQUIRE(cache->usage().lookups == batch);
+            CATCH_REQUIRE(cache->usage().hits == batch);
+            counted.find(&keys[1], &keys[1]);
+            CATCH_REQUIRE(cache->usage().lookups == batch);
+        }
+        CATCH_REQUIRE(cache->usage().lookups == batch + 1);
+        CATCH_REQUIRE(cache->usage().hits == batch);
+    }
 }
 
 CATCH_TEST_CASE("PairCachedQEmd", "[distance][gem][pair_cache]") {
@@ -1088,7 +1187,7 @@ CATCH_TEST_CASE("PairCachedQEmd", "[distance][gem][pair_cache]") {
         }
     }
 
-    CATCH_SECTION("Each copy reports its own lookups and hits once, when destroyed") {
+    CATCH_SECTION("Each copy reports its own lookups and hits when destroyed") {
         auto cache = std::make_shared<PairDistanceCache>(4096);
         {
             PairCachedQEmd cached{qemd, cache};
