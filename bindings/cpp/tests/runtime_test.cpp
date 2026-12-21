@@ -653,6 +653,9 @@ CATCH_TEST_CASE("LeanVecPrimaryOnlySearchDynamic", "[runtime]") {
         svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
         svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
     );
+    if (!svs::runtime::v0::DynamicVamanaIndex::check_storage_kind(kind).ok()) {
+        CATCH_SKIP("Storage kind is not supported, skipping test.");
+    }
     const auto& test_data = get_test_data();
     svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
     svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
@@ -676,6 +679,9 @@ CATCH_TEST_CASE("LeanVecPrimaryOnlySearchStatic", "[runtime][static_vamana]") {
         svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
         svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
     );
+    if (!svs::runtime::v0::VamanaIndex::check_storage_kind(kind).ok()) {
+        CATCH_SKIP("Storage kind is not supported, skipping test.");
+    }
     const auto& test_data = get_test_data();
     svs::runtime::v0::VamanaIndex* index = nullptr;
     svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
