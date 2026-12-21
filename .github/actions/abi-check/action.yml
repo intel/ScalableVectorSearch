@@ -1,0 +1,96 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Check a native bindings package
+description: Compare a build with the same package from the base commit.
+
+inputs:
+  workflow:
+    description: File name of the workflow that builds the package on main.
+    required: true
+  artifact:
+    description: Name of the Actions artifact and stem of its tarball.
+    required: true
+  publisher-job:
+    description: Name of the job that publishes the package on main.
+    required: true
+  publisher-step:
+    description: Name of the step that uploads the package in that job.
+    required: true
+  suppressions:
+    description: Optional abicheck suppressions file.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the manual base
+      if: github.event_name == 'workflow_dispatch'
+      id: manual-base
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        if [[ "$GITHUB_REF" == "refs/heads/$BASE_BRANCH" ]]; then
+          sha=$(git rev-parse HEAD^)
+        else
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE_BRANCH" --jq .commit.sha)
+        fi
+        printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+    - name: Download the exact base build
+      id: baseline
+      uses: abicheck/abicheck/actions/fetch-base-artifact@e7b6296f1870a751dcc6588674e6b8129cdd2685 # v0.10.0
+      with:
+        python-version: '3.12'
+        workflow: ${{ inputs.workflow }}
+        artifact-name: ${{ inputs.artifact }}
+        base-sha: ${{ github.event_name == 'push' && github.event.before || steps.manual-base.outputs.sha }}
+        publisher-jobs: ${{ inputs.publisher-job }}
+        publisher-step: ${{ inputs.publisher-step }}
+        wait-timeout: '180'
+
+    - name: Require the base build
+      if: steps.baseline.outputs.outcome != 'resolved'
+      shell: bash
+      env:
+        BASE_MESSAGE: ${{ steps.baseline.outputs.message }}
+      run: |
+        printf '::error::%s\n' "$BASE_MESSAGE"
+        exit 1
+
+    - name: Download this build
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: abi-work/current
+
+    - name: Compare ABI
+      uses: abicheck/abicheck@e7b6296f1870a751dcc6588674e6b8129cdd2685 # v0.10.0
+      with:
+        python-version: '3.12'
+        dependency-source: none
+        compiler: clang++-18
+        old-library: ${{ steps.baseline.outputs.artifact-path }}/${{ inputs.artifact }}.tar.gz
+        new-library: abi-work/current/${{ inputs.artifact }}.tar.gz
+        old-label: ${{ format('{0}@{1}', github.base_ref || github.event.repository.default_branch, steps.baseline.outputs.base-sha) }}
+        new-label: ${{ github.event.pull_request.number && format('PR {0}', github.event.pull_request.number) || github.ref_name }}
+        policy: strict_abi
+        suppress: ${{ inputs.suppressions }}
+        build-config: .abicheck.yml
+        fail-on-breaking: ${{ !contains(github.event.pull_request.labels.*.name, 'API/ABI breaking change') }}
+        fail-on-api-break: ${{ !contains(github.event.pull_request.labels.*.name, 'API/ABI breaking change') }}
+        pr-comment: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        pr-comment-key: ${{ inputs.artifact }}
