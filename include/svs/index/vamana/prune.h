@@ -19,6 +19,7 @@
 #include "svs/concepts/data.h"
 #include "svs/concepts/distance.h"
 #include "svs/core/distance.h"
+#include "svs/core/distance/qemd_account.h"
 #include "svs/lib/neighbor.h"
 #include "svs/lib/type_traits.h"
 
@@ -237,7 +238,11 @@ void heuristic_prune_neighbors(
 
                 const auto& candidate = pool[t];
                 const auto& candidate_datum = accessor(dataset, candidate.id());
+                // Spans the compute below: its hit or solve counts toward this phase.
+                [[maybe_unused]] distance::QemdPhaseScope<has_lower_bound> phase{
+                    distance::QemdPhase::prune};
                 if constexpr (has_lower_bound) {
+                    distance::qemd_count_request();
 #ifdef SVS_GEM_QEMD_COUNT
                     // Measurement only: always falls through to the real solve below,
                     // so the graph this build produces is unchanged.
@@ -251,6 +256,7 @@ void heuristic_prune_neighbors(
                     if (bound > 0.0F) {
                         float ratio_ub = candidate.distance() / bound;
                         if (!cmp(pruned[t], ratio_ub)) {
+                            distance::qemd_count_skipped_bound();
                             continue;
                         }
                     }

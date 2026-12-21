@@ -191,6 +191,26 @@ struct GemSearchParameters {
     bool native_rerank = false;
 };
 
+/// What happened to the qEMD distance requests of one graph-build phase: each is skipped
+/// by the lower bound, answered by the pair cache, or solved.
+struct GemQemdPhaseAccount {
+    uint64_t requests = 0;
+    uint64_t skipped_bound = 0;
+    uint64_t cache_hits = 0;
+    uint64_t solved = 0;
+    /// requests == skipped_bound + cache_hits + solved; false means a request path went
+    /// uncounted.
+    bool identity_holds = true;
+};
+
+/// qEMD requests of the graph build, per phase: candidate evaluation in greedy search
+/// (`search`), robust prune (`prune`), and every other call (`other`).
+struct GemQemdAccount {
+    GemQemdPhaseAccount search;
+    GemQemdPhaseAccount prune;
+    GemQemdPhaseAccount other;
+};
+
 /// Runtime GEM (quantized multi-vector / late-interaction) index: a Vamana graph over
 /// per-document token sets, searched with the quantized Chamfer distance (qCH). See
 /// `GEM_MILVUS_DESIGN.md`'s "Layer 1" for the serialization layout and build pipeline.
@@ -316,6 +336,8 @@ struct SVS_RUNTIME_API GemIndex {
     virtual size_t dimensions() const noexcept = 0;
     virtual size_t num_centroids() const noexcept = 0; // K, for the report
     virtual size_t get_memory_usage() const noexcept = 0;
+    /// The build's qEMD request account; every count is zero for an index that was loaded.
+    virtual GemQemdAccount qemd_account() const noexcept = 0;
 
     virtual ~GemIndex();
 };

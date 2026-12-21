@@ -193,6 +193,17 @@ struct BuildStart {
     int64_t hwm_kib = svs::lib::peak_rss_kib();
 };
 
+inline GemQemdPhaseAccount to_runtime_phase(const svs::distance::QemdPhaseAccount& in) {
+    return {in.requests, in.skipped_bound, in.cache_hits, in.solved, in.identity_holds()};
+}
+inline GemQemdAccount to_runtime_account(const svs::distance::QemdAccount& in) {
+    using svs::distance::QemdPhase;
+    return {
+        to_runtime_phase(in[QemdPhase::search]),
+        to_runtime_phase(in[QemdPhase::prune]),
+        to_runtime_phase(in[QemdPhase::other])};
+}
+
 } // namespace gem_index_detail
 
 // GEM runtime implementation: a Vamana graph over per-document centroid-id sets, served
@@ -293,6 +304,7 @@ template <typename Precision> class GemIndexImpl {
     size_t size() const { return index_->size(); }
     size_t dimensions() const { return dim_; }
     size_t num_centroids() const { return num_centroids_; }
+    GemQemdAccount qemd_account() const { return qemd_account_; }
 
     size_t get_memory_usage() const {
         size_t total = index_->get_memory_breakdown().total();
@@ -649,6 +661,7 @@ template <typename Precision> class GemIndexImpl {
         }
         int64_t graph_hwm_kib = svs::lib::peak_rss_kib();
         progress("graph", graph_s, graph_hwm_kib);
+        qemd_account_ = gem_index_detail::to_runtime_account(report.qemd_account);
 
 #ifdef SVS_GEM_QEMD_COUNT
         // Item 3 step 1 measurement build only; never compiled into a runtime a build
@@ -921,6 +934,7 @@ template <typename Precision> class GemIndexImpl {
     std::shared_ptr<const svs::distance::GemRouter> router_;
     std::optional<TokenStore> tokens_;
     std::unique_ptr<VIndex> index_;
+    GemQemdAccount qemd_account_{};
 };
 
 // GemTrainingData's implementation: a PretrainedCodebook plus the token dimension it was
