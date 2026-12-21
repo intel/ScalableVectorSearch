@@ -29,11 +29,12 @@
 #include <sstream>
 
 namespace svs::lib::detail {
-template <typename T> auto get_buffer_size(T& ss) {
+template <typename T> auto get_buffer(T& ss) {
     if constexpr (requires { ss.rdbuf()->view(); }) {
-        return ss.rdbuf()->view().size();
+        return ss.rdbuf()->view();
     } else {
-        return ss.str().size();
+        // Apple Clang 15 lacks std::stringbuf::view().
+        return ss.str();
     }
 }
 } // namespace svs::lib::detail
@@ -105,10 +106,7 @@ struct StreamArchiver : Archiver<StreamArchiver> {
         ss.exceptions(std::ios::badbit);
         ss << table << "\n";
 
-        // The best way to get the table size is a c++20 feature:
-        // ss.rdbuf()->view().size(),
-        // but Apple's Clang 15 doesn't support std::stringbuf::view()
-        lib::StreamArchiver::size_type tablesize = detail::get_buffer_size(ss);
+        const size_type tablesize = detail::get_buffer(ss).size();
 
         // Get the current position in the stream and compute the padding characters needed
         // to align the (table + tablesize values) to a cache line boundary.
@@ -123,11 +121,12 @@ struct StreamArchiver : Archiver<StreamArchiver> {
                        lib::StreamArchiver::CACHELINE_BYTES;
 
         ss << std::string(padding, ' ');
-        // recompute tablesize after adding padding.
-        tablesize = detail::get_buffer_size(ss);
+        const auto buffer = detail::get_buffer(ss);
 
-        lib::StreamArchiver::write_size(os, tablesize);
-        os << ss.rdbuf();
+        lib::StreamArchiver::write_size(os, buffer.size());
+        // libc++ can stop copying a streambuf without reporting a partial write.
+        // write() sets badbit if the byte count falls short.
+        os.write(buffer.data(), buffer.size());
         if (!os) {
             throw ANNEXCEPTION("Error writing to stream!");
         }
