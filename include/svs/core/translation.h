@@ -278,8 +278,8 @@ template <bool Concurrent> class IDTranslatorBase {
     ///     marked for deletion but the translator entry was not yet cleaned up).
     ///
     /// Throws if an external ID already maps to a non-stale internal ID.
-    ///  The batch is validated in full before any mutation, so on throw the
-    /// translation maps are left unmodified.
+    /// Validation failures leave both maps unchanged. If insertion throws, the new
+    /// mappings are removed, but stale mappings already cleared are not restored.
     ///
     /// @param external Container of external IDs to insert.
     /// @param internal Container of internal IDs to insert (same length as external).
