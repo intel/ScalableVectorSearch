@@ -97,6 +97,122 @@ CATCH_TEST_CASE("Thread Pool", "[core][threads][threadpool]") {
         }
     }
 
+    CATCH_SECTION("QueueThreadPool Lifetime") {
+        CATCH_SECTION("Idle Pool Stays Alive") {
+            auto queue = svs::threads::QueueThreadPool(2);
+            std::this_thread::sleep_for(10ms);
+            auto done = queue.insert([]() {});
+            CATCH_REQUIRE_NOTHROW(done.get());
+        }
+
+        CATCH_SECTION("Shutdown Runs Queued Tasks") {
+            constexpr size_t num_tasks = 10;
+            auto gate = std::promise<void>{};
+            auto count = std::atomic<size_t>{0};
+            auto futures = std::vector<std::future<void>>{};
+            {
+                auto queue = svs::threads::QueueThreadPool(1);
+                // Hold the only worker so the remaining tasks are still queued at shutdown.
+                futures.push_back(queue.insert([opened = gate.get_future().share()]() {
+                    opened.wait();
+                }));
+                for (size_t i = 0; i < num_tasks; ++i) {
+                    futures.push_back(queue.insert([&count]() { ++count; }));
+                }
+                queue.shutdown();
+                CATCH_CHECK_THROWS_AS(queue.insert([]() {}), svs::lib::ANNException);
+                gate.set_value();
+            }
+            CATCH_REQUIRE(count == num_tasks);
+            for (auto& fu : futures) {
+                CATCH_REQUIRE_NOTHROW(fu.get());
+            }
+        }
+    }
+
+    CATCH_SECTION("QueueThreadPool Exceptions") {
+        auto v = std::vector<uint64_t>{};
+        auto v_mutex = std::mutex{};
+
+        CATCH_SECTION("Future Carries Exception") {
+            auto queue = svs::threads::QueueThreadPool(2);
+            auto failed =
+                queue.insert([]() { throw std::runtime_error("This is a test"); });
+            CATCH_REQUIRE_THROWS_AS(failed.get(), std::runtime_error);
+
+            // Workers survive a failed task.
+            auto done = queue.insert([]() {});
+            CATCH_REQUIRE_NOTHROW(done.get());
+        }
+
+        auto pool = svs::threads::QueueThreadPoolWrapper(4);
+        CATCH_SECTION("Just One Thread Crashed") {
+            for (size_t i = 0; i < pool.size(); ++i) {
+                v.clear();
+                bool thrown = false;
+                try {
+                    svs::threads::parallel_for(pool, [&v, &v_mutex, i](uint64_t tid) {
+                        if (tid == i) {
+                            throw std::runtime_error("This is a test");
+                        } else {
+                            std::lock_guard lock{v_mutex};
+                            v.push_back(tid);
+                        }
+                    });
+                } catch (const svs::threads::ThreadingException& error) {
+                    thrown = true;
+                    std::string what{error.what()};
+                    std::string expected =
+                        "Thread " + std::to_string(i) + ": This is a test";
+                    CATCH_REQUIRE(what.find(expected) != std::string::npos);
+                }
+                CATCH_REQUIRE(thrown);
+                // All other items should have been added to the vector.
+                CATCH_REQUIRE(v.size() == pool.size() - 1);
+                for (size_t j = 0; j < pool.size(); ++j) {
+                    if (j == i) {
+                        continue;
+                    }
+                    CATCH_REQUIRE(std::find(v.begin(), v.end(), j) != v.end());
+                }
+            }
+        }
+
+        CATCH_SECTION("All Threads Crash") {
+            // More tasks than threads, so some failing tasks wait in the queue.
+            const size_t n = 3 * pool.size();
+            bool thrown = false;
+            try {
+                pool.parallel_for(
+                    [](size_t i) {
+                        throw std::runtime_error("I crashed " + std::to_string(i));
+                    },
+                    n
+                );
+            } catch (const svs::threads::ThreadingException& error) {
+                thrown = true;
+                std::string what{error.what()};
+                for (size_t i = 0; i < n; ++i) {
+                    std::string expected =
+                        "Thread " + std::to_string(i) + ": I crashed " + std::to_string(i);
+                    CATCH_REQUIRE(what.find(expected) != std::string::npos);
+                }
+            }
+            CATCH_REQUIRE(thrown);
+
+            // The pool should still be usable.
+            svs::threads::parallel_for(pool, [&v, &v_mutex](uint64_t tid) {
+                std::lock_guard lock{v_mutex};
+                v.push_back(tid);
+            });
+
+            CATCH_REQUIRE(v.size() == pool.size());
+            for (size_t j = 0; j < pool.size(); ++j) {
+                CATCH_REQUIRE(std::find(v.begin(), v.end(), j) != v.end());
+            }
+        }
+    }
+
     CATCH_SECTION("Static Partition") {
         namespace threads = svs::threads;
         auto pool = svs::threads::DefaultThreadPool(4);

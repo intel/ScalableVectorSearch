@@ -18,12 +18,20 @@
 
 // stdlib
 #include <algorithm>
-#include <atomic>
+#include <cassert>
 #include <concepts>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
+#include <future>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <sstream>
+#include <string>
+#include <thread>
 #include <vector>
 
 SVS_VALIDATE_BOOL_ENV(SVS_OMP);
@@ -369,32 +377,21 @@ class CppAsyncThreadPool {
 static_assert(ThreadPool<CppAsyncThreadPool>);
 
 /////
-///// A thread pool implementation using a centrialized task queue
+///// A thread pool implementation using a centralized task queue
 /////
+// A task waiting on other tasks of this pool deadlocks it once every worker waits.
 class QueueThreadPool {
   public:
     explicit QueueThreadPool(size_t num_threads) {
         threads_.reserve(num_threads);
-        for (size_t i = 0; i < num_threads; ++i) {
-            threads_.emplace_back([this]() {
-                while (!stop_) {
-                    std::function<void()> task;
-                    {
-                        std::unique_lock lock(mtx_);
-                        while (queue_.empty() && !stop_) {
-                            cv_.wait(lock);
-                        }
-                        if (!queue_.empty()) {
-                            task = queue_.front();
-                            queue_.pop();
-                        }
-                    }
-
-                    if (task) {
-                        task();
-                    }
-                }
-            });
+        try {
+            for (size_t i = 0; i < num_threads; ++i) {
+                threads_.emplace_back([this]() { run(); });
+            }
+        } catch (...) {
+            // Destroying a joinable std::thread terminates the process.
+            shutdown_and_join();
+            throw;
         }
     }
 
@@ -403,23 +400,17 @@ class QueueThreadPool {
     QueueThreadPool& operator=(QueueThreadPool&&) = delete;
     QueueThreadPool& operator=(const QueueThreadPool&) = delete;
 
-    ~QueueThreadPool() {
-        shutdown();
-        for (auto& t : threads_) {
-            t.join();
-        }
-    }
+    ~QueueThreadPool() { shutdown_and_join(); }
 
     template <typename C> std::future<void> insert(C&& task) {
-        std::promise<void> prom;
-        std::future<void> fu = prom.get_future();
+        auto packaged = std::packaged_task<void()>{std::forward<C>(task)};
+        auto fu = packaged.get_future();
         {
             std::scoped_lock lock(mtx_);
-            queue_.push([moc = MoC{std::move(prom)},
-                         task = std::forward<C>(task)]() mutable {
-                task();
-                moc.obj.set_value();
-            });
+            if (stop_) {
+                throw ANNEXCEPTION("Cannot insert a task into a stopped QueueThreadPool!");
+            }
+            queue_.push(std::move(packaged));
         }
         cv_.notify_one();
         return fu;
@@ -427,6 +418,7 @@ class QueueThreadPool {
 
     size_t size() const { return threads_.size(); }
 
+    // Tasks inserted before the call still run.
     void shutdown() {
         std::scoped_lock lock(mtx_);
         stop_ = true;
@@ -434,12 +426,36 @@ class QueueThreadPool {
     }
 
   private:
+    void run() {
+        while (true) {
+            std::packaged_task<void()> task;
+            {
+                std::unique_lock lock(mtx_);
+                cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    assert(stop_ && "QueueThreadPool not stopped but queue is empty");
+                    return;
+                }
+                task = std::move(queue_.front());
+                queue_.pop();
+            }
+            task();
+        }
+    }
+
+    void shutdown_and_join() {
+        shutdown();
+        for (auto& t : threads_) {
+            t.join();
+        }
+    }
+
     std::vector<std::thread> threads_;
     std::mutex mtx_;
     std::condition_variable cv_;
 
     bool stop_{false};
-    std::queue<std::function<void()>> queue_;
+    std::queue<std::packaged_task<void()>> queue_;
 };
 
 /////
@@ -457,9 +473,18 @@ class QueueThreadPoolWrapper {
             futures.emplace_back(threadpool_->insert([&f, i]() { f(i); }));
         }
 
-        // wait until all tasks are finished
-        for (auto& fu : futures) {
-            fu.get();
+        // Wait for all tasks before throwing: they reference `f`.
+        auto message = std::string{};
+        auto inserter = std::back_inserter(message);
+        for (size_t i = 0; i < n; ++i) {
+            try {
+                futures[i].get();
+            } catch (const std::exception& error) {
+                fmt::format_to(inserter, "Thread {}: {}\n", i, error.what());
+            } catch (...) { fmt::format_to(inserter, "Thread {}: unknown exception\n", i); }
+        }
+        if (!message.empty()) {
+            throw ThreadingException{std::move(message)};
         }
     }
 
