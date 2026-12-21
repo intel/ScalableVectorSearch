@@ -40,6 +40,7 @@ SVS_VALIDATE_BOOL_ENV(SVS_OMP);
 #endif
 
 #include "svs/lib/numa.h"
+#include "svs/lib/scopeguard.h"
 #include "svs/lib/threads/thread.h"
 #include "svs/lib/threads/thunks.h"
 #include "svs/lib/threads/types.h"
@@ -469,11 +470,18 @@ class QueueThreadPoolWrapper {
     void parallel_for(std::function<void(size_t)> f, size_t n) {
         std::vector<std::future<void>> futures;
         futures.reserve(n);
+        // Tasks reference `f`: wait for all of them even if inserting or reporting throws.
+        auto wait_all = lib::make_scope_guard([&futures]() noexcept {
+            for (auto& fu : futures) {
+                if (fu.valid()) {
+                    fu.wait();
+                }
+            }
+        });
         for (size_t i = 0; i < n; ++i) {
             futures.emplace_back(threadpool_->insert([&f, i]() { f(i); }));
         }
 
-        // Wait for all tasks before throwing: they reference `f`.
         auto message = std::string{};
         auto inserter = std::back_inserter(message);
         for (size_t i = 0; i < n; ++i) {
