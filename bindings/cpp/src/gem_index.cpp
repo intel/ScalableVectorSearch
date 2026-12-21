@@ -88,6 +88,7 @@ template <typename Impl> struct GemIndexManagerT : public GemIndex {
     size_t dimensions() const noexcept override { return impl_->dimensions(); }
     size_t num_centroids() const noexcept override { return impl_->num_centroids(); }
     size_t get_memory_usage() const noexcept override { return impl_->get_memory_usage(); }
+    GemQemdAccount qemd_account() const noexcept override { return impl_->qemd_account(); }
 };
 } // namespace
 

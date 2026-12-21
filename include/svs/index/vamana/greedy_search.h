@@ -19,6 +19,7 @@
 #include "svs/concepts/data.h"
 #include "svs/concepts/distance.h"
 #include "svs/concepts/graph.h"
+#include "svs/core/distance/qemd_account.h"
 #include "svs/index/vamana/search_buffer.h"
 
 #include <algorithm>
@@ -199,7 +200,11 @@ void greedy_search(
             // Run the prefetcher.
             prefetcher();
 
+            // Spans the compute below: its hit or solve counts toward this phase.
+            [[maybe_unused]] distance::QemdPhaseScope<has_lower_bound> phase{
+                distance::QemdPhase::search};
             if constexpr (has_lower_bound) {
+                distance::qemd_count_request();
 #ifdef SVS_GEM_QEMD_COUNT
                 // Measurement only (item 3, step 1): logs what an exact and a more
                 // aggressive bound would have skipped, but always falls through to the
@@ -213,6 +218,7 @@ void greedy_search(
 #else
                 auto bound = distance_function.lower_bound(query, accessor(dataset, id));
                 if (search_buffer.can_skip(bound)) {
+                    distance::qemd_count_skipped_bound();
                     continue;
                 }
 #endif

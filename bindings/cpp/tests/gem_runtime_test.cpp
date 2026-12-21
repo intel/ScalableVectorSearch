@@ -281,6 +281,40 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(bad_index == nullptr);
 }
 
+CATCH_TEST_CASE("GemIndex reports the build's qEMD request account", "[runtime][gem]") {
+    auto corpus = make_corpus(kNumDocs, 0x1234);
+    auto params = small_build_params();
+    params.qemd_skip_s = 0.1F;
+    params.qemd_pair_cache = true;
+    params.qemd_pair_cache_gib = 1;
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto account = index->qemd_account();
+    for (const auto* phase : {&account.search, &account.prune, &account.other}) {
+        CATCH_REQUIRE(phase->identity_holds);
+        CATCH_REQUIRE(
+            phase->requests == phase->skipped_bound + phase->cache_hits + phase->solved
+        );
+    }
+    CATCH_REQUIRE(account.search.requests > 0);
+    CATCH_REQUIRE(account.prune.requests > 0);
+
+    std::stringstream stream;
+    CATCH_REQUIRE(index->save(stream).ok());
+    GemIndex::destroy(index);
+    GemIndex* loaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&loaded, stream).ok());
+    auto loaded_account = loaded->qemd_account();
+    CATCH_REQUIRE(loaded_account.search.requests == 0);
+    CATCH_REQUIRE(loaded_account.prune.requests == 0);
+    CATCH_REQUIRE(loaded_account.other.requests == 0);
+    GemIndex::destroy(loaded);
+}
+
 CATCH_TEST_CASE("GemIndex search respects an IDFilter", "[runtime][gem]") {
     auto corpus = make_corpus(kNumDocs, 0x2222);
 

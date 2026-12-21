@@ -21,6 +21,7 @@
 #include "svs/core/distance/distance_core.h"
 #include "svs/core/distance/gem_router.h"
 #include "svs/core/distance/inner_product_matrix.h"
+#include "svs/core/distance/qemd_account.h"
 #include "svs/core/distance/transport_simplex.h"
 #include "svs/lib/avx_detection.h"
 #include "svs/lib/bfloat16.h"
@@ -764,14 +765,25 @@ class QEmd {
     /// pivot count, not the optimum.
     TransportStart start() const { return start_; }
 
+    template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
+        requires std::unsigned_integral<typename Sa::element_type> &&
+                 std::unsigned_integral<typename Sb::element_type>
+    float compute(const Sa& a, const Sb& b) const {
+        qemd_count_entry();
+        return solve(a, b);
+    }
+
+    /// `compute` for a decorator that has already counted the request (see
+    /// qemd_account.h); counts one solve.
     // Vector-set path: ids come straight from a contiguous vector set's own storage; T ==
     // uint32_t skips the cast copy (gem_detail::id_span), any other unsigned type costs it.
     template <svs::data::ContiguousVectorSet Sa, svs::data::ContiguousVectorSet Sb>
         requires std::unsigned_integral<typename Sa::element_type> &&
                  std::unsigned_integral<typename Sb::element_type>
-    float compute(const Sa& a, const Sb& b) const {
+    float solve(const Sa& a, const Sb& b) const {
         gem_detail::require_id_dimensions(a.dimensions());
         gem_detail::require_id_dimensions(b.dimensions());
+        qemd_count_solve();
         thread_local std::vector<uint32_t> buf_a;
         thread_local std::vector<uint32_t> buf_b;
         const uint32_t* ids_a = gem_detail::id_span(a.data(), a.cardinality(), buf_a);

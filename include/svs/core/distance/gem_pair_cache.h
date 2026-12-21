@@ -20,6 +20,7 @@
 #include "svs/concepts/vector_set.h"
 #include "svs/core/distance/gem.h"
 #include "svs/core/distance/gem_router.h"
+#include "svs/core/distance/qemd_account.h"
 #include "svs/lib/exception.h"
 
 // stl
@@ -357,9 +358,10 @@ class PairCachedQEmd {
         requires std::unsigned_integral<typename Sa::element_type> &&
                  std::unsigned_integral<typename Sb::element_type>
     float compute(const Sa& a, const Sb& b) const {
+        qemd_count_entry();
         // An empty document's data() is the next document's address, so it never keys.
         if (a.cardinality() == 0 || b.cardinality() == 0) {
-            return inner_.compute(a, b);
+            return inner_.solve(a, b);
         }
         const void* pa = a.data();
         const void* pb = b.data();
@@ -374,12 +376,13 @@ class PairCachedQEmd {
                 1, std::memory_order_relaxed
             );
 #endif
+            qemd_count_cache_hit();
             return *hit;
         }
         // The solve is not bit-symmetric, so a miss solves in address order: a later hit
         // for the swapped pair then returns exactly what its own miss would have.
         float value =
-            std::less<const void*>{}(pb, pa) ? inner_.compute(b, a) : inner_.compute(a, b);
+            std::less<const void*>{}(pb, pa) ? inner_.solve(b, a) : inner_.solve(a, b);
         cache_.insert(pa, pb, value);
         return value;
     }

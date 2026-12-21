@@ -21,6 +21,7 @@
 #include "svs/core/distance/gem.h"
 #include "svs/core/distance/gem_pair_cache.h"
 #include "svs/core/distance/gem_router.h"
+#include "svs/core/distance/qemd_account.h"
 #include "svs/core/graph.h"
 #include "svs/extensions/vamana/gem.h"
 #include "svs/index/vamana/build_params.h"
@@ -102,6 +103,10 @@ struct GemBuildReport {
                                        : static_cast<double>(pair_cache_hits) /
                                              static_cast<double>(pair_cache_lookups);
     }
+
+    /// Every qEMD request of the build, per phase: skipped by the lower bound, answered by
+    /// the pair cache, or solved. Counts other qEMD work the process does meanwhile too.
+    svs::distance::QemdAccount qemd_account{};
 };
 
 /// Whether `build_gem_graph` puts a `PairDistanceCache` in front of qEMD, and how much
@@ -154,6 +159,7 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
 
     GemBuildReport report{};
     report.documents = num_documents;
+    auto account_before = svs::distance::qemd_account_total();
 
     auto graph =
         default_graph<Idx>(num_documents, params.graph_max_degree, graph_allocator);
@@ -198,6 +204,7 @@ std::pair<graphs::SimpleGraph<uint32_t, Allocator>, GemBuildReport> build_gem_gr
                          connectivity.edges_forced;
     report.edges_forced_unsafe = connectivity.edges_forced_unsafe;
     report.stalled = connectivity.stalled;
+    report.qemd_account = svs::distance::qemd_account_total() - account_before;
 
     return {std::move(graph), report};
 }
