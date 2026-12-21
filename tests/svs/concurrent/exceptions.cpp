@@ -41,6 +41,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <new>
@@ -1053,13 +1054,13 @@ CATCH_TEST_CASE(
 
 namespace {
 
-// A `CallingThreadPool` whose chosen call on the creating thread first runs `hook`, then
-// throws instead of running its jobs. Calls on other threads run normally.
-class HookedFailingPool {
+// Run the hook before the chosen call on the creating thread. A concurrent add
+// uses the same pool and must be able to finish while the first add is paused.
+class HookedPool {
   public:
-    HookedFailingPool(size_t size, size_t failing_call, std::function<void()> hook)
+    HookedPool(size_t size, size_t call, std::function<void()> hook)
         : pool_{size}
-        , calls_left_{failing_call}
+        , calls_left_{call}
         , hook_{std::move(hook)}
         , owner_{std::this_thread::get_id()} {}
 
@@ -1069,7 +1070,6 @@ class HookedFailingPool {
         if (std::this_thread::get_id() == owner_ && calls_left_ != 0 &&
             --calls_left_ == 0) {
             hook_();
-            throw InjectedFailure{};
         }
         pool_.parallel_for(std::move(f), n);
     }
@@ -1091,6 +1091,39 @@ Points far_point(float scale) {
 }
 
 } // namespace
+
+// Pause A (10) before it selects neighbors. With distance-only pruning, B (18)
+// and C (12) both link only to Pending A, dropping the entry point (0). When A
+// resumes, C prunes A's backlink to B, leaving B unreachable even though all adds
+// succeeded. Sweep the pool calls so the test does not depend on their numbering.
+CATCH_TEST_CASE(
+    "Concurrent successful adds keep the first writer's neighbors reachable",
+    "[concurrent][index]"
+) {
+    const auto b = far_point(18.0f);
+    for (size_t call = 1;; ++call) {
+        CATCH_INFO("pausing before parallel_for call " << call);
+        auto index = build(far_point(0.0f));
+        bool ran = false;
+        auto add_b_and_c = [&] {
+            ran = true;
+            std::async(std::launch::async, [&] {
+                index->add_points(b, std::vector<size_t>{2});
+                index->add_points(far_point(12.0f), std::vector<size_t>{3});
+            }).get();
+        };
+        index->set_threadpool(HookedPool{kPoolSize, call, add_b_and_c});
+        index->add_points(far_point(10.0f), std::vector<size_t>{1});
+        if (!ran) {
+            CATCH_REQUIRE(call > 1);
+            break;
+        }
+        const auto results = search(*index, b);
+        for (size_t id = 0; id < 4; ++id) {
+            CATCH_REQUIRE(returns(results, 0, id));
+        }
+    }
+}
 
 // While the add of A is in flight, the add of B can take A as a candidate. A lies between
 // B and the data, so a prune by distance alone keeps only A, and B's only in-edge is
@@ -1120,8 +1153,9 @@ CATCH_TEST_CASE(
                     b_added = true;
                 } catch (...) {}
             }).join();
+            throw InjectedFailure{};
         };
-        index->set_threadpool(HookedFailingPool{kPoolSize, call, add_b});
+        index->set_threadpool(HookedPool{kPoolSize, call, add_b});
         bool threw = false;
         try {
             index->add_points(a, a_ids);
