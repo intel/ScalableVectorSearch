@@ -147,8 +147,7 @@ template <
     typename SearchBuffer,
     typename Distance,
     typename Query,
-    typename Search,
-    typename Index>
+    typename Search>
     requires detail::
         AcceptsVectorSetQuery<Distance, Query, typename Primary::const_value_type>
     void svs_invoke(
@@ -157,22 +156,10 @@ template <
         SearchBuffer& search_buffer,
         Distance& distance,
         const Query& query,
-        const Search& search,
-        const Index& SVS_UNUSED(index),
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Search& search
     ) {
-    // `check_and_supplement_search_buffer` inserts candidates scored with the primary
-    // distance into a buffer this overload has already rescored to MaxSim; mixing the two
-    // would sort as if every entry were a MaxSim score.
-    static_assert(
-        !Index::needs_id_translation,
-        "MaxSim re-rank does not support indexes that need id translation"
-    );
-
-    if (cancel()) {
-        return;
-    }
-
+    // `search` polls the cancel itself (VamanaIndex::greedy_search_closure): after a
+    // cancel the pool holds the candidates found so far, and those are rescored below.
     if (query.dimensions() != dataset.vector_sets().dimensions()) {
         throw ANNEXCEPTION(
             "Query token dimension {} does not match dataset token dimension {}",
@@ -185,10 +172,6 @@ template <
     DefaultMaxSimRerankStats rerank_stats{};
     search(query, accessor, distance, search_buffer);
     rerank_stats.mark_search_done();
-
-    if (cancel()) {
-        return;
-    }
 
     // Packs the query once (must_fix_argument) and reuses that packing for every
     // candidate still in the pool: repacking per candidate would cost as much as
