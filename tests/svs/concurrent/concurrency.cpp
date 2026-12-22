@@ -47,9 +47,12 @@
 
 // stl
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -113,7 +116,12 @@ svs::data::SimpleData<float> make_dataset(const std::vector<float>& raw, size_t 
 
 // Build a concurrent index over ``raw`` through the ordinary build constructor.
 std::unique_ptr<ConcurrentIndex> build_index(
-    const std::vector<float>& raw, size_t dim, std::span<const size_t> ids, size_t threads
+    std::span<const float> raw,
+    size_t dim,
+    std::span<const size_t> ids,
+    size_t threads,
+    svs::index::vamana::VamanaBuildParameters parameters =
+        {1.2f, kMaxDegree, 2 * kMaxDegree, 750, kMaxDegree, true}
 ) {
     const size_t n = raw.size() / dim;
     auto data = ConcurrentData(n, dim);
@@ -121,8 +129,6 @@ std::unique_ptr<ConcurrentIndex> build_index(
         data.set_datum(i, std::span<const float>(raw.data() + i * dim, dim));
     }
 
-    auto parameters = svs::index::vamana::VamanaBuildParameters{
-        1.2f, kMaxDegree, 2 * kMaxDegree, 750, kMaxDegree, true};
     return std::make_unique<ConcurrentIndex>(
         parameters,
         std::move(data),
@@ -130,6 +136,41 @@ std::unique_ptr<ConcurrentIndex> build_index(
         Distance{},
         threads
     );
+}
+
+// Single-point insertion fixes the graph's entry point and the order of its edges.
+std::unique_ptr<ConcurrentIndex>
+build_incrementally(const svs::data::SimpleData<float>& points, size_t degree) {
+    svs::index::vamana::VamanaBuildParameters parameters;
+    parameters.alpha = 1.2f;
+    parameters.graph_max_degree = degree;
+    parameters.window_size = 2 * degree;
+    auto index = build_index(
+        points.get_datum(0), points.dimensions(), std::array<size_t, 1>{0}, 1, parameters
+    );
+    for (size_t id = 1; id < points.size(); ++id) {
+        auto row = points.get_datum(id);
+        index->add_points(
+            svs::data::ConstSimpleDataView<float>{row.data(), 1, row.size()}, std::array{id}
+        );
+    }
+    return index;
+}
+
+std::vector<size_t>
+search_ids(ConcurrentIndex& index, std::span<const float> query, size_t window) {
+    auto parameters = index.get_search_parameters();
+    parameters.buffer_config({window});
+    auto results = svs::QueryResult<size_t>{1, kNumNeighbors};
+    index.search(
+        results.view(),
+        svs::data::ConstSimpleDataView<float>{query.data(), 1, query.size()},
+        parameters
+    );
+    std::vector<size_t> ids(results.indices().begin(), results.indices().end());
+    std::erase(ids, cc::no_external_id);
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 
 // Brute-force ground truth over the given set of live external IDs.
@@ -221,6 +262,88 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex quiescent recall", "[concurrent][
     // A correctly built Vamana graph at this window size should be well above 0.9.
     CATCH_INFO("quiescent recall@" << kNumNeighbors << " = " << recall);
     CATCH_REQUIRE(recall > 0.90);
+}
+
+CATCH_TEST_CASE(
+    "Concurrent two-stage deletion keeps all survivors reachable", "[concurrent][index]"
+) {
+    auto points = svs::data::SimpleData<float>(10, 4);
+    for (size_t id = 0; id < points.size(); ++id) {
+        auto row = points.get_datum(id);
+        std::ranges::fill(row, 0.0f);
+        row[0] = static_cast<float>(id + 1);
+    }
+    auto index = build_incrementally(points, 32);
+
+    std::array<std::future<void>, 3> writers;
+    std::barrier start{static_cast<std::ptrdiff_t>(writers.size())};
+    for (size_t id = 0; id < writers.size(); ++id) {
+        writers[id] = std::async(std::launch::async, [&, id] {
+            svs::index::vamana::DeleteResponse response;
+            start.arrive_and_wait();
+            index->delete_entries(std::array{id}, &response);
+            index->consolidate_edges_of(response);
+        });
+    }
+    for (auto& writer : writers) {
+        writer.get();
+    }
+    CATCH_REQUIRE(
+        search_ids(*index, points.get_datum(0), 10) ==
+        std::vector<size_t>{3, 4, 5, 6, 7, 8, 9}
+    );
+}
+
+CATCH_TEST_CASE(
+    "Concurrent two-stage deletion in batches keeps the entry point connected",
+    "[concurrent][index]"
+) {
+    constexpr size_t count = 2000, dim = 128, deleted = 1000, batch = 16;
+    auto points = svs::data::SimpleData<float>(count, dim);
+    for (size_t id = 0; id < count; ++id) {
+        auto row = points.get_datum(id);
+        for (size_t j = 0; j < dim; ++j) {
+            row[j] = 5.0f * (static_cast<float>(id + j) / (count + dim));
+        }
+    }
+    auto index = build_incrementally(points, 16);
+    auto mark = [&](size_t id) {
+        svs::index::vamana::DeleteResponse response;
+        index->delete_entries(std::array{id}, &response);
+        return response;
+    };
+    std::vector<svs::index::vamana::DeleteResponse> pending;
+    auto drain_batch = [&] {
+        const size_t n = std::min(batch, pending.size());
+        for (const auto& response : std::span{pending}.last(n)) {
+            index->consolidate_edges_of(response);
+        }
+        pending.resize(pending.size() - n);
+    };
+
+    // This queue depth puts the bridge at ID 138 in the first repair batch.
+    constexpr size_t first_wave = 143;
+    for (size_t id = 0; id < first_wave; ++id) {
+        pending.push_back(mark(id));
+    }
+    // The race is timing-dependent, so this test may pass without triggering it.
+    auto completing = std::async(std::launch::async, drain_batch);
+    auto overlapping = mark(first_wave);
+    completing.get();
+    pending.push_back(std::move(overlapping));
+    for (size_t id = first_wave + 1; id < deleted; ++id) {
+        pending.push_back(mark(id));
+    }
+    while (!pending.empty()) {
+        drain_batch();
+    }
+
+    CATCH_REQUIRE(index->size() == count - deleted);
+    auto found = search_ids(*index, points.get_datum(1500), 64);
+    CATCH_REQUIRE(found.size() == kNumNeighbors);
+    CATCH_CHECK(found.front() >= deleted);
+    CATCH_CHECK(found.back() < count);
+    CATCH_CHECK(std::adjacent_find(found.begin(), found.end()) == found.end());
 }
 
 // The core test: searches run continuously while writers insert new vectors and delete
