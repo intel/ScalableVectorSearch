@@ -365,7 +365,6 @@ void centroid_adjustment(
                 if (counts.at(i) != 0) {
                     auto this_centroid = centroids.get_datum(i);
                     float norm = 1.0 / (counts.at(i) + 1);
-                    // float norm = 1.0 / counts.at(i);
                     for (size_t p = 0, pmax = this_centroid.size(); p < pmax; ++p) {
                         this_centroid[p] *= norm;
                     }
