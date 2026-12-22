@@ -139,7 +139,8 @@ template <
     data::ImmutableMemoryDataset Data,
     typename Dist,
     threads::ThreadPool Pool,
-    typename Eligible = lib::ReturnsTrueType>
+    typename Eligible = lib::ReturnsTrueType,
+    typename Settled = lib::ReturnsTrueType>
 class VamanaBuilder {
   public:
     // Type Aliases
@@ -162,7 +163,8 @@ class VamanaBuilder {
         svs::logging::logger_ptr logger = svs::logging::get(),
         logging::Level level = logging::Level::Debug,
         Eligible eligible = {},
-        std::span<const Idx> additional_candidates = {}
+        std::span<const Idx> additional_candidates = {},
+        Settled settled = {}
     )
         : graph_{graph}
         , data_{data}
@@ -172,7 +174,8 @@ class VamanaBuilder {
         , threadpool_{threadpool}
         , backedge_buffer_{data.size(), 1000}
         , eligible_{std::move(eligible)}
-        , additional_candidates_{additional_candidates} {
+        , additional_candidates_{additional_candidates}
+        , settled_{std::move(settled)} {
         // Print all parameters
         svs::logging::log(
             logger,
@@ -483,10 +486,8 @@ class VamanaBuilder {
                         }
                     }
 
-                    std::sort(
-                        pool.begin(),
-                        pool.end(),
-                        TotalOrder(distance::comparator(general_distance))
+                    sort_settled_first(
+                        pool, TotalOrder(distance::comparator(general_distance)), settled_
                     );
                     pool.resize(std::min(pool.size(), params_.max_candidate_pool_size));
 
@@ -536,8 +537,23 @@ class VamanaBuilder {
             threadpool_,
             range,
             [&](const auto& is, uint64_t SVS_UNUSED(tid)) {
+                std::vector<Idx> neighbors{};
                 for (auto node_id : is) {
-                    for (auto other_id : graph_.get_node(node_id)) {
+                    // Other threads change this list: copy it under its seqlock.
+                    for (;;) {
+                        auto maybe_seq = graph_.seq_counters()[node_id].read_begin();
+                        if (!maybe_seq) {
+                            svs::detail::pause();
+                            continue;
+                        }
+                        const auto& list = graph_.get_node(node_id);
+                        neighbors.assign(list.begin(), list.end());
+                        if (graph_.seq_counters()[node_id].read_validate(*maybe_seq)) {
+                            break;
+                        }
+                        svs::detail::pause();
+                    }
+                    for (auto other_id : neighbors) {
                         // graph_.add_edge is atomic under node_locks_[other_id].
                         // If it reports Full, route to the overflow buffer —
                         // no TOCTOU race between a pre-check and the insert.
@@ -615,7 +631,7 @@ class VamanaBuilder {
                                 candidates.push_back(make_neighbor(n));
                             }
                         }
-                        std::sort(candidates.begin(), candidates.end(), TotalOrder(cmp));
+                        sort_settled_first(candidates, TotalOrder(cmp), settled_);
                         candidates.resize(
                             std::min(candidates.size(), params_.max_candidate_pool_size)
                         );
@@ -659,5 +675,7 @@ class VamanaBuilder {
     [[no_unique_address]] Eligible eligible_;
     /// Optional initialized candidates; the caller owns the span through construct().
     std::span<const Idx> additional_candidates_;
+    /// Selects candidates for the first position in `sort_settled_first`.
+    [[no_unique_address]] Settled settled_;
 };
 } // namespace svs::index::vamana::concurrent

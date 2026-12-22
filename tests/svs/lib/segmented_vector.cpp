@@ -22,6 +22,10 @@
 
 // stl
 #include <atomic>
+#include <cstddef>
+#include <exception>
+#include <memory>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -234,4 +238,149 @@ CATCH_TEST_CASE("SegmentedVector concurrent grow and read", "[core][segmented_ve
 
     CATCH_REQUIRE(v.size() == kFinal);
     CATCH_REQUIRE_FALSE(failure.load(std::memory_order_relaxed));
+}
+
+namespace {
+
+struct CopyFailure : std::exception {};
+
+// Counts live instances. The copy that brings `copies_until_failure` to zero throws.
+struct Tracked {
+    static inline int live = 0;
+    static inline size_t copies_until_failure = 0;
+
+    Tracked() { ++live; }
+    Tracked(const Tracked&) {
+        if (copies_until_failure != 0 && --copies_until_failure == 0) {
+            throw CopyFailure{};
+        }
+        ++live;
+    }
+    Tracked& operator=(const Tracked&) = default;
+    ~Tracked() { --live; }
+};
+
+struct AllocationCounts {
+    // Buckets allocated and not yet freed.
+    static inline size_t outstanding = 0;
+    // The allocation that brings this to zero throws.
+    static inline size_t allocations_until_failure = 0;
+};
+
+template <typename T> struct CountingAllocator {
+    using value_type = T;
+
+    CountingAllocator() = default;
+    template <typename U> CountingAllocator(const CountingAllocator<U>&) {}
+
+    T* allocate(size_t n) {
+        if (AllocationCounts::allocations_until_failure != 0 &&
+            --AllocationCounts::allocations_until_failure == 0) {
+            throw std::bad_alloc();
+        }
+        T* ptr = std::allocator<T>{}.allocate(n);
+        ++AllocationCounts::outstanding;
+        return ptr;
+    }
+    void deallocate(T* ptr, size_t n) {
+        std::allocator<T>{}.deallocate(ptr, n);
+        --AllocationCounts::outstanding;
+    }
+
+    friend bool operator==(const CountingAllocator&, const CountingAllocator&) {
+        return true;
+    }
+};
+
+using TrackedVec = svs::lib::SegmentedVector<Tracked, CountingAllocator<Tracked>>;
+
+} // namespace
+
+// A throw while elements are built frees the new buckets and destroys the new elements.
+CATCH_TEST_CASE("SegmentedVector exception safety", "[core][segmented_vector]") {
+    // The elements span buckets 0 to 6, so every section fails at several points.
+    constexpr size_t kSize = 100;
+
+    CATCH_SECTION("Sized construction") {
+        // Fail each bucket allocation in turn.
+        for (size_t n = 1;; ++n) {
+            CATCH_INFO("failing allocation " << n);
+            AllocationCounts::allocations_until_failure = n;
+            bool threw = false;
+            try {
+                TrackedVec v(kSize);
+            } catch (const std::bad_alloc&) { threw = true; }
+            AllocationCounts::allocations_until_failure = 0;
+            CATCH_REQUIRE(AllocationCounts::outstanding == 0);
+            CATCH_REQUIRE(Tracked::live == 0);
+            if (!threw) {
+                break;
+            }
+        }
+    }
+
+    CATCH_SECTION("Fill construction") {
+        const auto fill = Tracked{};
+        // Fail each element copy in turn.
+        for (size_t n = 1;; ++n) {
+            CATCH_INFO("failing copy " << n);
+            Tracked::copies_until_failure = n;
+            bool threw = false;
+            try {
+                TrackedVec v(kSize, fill);
+            } catch (const CopyFailure&) { threw = true; }
+            Tracked::copies_until_failure = 0;
+            CATCH_REQUIRE(AllocationCounts::outstanding == 0);
+            CATCH_REQUIRE(Tracked::live == 1);
+            if (!threw) {
+                break;
+            }
+        }
+    }
+
+    CATCH_SECTION("Copy construction") {
+        const auto source = TrackedVec(kSize);
+        const size_t source_buckets = AllocationCounts::outstanding;
+        for (size_t n = 1;; ++n) {
+            CATCH_INFO("failing copy " << n);
+            Tracked::copies_until_failure = n;
+            bool threw = false;
+            try {
+                TrackedVec copy(source);
+            } catch (const CopyFailure&) { threw = true; }
+            Tracked::copies_until_failure = 0;
+            CATCH_REQUIRE(AllocationCounts::outstanding == source_buckets);
+            CATCH_REQUIRE(Tracked::live == static_cast<int>(kSize));
+            if (!threw) {
+                break;
+            }
+        }
+    }
+
+    CATCH_SECTION("Growth") {
+        constexpr size_t kOldSize = 10;
+        const auto fill = Tracked{};
+        {
+            auto v = TrackedVec(kOldSize);
+            for (size_t n = 1;; ++n) {
+                CATCH_INFO("failing copy " << n);
+                Tracked::copies_until_failure = n;
+                bool threw = false;
+                try {
+                    v.resize(kSize, fill);
+                } catch (const CopyFailure&) { threw = true; }
+                Tracked::copies_until_failure = 0;
+                if (!threw) {
+                    CATCH_REQUIRE(v.size() == kSize);
+                    break;
+                }
+                // Only the old elements and `fill` are alive.
+                CATCH_REQUIRE(v.size() == kOldSize);
+                CATCH_REQUIRE(Tracked::live == static_cast<int>(kOldSize) + 1);
+            }
+        }
+        // The buckets of the failed growths were freed with the vector.
+        CATCH_REQUIRE(AllocationCounts::outstanding == 0);
+        CATCH_REQUIRE(Tracked::live == 1);
+    }
 }

@@ -85,19 +85,28 @@ template <typename T, typename Alloc = std::allocator<T>> class SegmentedVector 
     SegmentedVector() = default;
     explicit SegmentedVector(const Alloc& alloc)
         : alloc_{alloc} {}
-    explicit SegmentedVector(size_type n) { resize(n); }
-    SegmentedVector(size_type n, const Alloc& alloc)
-        : alloc_{alloc} {
+    // These delegate first, so a throw in the body runs the destructor, which frees the
+    // buckets allocated so far.
+    explicit SegmentedVector(size_type n)
+        : SegmentedVector() {
         resize(n);
     }
-    SegmentedVector(size_type n, const T& fill) { resize(n, fill); }
+    SegmentedVector(size_type n, const Alloc& alloc)
+        : SegmentedVector(alloc) {
+        resize(n);
+    }
+    SegmentedVector(size_type n, const T& fill)
+        : SegmentedVector() {
+        resize(n, fill);
+    }
     SegmentedVector(size_type n, const T& fill, const Alloc& alloc)
-        : alloc_{alloc} {
+        : SegmentedVector(alloc) {
         resize(n, fill);
     }
 
     SegmentedVector(const SegmentedVector& other)
-        : alloc_{alloc_traits::select_on_container_copy_construction(other.alloc_)} {
+        : SegmentedVector(alloc_traits::select_on_container_copy_construction(other.alloc_)
+          ) {
         copy_from_(other);
     }
     SegmentedVector& operator=(const SegmentedVector& other) {
@@ -279,19 +288,33 @@ template <typename T, typename Alloc = std::allocator<T>> class SegmentedVector 
 
     // Default-construct elements [from, to) in place (single-writer). Allocates buckets as
     // needed.
+    // A throw destroys the elements built so far: `size_` does not count them yet.
     void construct_default_range_(size_type from, size_type to) {
-        for (size_type i = from; i < to; ++i) {
-            auto [b, off] = locate_(i);
-            T* bucket = ensure_bucket_(b);
-            new (&bucket[off]) T();
+        size_type i = from;
+        try {
+            for (; i < to; ++i) {
+                auto [b, off] = locate_(i);
+                T* bucket = ensure_bucket_(b);
+                new (&bucket[off]) T();
+            }
+        } catch (...) {
+            destroy_range_(from, i);
+            throw;
         }
     }
 
+    // A throw destroys the elements built so far, as in construct_default_range_().
     void construct_fill_range_(size_type from, size_type to, const T& fill) {
-        for (size_type i = from; i < to; ++i) {
-            auto [b, off] = locate_(i);
-            T* bucket = ensure_bucket_(b);
-            new (&bucket[off]) T(fill);
+        size_type i = from;
+        try {
+            for (; i < to; ++i) {
+                auto [b, off] = locate_(i);
+                T* bucket = ensure_bucket_(b);
+                new (&bucket[off]) T(fill);
+            }
+        } catch (...) {
+            destroy_range_(from, i);
+            throw;
         }
     }
 
@@ -338,12 +361,19 @@ template <typename T, typename Alloc = std::allocator<T>> class SegmentedVector 
         allocated_buckets_ = 0;
     }
 
+    // A throw destroys the elements built so far, as in construct_default_range_().
     void copy_from_(const SegmentedVector& other) {
         size_type n = other.size_.load(std::memory_order_relaxed);
-        for (size_type i = 0; i < n; ++i) {
-            auto [b, off] = locate_(i);
-            T* bucket = ensure_bucket_(b);
-            new (&bucket[off]) T(other[i]);
+        size_type i = 0;
+        try {
+            for (; i < n; ++i) {
+                auto [b, off] = locate_(i);
+                T* bucket = ensure_bucket_(b);
+                new (&bucket[off]) T(other[i]);
+            }
+        } catch (...) {
+            destroy_range_(0, i);
+            throw;
         }
         size_.store(n, std::memory_order_release);
     }
