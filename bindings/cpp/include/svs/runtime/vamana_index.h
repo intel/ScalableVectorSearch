@@ -39,13 +39,22 @@ struct VamanaSearchParameters {
     size_t search_buffer_capacity = Unspecify<size_t>();
     size_t prefetch_lookahead = Unspecify<size_t>();
     size_t prefetch_step = Unspecify<size_t>();
-    // Minimum filter hit rate to continue filtered search.
-    // If the hit rate after the first round falls below this threshold,
-    // stop and return empty results (caller can fall back to exact search).
-    // Default unspecified means never give up (treated as 0).
+    // Minimum filter hit rate to continue a filtered search; below it the search
+    // returns empty results. Unspecified means never give up.
+    // Without a grouper, filtered search is applied inside the graph search and returns
+    // the neighbors found, which may be fewer than k (missing entries are
+    // {SIZE_MAX, +inf}). A row can be short even when k or more ids pass the filter,
+    // because the search is approximate. The filter is called from search threads and
+    // must not throw: an exception thrown by it aborts the process. With filter_stop > 0
+    // the hit rate is that of all ids the search checks, over all queries of the call,
+    // judged once at least max(k, 200, 1/filter_stop) ids per concurrently searched query
+    // were checked; when it falls below filter_stop every row is returned empty. Smaller
+    // searches can only give up on the pre-search sample (filter_estimate_batch). With a
+    // grouper, the batch iterator is used.
     float filter_stop = Unspecify<float>();
     // Enable pre-search filter sampling to estimate hit rate before graph traversal.
-    // Uses a random sample of IDs to set initial batch size and trigger early exit.
+    // Uses a random sample of IDs to trigger early exit (and, with a grouper, to set
+    // the initial batch size). Ignored when filter_stop <= 0 and no grouper is given.
     OptionalBool filter_estimate_batch = Unspecify<bool>();
 };
 } // namespace detail
@@ -127,6 +136,32 @@ struct SVS_RUNTIME_API VamanaIndex {
     static Status load(
         VamanaIndex** index, std::istream& in, MetricType metric, StorageKind storage_kind
     ) noexcept;
+
+    // Grouped search: one element per group, `k` counts groups, a null `grouper` is
+    // the ungrouped search. No defaults, so the existing overloads stay unambiguous.
+    // Not virtual: a new virtual here shifts every slot DynamicVamanaIndex declares.
+    // Returns NOT_IMPLEMENTED with a grouper on an index the library did not create.
+    Status search(
+        size_t n,
+        const float* x,
+        size_t k,
+        float* distances,
+        size_t* labels,
+        const SearchParams* params,
+        IDFilter* filter,
+        IDGrouper* grouper
+    ) const noexcept;
+
+    // Grouped range search: the best element of each group within the radius.
+    Status range_search(
+        size_t n,
+        const float* x,
+        float radius,
+        const ResultsAllocator& results,
+        const SearchParams* params,
+        IDFilter* filter,
+        IDGrouper* grouper
+    ) const noexcept;
 
     // Load from a memory-mapped file.
     // The file is expected to be in the format produced by save().

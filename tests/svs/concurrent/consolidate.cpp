@@ -25,7 +25,9 @@
 #include "tests/utils/test_dataset.h"
 
 // stl
+#include <array>
 #include <iostream>
+#include <utility>
 
 // catch2
 #include "catch2/catch_test_macros.hpp"
@@ -56,6 +58,54 @@ void check_post_conditions(const Graph& graph, Predicate&& predicate) {
 }
 
 } // namespace
+
+CATCH_TEST_CASE(
+    "Consolidation retries a deleted replacement neighbor", "[concurrent][graph_index]"
+) {
+    using Idx = uint32_t;
+    svs::data::SimpleData<float> data(4, 1);
+    for (Idx i = 0; i < data.size(); ++i) {
+        data.get_datum(i)[0] = static_cast<float>(i);
+    }
+    svs::threads::SequentialThreadPool threadpool;
+    svs::distance::DistanceL2 distance;
+    const std::array<Idx, 1> targets{1};
+
+    for (bool reclaimed_before_filter : {false, true}) {
+        CATCH_CAPTURE(reclaimed_before_filter);
+        auto graph = graphs::SimpleGraph<Idx>(4, 2);
+        graph.enable_reverse_edges();
+        graph.add_edge(0, 1);
+        graph.add_edge(1, 0);
+        graph.add_edge(1, 2);
+        graph.add_edge(2, 3);
+
+        // Slot 2 is live when it stops the walk from 0. A different deletion
+        // then either marks it Deleted or finishes reclaiming it before filtering.
+        bool discovered = false;
+        auto eligible = [&](Idx id) {
+            return id == 2 ? !std::exchange(discovered, true) : id != 1;
+        };
+        auto should_remove = [&](Idx id) {
+            return id == 1 || (id == 2 && reclaimed_before_filter && discovered);
+        };
+        svs::index::vamana::concurrent::consolidate(
+            graph,
+            data,
+            threadpool,
+            graph.max_degree(),
+            data.size(),
+            1.2f,
+            distance,
+            targets,
+            should_remove,
+            eligible
+        );
+        CATCH_REQUIRE(discovered);
+        CATCH_REQUIRE(graph.get_node_degree(0) == 1);
+        CATCH_REQUIRE(graph.has_edge(0, 3));
+    }
+}
 
 CATCH_TEST_CASE("Concurrent Graph Consolidation", "[concurrent][graph_index]") {
     // The concurrent consolidate requires the concurrent graph type: its

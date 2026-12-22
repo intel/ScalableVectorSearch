@@ -123,6 +123,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/distances/gem_router.cpp
     ${TEST_DIR}/svs/core/distances/maxsim.cpp
     ${TEST_DIR}/svs/core/distances/maxsim_int8.cpp
+    ${TEST_DIR}/svs/core/filter.cpp
     ${TEST_DIR}/svs/core/graph.cpp
     ${TEST_DIR}/svs/core/io/vecs.cpp
     ${TEST_DIR}/svs/core/io/binary.cpp
@@ -133,6 +134,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/logging.cpp
     ${TEST_DIR}/svs/core/kmeans.cpp
     ${TEST_DIR}/svs/core/medioid.cpp
+    ${TEST_DIR}/svs/core/query_result.cpp
     ${TEST_DIR}/svs/core/recall.cpp
     ${TEST_DIR}/svs/core/translation.cpp
     # Index Specific Functionality

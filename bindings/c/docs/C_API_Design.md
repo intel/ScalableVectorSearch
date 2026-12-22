@@ -148,6 +148,9 @@ enum svs_error_code {
     SVS_ERROR_UNSUPPORTED_HW = 6,     // Hardware doesn't support required features
     SVS_ERROR_RUNTIME = 7,            // Runtime error during operation
     SVS_ERROR_INVALID_OPERATION = 8,  // Operation not valid in the current state
+    SVS_ERROR_CANCELLED = 9,          // Search stopped at the request of the caller
+    SVS_ERROR_FILTER_TOO_STRICT = 10, // Search stopped: ID filter passed fewer IDs than
+                                      // its filter_rate estimate; results are partial
     SVS_ERROR_UNKNOWN = 1000          // Unknown/unexpected error
 };
 ```
@@ -208,6 +211,7 @@ When both specializations apply (e.g. a save or load variant), `_stream` and
 | Function | Breakdown | Description |
 |----------|-----------|-------------|
 | `svs_index_search_topk()` | `svs` + `index` + `search_topk` | TopK index search (with optional ID filter) |
+| `svs_index_search_range()` | `svs` + `index` + `search_range` | Range index search (with optional ID filter) |
 | `svs_algorithm_create_vamana()` | `svs` + `algorithm` + `create` + `vamana` | Create a Vamana algorithm configuration |
 | `svs_algorithm_vamana_set_alpha()` | `svs` + `algorithm` + `vamana` + `set_alpha` | Set `alpha` on a Vamana algorithm |
 | `svs_storage_create_lvq()` | `svs` + `storage` + `create` + `lvq` | Create LVQ storage configuration |
@@ -244,6 +248,8 @@ The main search structure providing vector similarity search operations.
 **Current Capabilities:**
 - **TopK Search** - Find the k nearest neighbors for query vectors
 - **Filtered TopK Search** - Optional caller-provided ID filter applied during topk search
+- **Range Search** - Find all neighbors closer than a distance (or similarity)
+  threshold, with an optional ID filter
 - Configurable search parameters (window size, etc.)
 - Multiple distance metrics (Euclidean, Cosine, Dot Product)
 - **Persistence** - Save an index to disk and reload it later
@@ -283,10 +289,13 @@ Invalid parameters are rejected with `SVS_ERROR_INVALID_ARGUMENT`; unlike the le
 Synchronization limits:
 - `svs_index_free()` must not run concurrently with any other call on the same handle.
 - Each thread must use its own `svs_search_results_t` and `svs_error_h`.
-- The lock gives no writer priority; sustained read load may starve operations that
-  need an exclusive lock.
+- The `svs_sync_kind` contract lists the lock mode for each operation and describes
+  writer admission. [C API header](../include/svs/c/svs_c.h)
 - With `SVS_SYNC_KIND_FINE_GRAIN`, add/delete counts and the index size are a snapshot
   and may be affected by concurrent updates.
+- With `SVS_SYNC_KIND_FINE_GRAIN`, TopK search, range search, add points and delete
+  points accept one query, vector or ID per call; larger batches fail with
+  `SVS_ERROR_NOT_IMPLEMENTED`.
 - The concurrent index keeps a reverse-edge list per node; its memory is reported (and
   estimated, when `sync_kind` is passed to
   `svs_index_builder_estimate_memory_dynamic_ex`) as part of `graph_bytes`.
@@ -306,7 +315,6 @@ svs_index_h index = svs_index_build_dynamic_ex(
 ```
 
 **Future Extensions:**
-- Range search (all neighbors within distance threshold)
 - Additional algorithms (Flat, IVF)
 
 ### 2. Index Builder
@@ -530,12 +538,65 @@ svs_index_search_topk(
     index, queries, num_queries, k, &results, NULL, NULL, err
 );
 
+// Range search: rows have a variable length, read them with svs_search_results_row()
+svs_index_search_range(
+    index, queries, num_queries, radius, /*max_results=*/0, &results, NULL, NULL, err
+);
+for (size_t q = 0; q < results.num_queries; ++q) {
+    const size_t* ids;
+    const float* dists;
+    size_t count;
+    svs_search_results_row(&results, q, &ids, &dists, &count);
+}
+
 svs_search_results_free(&results);
 ```
 
+**Range search radius** is in the units of the index metric and is exclusive: Euclidean
+returns distances (squared L2) below `radius`, Dot Product and Cosine return
+similarities above it, and a neighbor at exactly `radius` is not returned. The radius
+must be greater than 0 for every metric, otherwise the call fails with
+`SVS_ERROR_INVALID_ARGUMENT`; similarity thresholds of zero and below are therefore not
+available. Each row is ordered from closest to farthest.
+
+**Range search effort and result count** are set separately. The search window size of
+the search parameters sets the effort, as in topk search: the search goes on past the
+window for as long as it finds neighbors within the radius. A non-zero `max_results`
+keeps at most that many of the closest in-range neighbors found per query; reaching the
+limit is a successful search. The search buffer capacity of the search parameters is not
+used. The result count is not known in advance, so caller-owned buffers
+(`SVS_INIT_SEARCH_RESULTS_WITH_BUFFERS()`) that turn out too small fail the call with
+`SVS_ERROR_INVALID_ARGUMENT` and leave the results unchanged; with `max_results` set,
+`num_queries * max_results` results always suffice.
+
+**Cancelling a search.** A cancel interface set on the search parameters with
+`svs_search_params_set_cancel()` lets the caller stop `svs_index_search_topk()` and
+`svs_index_search_range()`; that function documents when the interface is polled.
+
+```c
+static bool my_is_cancelled(void* self) { return atomic_load((atomic_bool*)self); }
+
+static svs_cancel_ops_t my_cancel_ops = SVS_INIT_CANCEL_OPS(my_is_cancelled);
+svs_cancel_t cancel = SVS_MAKE_INTERFACE(&stop_flag, my_cancel_ops);
+svs_search_params_set_cancel(params, &cancel, err);
+```
+
+A search cut short fails, and its results are valid:
+
+| Cut short by | Error code | Rows |
+|---|---|---|
+| the cancel interface, during the search | `SVS_ERROR_CANCELLED` | neighbors found so far |
+| the cancel interface, already set at call start | `SVS_ERROR_CANCELLED` | empty, nothing searched |
+| the filter hit rate, during the search | `SVS_ERROR_FILTER_TOO_STRICT` | neighbors found so far |
+
+If both stop a search, `SVS_ERROR_CANCELLED` is reported. An invalid call reports its own
+error, even when the cancel interface already returns true. The filter hit rate is
+described in [ID Filter](#8-id-filter-optional).
+
 ### 8. ID Filter (optional)
 
-A caller-supplied ID filter can be passed to `svs_index_search_topk()` to restrict
+A caller-supplied ID filter can be passed to `svs_index_search_topk()` or
+`svs_index_search_range()` to restrict
 results to a subset of vector IDs. Like the thread pool, the filter is a versioned
 ops table plus an opaque `self` pointer.
 
@@ -558,9 +619,40 @@ static svs_id_filter_ops_t my_filter_ops =
 static svs_id_filter_t my_filter = SVS_MAKE_INTERFACE(user_state, my_filter_ops);
 ```
 
-Providing a non-zero `filter_rate` lets the search account for the expected
-selectivity; if the observed hit rate ends up lower than the reported estimate the
-function returns an empty result set for that query.
+Both searches apply the filter inside the index's graph search and return the neighbors
+they find; a topk search may return fewer than `k`.
+
+A non-zero `filter_rate` is the lowest hit rate at which the caller wants a graph
+search: below it, a greedy search with the filter would run too long, and an exhaustive
+search over the IDs that pass the filter is the better choice. The search checks the
+observed hit rate against it, on the IDs the search asks the filter about, counted over
+all queries of the call. The hit rate is judged once the filter was asked `max(k, 200, 1 / filter_rate)`
+times for each query searched at a time (`max_results` in place of `k` for a range
+search, 0 without a limit): enough to fill a row and to tell the hit rate from chance. If
+the observed hit rate is lower than the reported estimate, the search stops and fails
+with `SVS_ERROR_FILTER_TOO_STRICT`. The results are valid and hold, per query, the
+neighbors found so far. A search that ends before the hit rate is judged did not run
+long, and succeeds.
+
+A filter that passes far fewer IDs than its estimate is only found out during the
+search, after that number of checks. To skip a search that would fail, check the
+estimate first: pass a random choice of `max(200, 1 / filter_rate)` IDs from
+`svs_index_get_all_ids()` to the inline helper `svs_id_filter_hit_rate_sufficient()`:
+
+```c
+size_t size = 0;
+svs_index_get_size(index, &size, err);
+size_t* ids = malloc(size * sizeof(size_t));
+svs_index_get_all_ids(index, ids, size, &size, err);
+// ... pick `n` of them at random into `sample` ...
+if (!svs_id_filter_hit_rate_sufficient(&my_filter, sample, n)) {
+    // The filter is too strict for a graph search: search exhaustively instead.
+}
+free(ids);
+```
+
+The observed hit rate is compared with `filter_rate` as it is, so `filter_rate` should be
+a lower bound of the hit rate expected, not its exact value.
 
 ### 9. Stream Interface
 
@@ -657,8 +749,8 @@ for full signatures, parameters, and Doxygen documentation.
 | **Memory estimation** | `svs_index_builder_estimate_memory`, `svs_index_builder_estimate_memory_dynamic[_ex]`, `svs_index_builder_estimate_search_memory`, `svs_index_builder_estimate_search_memory_dynamic[_ex]`, `svs_index_builder_get_default_blocksize_bytes` |
 | **Index lifecycle** | `svs_index_build`, `svs_index_build_dynamic[_ex]`, `svs_index_convert`, `svs_index_convert_dynamic[_ex]`, `svs_index_load`, `svs_index_load_dynamic[_ex]`, `svs_index_load_stream`, `svs_index_load_stream_dynamic[_ex]`, `svs_index_save`, `svs_index_save_stream`, `svs_index_free` |
 | **Dynamic ops** | `svs_index_dynamic_{add_points,delete_points,has_id,consolidate,compact,get_sync_kind}` |
-| **Introspection** | `svs_index_get_num_threads` / `set_num_threads`, `svs_index_get_search_params`, `svs_index_get_distance`, `svs_index_reconstruct`, `svs_index_get_memory_usage`, `svs_index_get_memory_breakdown` |
-| **Search** | `svs_index_search_topk` (+ deprecated `svs_index_search`), `svs_search_results_free` |
+| **Introspection** | `svs_index_get_num_threads` / `set_num_threads`, `svs_index_get_search_params`, `svs_index_get_distance`, `svs_index_reconstruct`, `svs_index_get_memory_usage`, `svs_index_get_memory_breakdown`, `svs_index_get_size`, `svs_index_get_all_ids` |
+| **Search** | `svs_index_search_topk` (+ deprecated `svs_index_search`), `svs_index_search_range`, `svs_search_results_row`, `svs_search_results_free`, `svs_id_filter_hit_rate_sufficient` |
 
 ### Conventions
 
@@ -670,7 +762,7 @@ for full signatures, parameters, and Doxygen documentation.
 - LVQ/LeanVec require the compression backend and specific x86 ISA support; when
   unavailable, `svs_storage_create_{lvq,leanvec}` return `NULL` with
   `SVS_ERROR_NOT_IMPLEMENTED` or `SVS_ERROR_UNSUPPORTED_HW`.
-- `svs_index_search_topk` writes results into a caller-provided
+- `svs_index_search_topk` and `svs_index_search_range` write results into a caller-provided
   `svs_search_results_t` (init with `SVS_INIT_SEARCH_RESULTS()` for library-owned
   buffers, or `SVS_INIT_SEARCH_RESULTS_WITH_BUFFERS()` for caller-owned). Rows use
   a CSR layout (`offsets`/`indices`/`distances`); read them with

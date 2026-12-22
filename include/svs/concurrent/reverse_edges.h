@@ -72,6 +72,7 @@ class ReverseEdges {
     }
 
     void set_recording(bool on) { recording_.store(on, std::memory_order_release); }
+    bool recording() const { return recording_.load(std::memory_order_acquire); }
 
     // lists are keeped sorted for fast binary search of elements.
     void record(Idx m, Idx n) {
@@ -96,8 +97,8 @@ class ReverseEdges {
             list.erase(it);
     }
 
-    template <typename Deleted>
-    void collect(Idx n, tsl::robin_set<size_t>& out, const Deleted& is_deleted) const {
+    template <typename Set, typename Deleted>
+    void collect(Idx n, Set& out, const Deleted& is_deleted) const {
         std::lock_guard lock{locks_[n]};
         for (auto m : lists_[n]) {
             if (!is_deleted(m)) {

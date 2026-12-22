@@ -44,7 +44,13 @@ class DynamicVamanaInterface : public VamanaInterface {
     ) = 0;
 
     virtual void delete_points(std::span<const size_t> ids) = 0;
+    // The response operations below are provided by the concurrent index only.
+    // Like delete_points; also fills `response` and returns how many were deleted.
+    virtual size_t
+    delete_points(std::span<const size_t> ids, index::vamana::DeleteResponse& response) = 0;
     virtual void consolidate() = 0;
+    // Consolidates incomming connections in `response`.
+    virtual size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) = 0;
     virtual void compact(size_t batchsize = 1'000'000) = 0;
 
     // ID inspection.
@@ -85,6 +91,25 @@ class DynamicVamanaImpl : public VamanaImpl<QueryTypes, Impl, DynamicVamanaInter
 
     void delete_points(std::span<const size_t> ids) override { impl().delete_entries(ids); }
     void consolidate() override { impl().consolidate(); }
+    size_t delete_points(
+        std::span<const size_t> ids, index::vamana::DeleteResponse& response
+    ) override {
+        if constexpr (requires { impl().delete_entries(ids, &response); }) {
+            return impl().delete_entries(ids, &response);
+        } else {
+            throw ANNEXCEPTION("Reporting internal IDs is not supported by this index type."
+            );
+        }
+    }
+    size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) override {
+        if constexpr (requires { impl().consolidate_edges_of(response); }) {
+            return impl().consolidate_edges_of(response);
+        } else {
+            throw ANNEXCEPTION(
+                "Consolidating internal IDs is not supported by this index type."
+            );
+        }
+    }
     void compact(size_t batchsize) override { impl().compact(batchsize); }
 
     // ID inspection.
@@ -182,6 +207,10 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
         return *this;
     }
 
+    size_t consolidate_edges_of(const index::vamana::DeleteResponse& response) {
+        return impl_->consolidate_edges_of(response);
+    }
+
     DynamicVamana& compact(size_t batchsize = 1'000'000) {
         impl_->compact(batchsize);
         return *this;
@@ -201,6 +230,11 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
     DynamicVamana& delete_points(std::span<const size_t> ids) {
         impl_->delete_points(ids);
         return *this;
+    }
+
+    size_t
+    delete_points(std::span<const size_t> ids, index::vamana::DeleteResponse& response) {
+        return impl_->delete_points(ids, response);
     }
 
     // Accessors
@@ -613,6 +647,47 @@ class DynamicVamana : public manager::IndexManager<DynamicVamanaInterface> {
 
     /// @brief Check if the index has been consolidated - no `Deleted` entries remain.
     bool is_consolidated() const { return impl_->is_consolidated(); }
+
+    /// @brief Filtered search: only ids for which ``filter(id)`` is true are returned.
+    /// Rows with fewer passing entries than requested are padded with id ``size_t(-1)``.
+    /// ``filter`` must be thread-safe and must not call into the same index.
+    /// See ``svs::Vamana::filtered_search`` for ``cancel`` and the returned value.
+    template <typename QueryType>
+    bool filtered_search(
+        QueryResultView<size_t> results,
+        data::ConstSimpleDataView<QueryType> queries,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel,
+        const std::function<bool(size_t)>& filter
+    ) {
+        return impl_->filtered_search(
+            results, AnonymousArray<2>(queries), search_parameters, cancel, filter
+        );
+    }
+
+    /// @brief Range search: find the neighbors of each query that are strictly closer to
+    /// it than ``radius``. Deleted points are never returned.
+    /// See ``svs::Vamana::range_search`` for the arguments and the returned value.
+    template <typename QueryType>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        data::ConstSimpleDataView<QueryType> queries,
+        float radius,
+        size_t max_results,
+        const VamanaSearchParameters& search_parameters,
+        const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{},
+        const std::function<bool(size_t)>& filter = {}
+    ) {
+        return impl_->range_search(
+            results,
+            AnonymousArray<2>(queries),
+            radius,
+            max_results,
+            search_parameters,
+            cancel,
+            filter
+        );
+    }
 };
 
 ///
