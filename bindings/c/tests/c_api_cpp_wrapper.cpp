@@ -67,6 +67,23 @@ template <typename F> capi::error_code thrown_code(F&& f) {
     return capi::error_code::ok;
 }
 
+// Creates a compressed storage with `make` and holds the outcome to the contract of
+// check_storage_support(). Returns an empty storage where this build or host cannot
+// provide it, so that the caller can skip what needs it.
+template <typename F> capi::storage make_compressed_storage(F&& make) {
+    capi::storage storage;
+    svs_error_h error = svs_error_create();
+    try {
+        storage = make();
+    } catch (const capi::error& e) {
+        svs_error_set(error, capi::convert_to_c(e.code()), e.what());
+    }
+    const bool supported_as_expected = check_storage_support(storage.get(true), error);
+    svs_error_free(error);
+    CATCH_REQUIRE(supported_as_expected);
+    return storage;
+}
+
 // A pool with the parallel_for signature of the SVS thread pools.
 struct SequentialPool {
     size_t calls = 0;
@@ -213,12 +230,13 @@ CATCH_TEST_CASE("C++ wrapper: configuration objects", "[c_api][cpp_wrapper]") {
         CATCH_REQUIRE(
             capi::storage::sq(capi::data_type::uint8).get_kind() == capi::storage_kind::sq
         );
-#ifdef SVS_TEST_EXPECT_LVQ_LEANVEC
-        CATCH_REQUIRE(
-            capi::storage::lvq(capi::data_type::uint8, capi::data_type::none).get_kind() ==
-            capi::storage_kind::lvq
-        );
-#endif
+
+        auto lvq = make_compressed_storage([] {
+            return capi::storage::lvq(capi::data_type::uint8, capi::data_type::none);
+        });
+        if (lvq) {
+            CATCH_REQUIRE(lvq.get_kind() == capi::storage_kind::lvq);
+        }
     }
 
     CATCH_SECTION("Logger") {
