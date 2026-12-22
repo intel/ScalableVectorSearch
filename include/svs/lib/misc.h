@@ -272,6 +272,7 @@ template <auto V> class Returns<Const<V>> {
 
 // Common predicates.
 using ReturnsTrueType = Returns<Const<true>>;
+using ReturnsFalseType = Returns<Const<false>>;
 
 ///
 /// Representation of a positive integer power of 2.

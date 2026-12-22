@@ -21,11 +21,17 @@
 #include "svs/runtime/vamana_index.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 
 // For memory tracking
@@ -74,6 +80,30 @@ struct UsageInfo {
     size_t file_size;
     size_t rss_increase;
 };
+
+// ids 0-89: one crowded group next to the origin; ids 90-99: singletons at
+// distances 10..19.
+constexpr size_t grouped_crowd_size = 90;
+constexpr size_t grouped_num_groups = 11;
+
+std::vector<float> create_grouped_test_data() {
+    std::vector<float> data(test_n * test_d, 0.0f);
+    for (size_t i = 0; i < grouped_crowd_size; ++i) {
+        data[i * test_d] = 0.001f * static_cast<float>(i);
+    }
+    for (size_t i = grouped_crowd_size; i < test_n; ++i) {
+        data[i * test_d] = 10.0f + static_cast<float>(i - grouped_crowd_size);
+    }
+    return data;
+}
+
+std::vector<size_t> create_grouped_test_table() {
+    std::vector<size_t> table(test_n, 0);
+    for (size_t i = grouped_crowd_size; i < test_n; ++i) {
+        table[i] = i - grouped_crowd_size + 1;
+    }
+    return table;
+}
 
 } // namespace
 
@@ -521,6 +551,153 @@ CATCH_TEST_CASE("WriteAndReadIndexSVSVamanaLeanVec4x4", "[runtime]") {
     );
 }
 
+CATCH_TEST_CASE("WriteAndReadIndexSVSVamanaLeanVecLVQ4PrimaryOnly", "[runtime]") {
+    const auto& test_data = get_test_data();
+    auto build_func = [](svs::runtime::v0::DynamicVamanaIndex** index) {
+        svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+        svs::runtime::v0::VamanaIndex::DynamicIndexParams dynamic_index_params{19};
+        return svs::runtime::v0::DynamicVamanaIndexLeanVec::build(
+            index,
+            test_d,
+            svs::runtime::v0::MetricType::L2,
+            svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
+            32,
+            build_params,
+            {},
+            dynamic_index_params
+        );
+    };
+    write_and_read_index<svs::runtime::v0::DynamicVamanaIndex>(
+        build_func,
+        test_data,
+        test_n,
+        test_d,
+        svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly
+    );
+}
+
+CATCH_TEST_CASE("WriteAndReadIndexSVSVamanaLeanVecLVQ8PrimaryOnly", "[runtime]") {
+    const auto& test_data = get_test_data();
+    auto build_func = [](svs::runtime::v0::DynamicVamanaIndex** index) {
+        svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+        svs::runtime::v0::VamanaIndex::DynamicIndexParams dynamic_index_params{19};
+        return svs::runtime::v0::DynamicVamanaIndexLeanVec::build(
+            index,
+            test_d,
+            svs::runtime::v0::MetricType::L2,
+            svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly,
+            32,
+            build_params,
+            {},
+            dynamic_index_params
+        );
+    };
+    write_and_read_index<svs::runtime::v0::DynamicVamanaIndex>(
+        build_func,
+        test_data,
+        test_n,
+        test_d,
+        svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
+    );
+}
+
+namespace {
+// Search, filtered search, and the disabled range search on a primary-only LeanVec index.
+template <typename Index> void check_primary_only_search_paths(Index* index) {
+    const auto& test_data = get_test_data();
+    const int nq = 8;
+    const float* xq = test_data.data();
+    const int k = 10;
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> result_labels(nq * k);
+
+    // Regular search: every query is a database vector, so it should find itself.
+    auto status = index->search(nq, xq, k, distances.data(), result_labels.data());
+    CATCH_REQUIRE(status.ok());
+    size_t self_found = 0;
+    for (int q = 0; q < nq; ++q) {
+        auto begin = result_labels.begin() + q * k;
+        auto end = begin + k;
+        for (auto it = begin; it != end; ++it) {
+            CATCH_REQUIRE(*it < test_n);
+        }
+        if (std::find(begin, end, static_cast<size_t>(q)) != end) {
+            ++self_found;
+        }
+    }
+    CATCH_REQUIRE(self_found == static_cast<size_t>(nq));
+
+    // Filtered search: all results come from the selected range.
+    size_t min_id = test_n / 5;
+    size_t max_id = test_n * 4 / 5;
+    test_utils::IDFilterRange selector(min_id, max_id);
+    status = index->search(
+        nq, xq, k, distances.data(), result_labels.data(), nullptr, &selector
+    );
+    CATCH_REQUIRE(status.ok());
+    for (int i = 0; i < nq * k; ++i) {
+        CATCH_REQUIRE(result_labels[i] >= min_id);
+        CATCH_REQUIRE(result_labels[i] < max_id);
+    }
+
+    // Range search is disabled for primary-only storage.
+    test_utils::TestResultsAllocator allocator;
+    status = index->range_search(nq, xq, 5.0f, allocator);
+    CATCH_REQUIRE(!status.ok());
+    CATCH_REQUIRE(status.code == svs::runtime::v0::ErrorCode::NOT_IMPLEMENTED);
+}
+} // namespace
+
+CATCH_TEST_CASE("LeanVecPrimaryOnlySearchDynamic", "[runtime]") {
+    auto kind = GENERATE(
+        svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
+        svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
+    );
+    if (!svs::runtime::v0::DynamicVamanaIndex::check_storage_kind(kind).ok()) {
+        CATCH_SKIP("Storage kind is not supported, skipping test.");
+    }
+    const auto& test_data = get_test_data();
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::DynamicVamanaIndexLeanVec::build(
+        &index, test_d, svs::runtime::v0::MetricType::L2, kind, 32, build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), test_data.data());
+    CATCH_REQUIRE(status.ok());
+
+    check_primary_only_search_paths(index);
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("LeanVecPrimaryOnlySearchStatic", "[runtime][static_vamana]") {
+    auto kind = GENERATE(
+        svs::runtime::v0::StorageKind::LeanVecLVQ4PrimaryOnly,
+        svs::runtime::v0::StorageKind::LeanVecLVQ8PrimaryOnly
+    );
+    if (!svs::runtime::v0::VamanaIndex::check_storage_kind(kind).ok()) {
+        CATCH_SKIP("Storage kind is not supported, skipping test.");
+    }
+    const auto& test_data = get_test_data();
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = svs::runtime::v0::VamanaIndexLeanVec::build(
+        &index, test_d, svs::runtime::v0::MetricType::L2, kind, 32, build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    status = index->add(test_n, test_data.data());
+    CATCH_REQUIRE(status.ok());
+
+    check_primary_only_search_paths(index);
+    svs::runtime::v0::VamanaIndex::destroy(index);
+}
+
 CATCH_TEST_CASE("LeanVecWithTrainingData", "[runtime]") {
     const auto& test_data = get_test_data();
     // Build LeanVec index with explicit training
@@ -827,6 +1004,302 @@ CATCH_TEST_CASE("FilterStopEarlyExit", "[runtime][filtered_search]") {
     svs::runtime::v0::DynamicVamanaIndex::destroy(index);
 }
 
+namespace {
+// Builds an FP32 L2 index of `n` vectors with labels 0..n-1.
+template <typename Index>
+Index* build_fp32_index(const std::vector<float>& data, size_t n) {
+    Index* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    auto status = Index::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+    if constexpr (std::is_base_of_v<svs::runtime::v0::DynamicVamanaIndex, Index>) {
+        std::vector<size_t> labels(n);
+        std::iota(labels.begin(), labels.end(), 0);
+        status = index->add(n, labels.data(), data.data());
+    } else {
+        status = index->add(n, data.data());
+    }
+    CATCH_REQUIRE(status.ok());
+    return index;
+}
+
+// filter_stop > 0 with the pre-search sample off: only the hit rate seen during the
+// search can give up, and only once enough ids were checked.
+template <typename Index> void run_filter_stop_during_search() {
+    const int nq = 5;
+    const int k = 5;
+    auto search = [&](Index* index,
+                      svs::runtime::v0::IDFilter& filter,
+                      const std::vector<float>& queries,
+                      float filter_stop) {
+        svs::runtime::v0::VamanaIndex::SearchParams params;
+        params.search_window_size = 100;
+        params.filter_estimate_batch = false;
+        if (filter_stop > 0) {
+            params.filter_stop = filter_stop;
+        }
+        std::vector<float> distances(nq * k);
+        std::vector<size_t> labels(nq * k);
+        auto status = index->search(
+            nq, queries.data(), k, distances.data(), labels.data(), &params, &filter
+        );
+        CATCH_REQUIRE(status.ok());
+        return std::make_pair(labels, distances);
+    };
+
+    // The rate is judged after at least 200 checks per concurrent query: the index must
+    // be larger than the shared test data for the search to check that many.
+    const size_t n = 2000;
+    const auto data = create_test_data(n, test_d, 456);
+    Index* index = build_fp32_index<Index>(data, n);
+    // 10% of the ids pass.
+    test_utils::IDFilterRange filter(0, n / 10);
+
+    CATCH_SECTION("Hit rate below filter_stop gives up during the search") {
+        const auto [labels, distances] = search(index, filter, data, 0.5f);
+        for (int i = 0; i < nq * k; ++i) {
+            CATCH_REQUIRE(!svs::runtime::v0::is_specified(labels[i]));
+            CATCH_REQUIRE(distances[i] == std::numeric_limits<float>::infinity());
+        }
+    }
+
+    CATCH_SECTION("Hit rate above filter_stop returns the results without filter_stop") {
+        const auto stopped = search(index, filter, data, 0.01f);
+        const auto unstopped = search(index, filter, data, 0.0f);
+        CATCH_REQUIRE(stopped.first == unstopped.first);
+        CATCH_REQUIRE(stopped.second == unstopped.second);
+        CATCH_REQUIRE(svs::runtime::v0::is_specified(stopped.first[0]));
+    }
+
+    CATCH_SECTION("Searches checking too few ids do not give up") {
+        const auto& small_data = get_test_data();
+        Index* small_index = build_fp32_index<Index>(small_data, test_n);
+        test_utils::IDFilterRange small_filter(0, test_n / 10);
+        const auto [labels, distances] =
+            search(small_index, small_filter, small_data, 0.5f);
+        CATCH_REQUIRE(svs::runtime::v0::is_specified(labels[0]));
+        Index::destroy(small_index);
+    }
+
+    Index::destroy(index);
+}
+} // namespace
+
+CATCH_TEST_CASE("FilterStopDuringSearch", "[runtime][filtered_search]") {
+    run_filter_stop_during_search<svs::runtime::v0::DynamicVamanaIndex>();
+}
+
+CATCH_TEST_CASE(
+    "FilterStopDuringSearchStatic", "[runtime][filtered_search][static_vamana]"
+) {
+    run_filter_stop_during_search<svs::runtime::v0::VamanaIndex>();
+}
+
+namespace {
+// Searches `index` with a filter admitting ids in [min_id, max_id) and checks the
+// in-graph filtered search contract: every returned label passes the filter and is not
+// in `removed`, each row returns min(k, number of passing ids) entries, and unfilled
+// entries are {SIZE_MAX, +inf}. For FP32 storage the rows are also checked for
+// nearest-first order and against the brute-force filtered nearest neighbors (recall
+// threshold).
+template <typename Index>
+void check_filtered_topk(
+    Index* index,
+    svs::runtime::v0::MetricType metric,
+    svs::runtime::v0::StorageKind storage_kind,
+    const svs::runtime::v0::VamanaIndex::SearchParams* search_params,
+    size_t k,
+    size_t min_id,
+    size_t max_id,
+    const std::vector<size_t>& removed = {}
+) {
+    const auto& test_data = get_test_data();
+    const size_t nq = 8;
+    test_utils::IDFilterRange filter(min_id, max_id);
+
+    std::vector<size_t> passing;
+    for (size_t id = min_id; id < max_id; ++id) {
+        if (std::find(removed.begin(), removed.end(), id) == removed.end()) {
+            passing.push_back(id);
+        }
+    }
+    const size_t expected = std::min(k, passing.size());
+
+    std::vector<float> distances(nq * k);
+    std::vector<size_t> result_labels(nq * k);
+    auto status = index->search(
+        nq,
+        test_data.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        search_params,
+        &filter
+    );
+    CATCH_REQUIRE(status.ok());
+
+    // Larger is nearer for both metrics (negated squared L2, or inner product).
+    auto score = [&](const float* q, size_t id) {
+        const float* x = test_data.data() + id * test_d;
+        float acc = 0;
+        for (size_t d = 0; d < test_d; ++d) {
+            acc += (metric == svs::runtime::v0::MetricType::L2)
+                       ? -(q[d] - x[d]) * (q[d] - x[d])
+                       : q[d] * x[d];
+        }
+        return acc;
+    };
+
+    size_t hits = 0;
+    for (size_t i = 0; i < nq; ++i) {
+        const float* q = test_data.data() + i * test_d;
+        const size_t* row = result_labels.data() + i * k;
+        for (size_t j = 0; j < k; ++j) {
+            if (j < expected) {
+                CATCH_REQUIRE(
+                    std::find(passing.begin(), passing.end(), row[j]) != passing.end()
+                );
+                CATCH_REQUIRE(std::isfinite(distances[i * k + j]));
+            } else {
+                CATCH_REQUIRE(row[j] == std::numeric_limits<size_t>::max());
+                CATCH_REQUIRE(std::isinf(distances[i * k + j]));
+                CATCH_REQUIRE(distances[i * k + j] > 0);
+            }
+        }
+        if (storage_kind != svs::runtime::v0::StorageKind::FP32) {
+            continue;
+        }
+        // Nearest first.
+        for (size_t j = 1; j < expected; ++j) {
+            CATCH_REQUIRE(score(q, row[j - 1]) >= score(q, row[j]));
+        }
+        // Brute-force filtered top-k.
+        std::partial_sort(
+            passing.begin(),
+            passing.begin() + expected,
+            passing.end(),
+            [&](size_t a, size_t b) { return score(q, a) > score(q, b); }
+        );
+        for (size_t j = 0; j < expected; ++j) {
+            hits += std::count(passing.begin(), passing.begin() + expected, row[j]);
+        }
+    }
+    if (storage_kind == svs::runtime::v0::StorageKind::FP32) {
+        CATCH_REQUIRE(hits >= static_cast<size_t>(0.9 * nq * expected));
+    }
+}
+
+template <typename Index, typename BuildFunc>
+void run_filtered_topk(
+    BuildFunc build_func,
+    svs::runtime::v0::MetricType metric,
+    svs::runtime::v0::StorageKind storage_kind
+) {
+    constexpr bool is_dynamic =
+        std::is_base_of_v<svs::runtime::v0::DynamicVamanaIndex, Index>;
+    const auto& test_data = get_test_data();
+    Index* index = nullptr;
+    auto status = build_func(&index);
+    if (!Index::check_storage_kind(storage_kind).ok()) {
+        CATCH_REQUIRE(!status.ok());
+        return;
+    }
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    if constexpr (is_dynamic) {
+        std::vector<size_t> labels(test_n);
+        std::iota(labels.begin(), labels.end(), 0);
+        status = index->add(test_n, labels.data(), test_data.data());
+    } else {
+        status = index->add(test_n, test_data.data());
+    }
+    CATCH_REQUIRE(status.ok());
+
+    // Exhaustive search window (test_n points) so every passing id is reachable.
+    svs::runtime::v0::VamanaIndex::SearchParams exhaustive;
+    exhaustive.search_window_size = test_n;
+
+    CATCH_SECTION("MoreThanKPassing") {
+        check_filtered_topk(index, metric, storage_kind, &exhaustive, 10, 20, 80);
+    }
+    CATCH_SECTION("FewerThanKPassing") {
+        check_filtered_topk(index, metric, storage_kind, &exhaustive, 10, 0, 3);
+    }
+    CATCH_SECTION("NonePassing") {
+        check_filtered_topk(index, metric, storage_kind, &exhaustive, 10, 0, 0);
+    }
+    CATCH_SECTION("DefaultSearchParameters") {
+        check_filtered_topk(index, metric, storage_kind, nullptr, 10, 20, 80);
+    }
+    if constexpr (is_dynamic) {
+        CATCH_SECTION("DeletedLabelsWithFilter") {
+            std::vector<size_t> removed(10);
+            std::iota(removed.begin(), removed.end(), 0);
+            status = index->remove(removed.size(), removed.data());
+            CATCH_REQUIRE(status.ok());
+            // Filter admits ids [0, 15): only [10, 15) are still present.
+            check_filtered_topk(
+                index, metric, storage_kind, &exhaustive, 10, 0, 15, removed
+            );
+        }
+    }
+
+    Index::destroy(index);
+}
+} // namespace
+
+CATCH_TEST_CASE("FilteredTopKDynamic", "[runtime][filtered_search]") {
+    using namespace svs::runtime::v0;
+    const auto metric = GENERATE(MetricType::L2, MetricType::INNER_PRODUCT);
+    const auto storage_kind =
+        GENERATE(StorageKind::FP32, StorageKind::LVQ4x8, StorageKind::LeanVec4x8);
+    auto build_func = [&](DynamicVamanaIndex** index) {
+        VamanaIndex::BuildParams build_params{64};
+        VamanaIndex::DynamicIndexParams dynamic_index_params{18};
+        if (storage_kind == StorageKind::LeanVec4x8) {
+            return DynamicVamanaIndexLeanVec::build(
+                index,
+                test_d,
+                metric,
+                storage_kind,
+                32,
+                build_params,
+                {},
+                dynamic_index_params
+            );
+        }
+        return DynamicVamanaIndex::build(
+            index, test_d, metric, storage_kind, build_params, {}, dynamic_index_params
+        );
+    };
+    run_filtered_topk<DynamicVamanaIndex>(build_func, metric, storage_kind);
+}
+
+CATCH_TEST_CASE("FilteredTopKStatic", "[runtime][filtered_search][static_vamana]") {
+    using namespace svs::runtime::v0;
+    const auto metric = GENERATE(MetricType::L2, MetricType::INNER_PRODUCT);
+    const auto storage_kind =
+        GENERATE(StorageKind::FP32, StorageKind::LVQ4x8, StorageKind::LeanVec4x8);
+    auto build_func = [&](VamanaIndex** index) {
+        VamanaIndex::BuildParams build_params{64};
+        if (storage_kind == StorageKind::LeanVec4x8) {
+            return VamanaIndexLeanVec::build(
+                index, test_d, metric, storage_kind, 32, build_params
+            );
+        }
+        return VamanaIndex::build(index, test_d, metric, storage_kind, build_params);
+    };
+    run_filtered_topk<VamanaIndex>(build_func, metric, storage_kind);
+}
+
 CATCH_TEST_CASE("RangeSearchFunctional", "[runtime]") {
     const auto& test_data = get_test_data();
     // Build index
@@ -862,6 +1335,501 @@ CATCH_TEST_CASE("RangeSearchFunctional", "[runtime]") {
     CATCH_REQUIRE(status.ok());
 
     svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("SearchWithIDGrouper", "[runtime][grouped_search]") {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::DynamicVamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperTable grouper(create_grouped_test_table());
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+    status = index->search(1, query.data(), k, distances.data(), result_labels.data());
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] < grouped_crowd_size);
+    }
+
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        nullptr,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    const std::vector<size_t> expected{0, 90, 91, 92, 93};
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] == expected[i]);
+        if (i > 0) {
+            CATCH_REQUIRE(distances[i - 1] <= distances[i]);
+        }
+    }
+
+    const size_t big_k = grouped_num_groups + 4;
+    std::vector<float> big_distances(big_k);
+    std::vector<size_t> big_labels(big_k);
+    status = index->search(
+        1,
+        query.data(),
+        big_k,
+        big_distances.data(),
+        big_labels.data(),
+        nullptr,
+        nullptr,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    std::set<size_t> groups_seen;
+    for (size_t i = 0; i < grouped_num_groups; ++i) {
+        CATCH_REQUIRE(svs::runtime::v0::is_specified(big_labels[i]));
+        groups_seen.insert(grouper.get_group(big_labels[i]));
+    }
+    CATCH_REQUIRE(groups_seen.size() == grouped_num_groups);
+    for (size_t i = grouped_num_groups; i < big_k; ++i) {
+        CATCH_REQUIRE(!svs::runtime::v0::is_specified(big_labels[i]));
+    }
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("SearchWithIDGrouperAndFilter", "[runtime][grouped_search]") {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::DynamicVamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperTable grouper(create_grouped_test_table());
+    test_utils::IDFilterRange filter(grouped_crowd_size, test_n);
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] == grouped_crowd_size + i);
+    }
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("SearchWithNoGroupIsUngrouped", "[runtime][grouped_search]") {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::DynamicVamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperNone grouper;
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+
+    std::vector<float> plain_distances(k);
+    std::vector<size_t> plain_labels(k);
+    status = index->search(1, query.data(), k, plain_distances.data(), plain_labels.data());
+    CATCH_REQUIRE(status.ok());
+
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        nullptr,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] == plain_labels[i]);
+        CATCH_REQUIRE(distances[i] == plain_distances[i]);
+    }
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("SearchWithIDGrouperStatic", "[runtime][static_vamana][grouped_search]") {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::VamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    status = index->add(test_n, data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperTable grouper(create_grouped_test_table());
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        nullptr,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+
+    const std::vector<size_t> expected{0, 90, 91, 92, 93};
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] == expected[i]);
+    }
+
+    svs::runtime::v0::VamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("RangeSearchWithIDGrouper", "[runtime][grouped_search]") {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::DynamicVamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperTable grouper(create_grouped_test_table());
+    const std::vector<float> query(test_d, 0.0f);
+    const float radius = 150.0f;
+
+    test_utils::TestResultsAllocator plain_allocator;
+    status = index->range_search(1, query.data(), radius, plain_allocator);
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::TestResultsAllocator grouped_allocator;
+    status = index->range_search(
+        1, query.data(), radius, grouped_allocator, nullptr, nullptr, &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::map<size_t, std::pair<size_t, float>> expected;
+    const auto& plain_labels = plain_allocator.labels();
+    const auto& plain_distances = plain_allocator.distances();
+    for (size_t i = 0; i < plain_labels.size(); ++i) {
+        const size_t group = grouper.get_group(plain_labels[i]);
+        auto [it, inserted] =
+            expected.try_emplace(group, plain_labels[i], plain_distances[i]);
+        if (!inserted && plain_distances[i] < it->second.second) {
+            it->second = {plain_labels[i], plain_distances[i]};
+        }
+    }
+
+    const auto& grouped_labels = grouped_allocator.labels();
+    const auto& grouped_distances = grouped_allocator.distances();
+    CATCH_REQUIRE(grouped_labels.size() == expected.size());
+    for (size_t i = 0; i < grouped_labels.size(); ++i) {
+        const size_t group = grouper.get_group(grouped_labels[i]);
+        auto it = expected.find(group);
+        CATCH_REQUIRE(it != expected.end());
+        CATCH_REQUIRE(grouped_labels[i] == it->second.first);
+        CATCH_REQUIRE(grouped_distances[i] == it->second.second);
+    }
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE("GrouperExceptionBecomesStatus", "[runtime][grouped_search]") {
+    const auto data = create_grouped_test_data();
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::DynamicVamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperThrows grouper;
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        nullptr,
+        &grouper
+    );
+    CATCH_REQUIRE(!status.ok());
+    CATCH_REQUIRE(status.code == svs::runtime::v0::ErrorCode::RUNTIME_ERROR);
+
+    test_utils::TestResultsAllocator allocator;
+    status =
+        index->range_search(1, query.data(), 150.0f, allocator, nullptr, nullptr, &grouper);
+    CATCH_REQUIRE(!status.ok());
+    CATCH_REQUIRE(status.code == svs::runtime::v0::ErrorCode::RUNTIME_ERROR);
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GroupedSearchFilterStopEarlyExit", "[runtime][grouped_search][filtered_search]"
+) {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::DynamicVamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::DynamicVamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    std::vector<size_t> labels(test_n);
+    std::iota(labels.begin(), labels.end(), 0);
+    status = index->add(test_n, labels.data(), data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperTable grouper(create_grouped_test_table());
+    test_utils::IDFilterRange filter(grouped_crowd_size, test_n);
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+
+    svs::runtime::v0::VamanaIndex::SearchParams search_params;
+    search_params.filter_stop = 0.5f;
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        &search_params,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(!svs::runtime::v0::is_specified(result_labels[i]));
+    }
+
+    search_params.filter_estimate_batch = false;
+    search_params.search_window_size = 10;
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        &search_params,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(!svs::runtime::v0::is_specified(result_labels[i]));
+    }
+
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] == grouped_crowd_size + i);
+    }
+
+    svs::runtime::v0::DynamicVamanaIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GroupedSearchFilterStopEarlyExitStatic",
+    "[runtime][static_vamana][grouped_search][filtered_search]"
+) {
+    const auto data = create_grouped_test_data();
+    // Build index
+    svs::runtime::v0::VamanaIndex* index = nullptr;
+    svs::runtime::v0::VamanaIndex::BuildParams build_params{64};
+    svs::runtime::v0::Status status = svs::runtime::v0::VamanaIndex::build(
+        &index,
+        test_d,
+        svs::runtime::v0::MetricType::L2,
+        svs::runtime::v0::StorageKind::FP32,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    // Add data
+    status = index->add(test_n, data.data());
+    CATCH_REQUIRE(status.ok());
+
+    test_utils::IDGrouperTable grouper(create_grouped_test_table());
+    test_utils::IDFilterRange filter(grouped_crowd_size, test_n);
+    const std::vector<float> query(test_d, 0.0f);
+    const size_t k = 5;
+
+    std::vector<float> distances(k);
+    std::vector<size_t> result_labels(k);
+
+    svs::runtime::v0::VamanaIndex::SearchParams search_params;
+    search_params.filter_stop = 0.5f;
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        &search_params,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(!svs::runtime::v0::is_specified(result_labels[i]));
+    }
+
+    search_params.filter_estimate_batch = false;
+    search_params.search_window_size = 10;
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        &search_params,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(!svs::runtime::v0::is_specified(result_labels[i]));
+    }
+
+    status = index->search(
+        1,
+        query.data(),
+        k,
+        distances.data(),
+        result_labels.data(),
+        nullptr,
+        &filter,
+        &grouper
+    );
+    CATCH_REQUIRE(status.ok());
+    for (size_t i = 0; i < k; ++i) {
+        CATCH_REQUIRE(result_labels[i] == grouped_crowd_size + i);
+    }
+
+    svs::runtime::v0::VamanaIndex::destroy(index);
 }
 
 CATCH_TEST_CASE("MemoryUsageOnLoad", "[runtime][memory]") {

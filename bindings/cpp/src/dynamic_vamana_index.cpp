@@ -17,6 +17,7 @@
 #include "svs/runtime/dynamic_vamana_index.h"
 
 #include "dynamic_vamana_index_impl.h"
+#include "grouped_search.h"
 #include "svs_runtime_utils.h"
 
 #ifdef SVS_RUNTIME_HAVE_LVQ_LEANVEC
@@ -41,7 +42,7 @@ namespace runtime {
 
 namespace {
 template <typename Impl = DynamicVamanaIndexImpl>
-struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex {
+struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex, public GroupedSearch {
     std::unique_ptr<Impl> impl_;
 
     DynamicVamanaIndexManagerBase(std::unique_ptr<Impl> impl)
@@ -99,12 +100,25 @@ struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex {
         const SearchParams* params = nullptr,
         IDFilter* filter = nullptr
     ) const noexcept override {
+        return grouped_search(n, x, k, distances, labels, params, filter, nullptr);
+    }
+
+    Status grouped_search(
+        size_t n,
+        const float* x,
+        size_t k,
+        float* distances,
+        size_t* labels,
+        const SearchParams* params,
+        IDFilter* filter,
+        IDGrouper* grouper
+    ) const noexcept override {
         return runtime_error_wrapper([&] {
             auto result = svs::QueryResultView<size_t>{
                 svs::MatrixView<size_t>{svs::make_dims(n, k), labels},
                 svs::MatrixView<float>{svs::make_dims(n, k), distances}};
             auto queries = svs::data::ConstSimpleDataView<float>(x, n, impl_->dimensions());
-            impl_->search(result, queries, params, filter);
+            impl_->search(result, queries, params, filter, grouper);
         });
     }
 
@@ -116,9 +130,21 @@ struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex {
         const SearchParams* params = nullptr,
         IDFilter* filter = nullptr
     ) const noexcept override {
+        return grouped_range_search(n, x, radius, results, params, filter, nullptr);
+    }
+
+    Status grouped_range_search(
+        size_t n,
+        const float* x,
+        float radius,
+        const ResultsAllocator& results,
+        const SearchParams* params,
+        IDFilter* filter,
+        IDGrouper* grouper
+    ) const noexcept override {
         return runtime_error_wrapper([&] {
             auto queries = svs::data::ConstSimpleDataView<float>(x, n, impl_->dimensions());
-            impl_->range_search(queries, radius, results, params, filter);
+            impl_->range_search(queries, radius, results, params, filter, grouper);
         });
     }
 

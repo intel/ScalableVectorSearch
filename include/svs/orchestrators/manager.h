@@ -46,6 +46,19 @@ template <svs::HasDataType T> struct AsTypeList<T> {
     using type = lib::Types<T>;
 };
 
+/// Throws for a query type that a manager does not accept. A type of its own rather than a
+/// lambda in `ManagerImpl::dispatch_queries`, so that all managers accepting the same query
+/// types share one copy of it.
+template <lib::TypeList QueryTypes> struct ThrowUnsupportedQueryType {
+    [[noreturn]] SVS_NOINLINE void operator()(svs::DataType data_type) const {
+        throw ANNEXCEPTION(
+            "Unsupported datatype! Got: {}. Expected one of: {}.",
+            data_type,
+            fmt::join(QueryTypes::data_types(), ", ")
+        );
+    }
+};
+
 }; // namespace detail
 
 /// @brief Convert a query-type definition to a `svs::lib::Types` type.
@@ -148,25 +161,11 @@ class ManagerImpl : public ManagerInterface<IFace> {
         const search_parameters_type& search_parameters,
         const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
     ) override {
-        // See if we have a specialization for this particular query type.
-        // If so, invoke that specialization, otherwise throw
-        lib::match(
-            QueryTypes{},
-            data.type(),
-            [&]<typename T>(lib::Type<T> SVS_UNUSED(type)) {
-                const auto view = data::ConstSimpleDataView<T>(data);
-                svs::index::search_batch_into_with(
-                    implementation_, result, view, search_parameters, cancel
-                );
-            },
-            [&](svs::DataType data_type) {
-                throw ANNEXCEPTION(
-                    "Unsupported datatype! Got: {}. Expected one of: {}.",
-                    data_type,
-                    fmt::join(QueryTypes::data_types(), ", ")
-                );
-            }
-        );
+        dispatch_queries(data, [&](const auto& view) {
+            svs::index::search_batch_into_with(
+                implementation_, result, view, search_parameters, cancel
+            );
+        });
     }
 
     // Data Interface
@@ -192,6 +191,20 @@ class ManagerImpl : public ManagerInterface<IFace> {
   protected:
     Impl& impl() { return implementation_; }
     const Impl& impl() const { return implementation_; }
+
+    // Invoke `f` with the query view of the matching supported type, otherwise throw.
+    template <typename F>
+    void dispatch_queries(const AnonymousArray<2>& data, F&& f) const {
+        lib::match(
+            QueryTypes{},
+            data.type(),
+            [&]<typename T>(lib::Type<T> SVS_UNUSED(type)) {
+                const auto view = data::ConstSimpleDataView<T>(data);
+                f(view);
+            },
+            detail::ThrowUnsupportedQueryType<QueryTypes>{}
+        );
+    }
 
   private:
     friend class IndexManager<IFace>;
