@@ -1684,6 +1684,21 @@ SVS_API bool svs_index_get_size(
     svs_index_h index, size_t* out_size, svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Get the dimension of the vectors of an index
+/// @param index The index handle
+/// @param out_dimension Pointer to store the number of values per vector
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @remarks This is the number of floats per vector that the index reads from the
+/// buffers passed to svs_index_search_topk(), svs_index_search_range(),
+/// svs_index_get_distance() and svs_index_dynamic_add_points(), and the @c data_dim
+/// that svs_index_reconstruct() expects. It does not change for the lifetime of the
+/// index.
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p index or @p out_dimension is NULL
+SVS_API bool svs_index_get_dimension(
+    svs_index_h index, size_t* out_dimension, svs_error_h out_err /*=NULL*/
+);
+
 /// @brief Get every ID that a search of the index can return
 /// @details A static index has the IDs 0 to size - 1; a dynamic index has the IDs of its
 /// valid (non-deleted) vectors. The order is unspecified. The call takes O(index size)

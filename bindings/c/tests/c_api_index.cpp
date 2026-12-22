@@ -2373,3 +2373,100 @@ CATCH_TEST_CASE("C API Index IDs and Filter Hit Rate Check", "[c_api][index][fil
     svs_algorithm_free(algorithm);
     svs_error_free(error);
 }
+
+CATCH_TEST_CASE("C API Index Dimension", "[c_api][index][dimension]") {
+    const size_t NUM_VECTORS = 200;
+    const size_t DIMENSION = 16;
+    std::vector<float> data;
+    generate_random_test_data(data, NUM_VECTORS, DIMENSION, 5);
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(builder != nullptr);
+
+    auto check_dimension = [&](svs_index_h index) {
+        CATCH_REQUIRE(index != nullptr);
+        // A value the call must overwrite.
+        size_t dimension = 0;
+        CATCH_REQUIRE(svs_index_get_dimension(index, &dimension, error));
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(dimension == DIMENSION);
+    };
+
+    CATCH_SECTION("Static index") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        check_dimension(index);
+
+        // Without an error handle.
+        size_t dimension = 0;
+        CATCH_REQUIRE(svs_index_get_dimension(index, &dimension, nullptr));
+        CATCH_REQUIRE(dimension == DIMENSION);
+
+        // Invalid arguments.
+        CATCH_REQUIRE_FALSE(svs_index_get_dimension(nullptr, &dimension, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_index_get_dimension(index, nullptr, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        svs_index_free(index);
+    }
+
+    for (auto sync_kind :
+         {SVS_SYNC_KIND_NONE, SVS_SYNC_KIND_GLOBAL, SVS_SYNC_KIND_FINE_GRAIN}) {
+        CATCH_DYNAMIC_SECTION("Dynamic index, sync kind " << sync_kind) {
+            svs_dynamic_index_params_t dyn_params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+            dyn_params.sync_kind = sync_kind;
+            svs_index_h index = svs_index_build_dynamic_ex(
+                builder, data.data(), nullptr, NUM_VECTORS, &dyn_params, error
+            );
+            check_dimension(index);
+            svs_index_free(index);
+        }
+    }
+
+    CATCH_SECTION("Compressed storage reports the dimension of the input vectors") {
+        svs_storage_h sq = svs_storage_create_sq(SVS_DATA_TYPE_UINT8, error);
+        CATCH_REQUIRE(sq != nullptr);
+        svs_storage_h lvq =
+            svs_storage_create_lvq(SVS_DATA_TYPE_UINT8, SVS_DATA_TYPE_NONE, error);
+        CATCH_REQUIRE(check_storage_support(lvq, error));
+        // LeanVec searches in DIMENSION / 2 dimensions but takes full vectors.
+        svs_storage_h leanvec = svs_storage_create_leanvec(
+            DIMENSION / 2, SVS_DATA_TYPE_INT4, SVS_DATA_TYPE_INT8, error
+        );
+        CATCH_REQUIRE(check_storage_support(leanvec, error));
+
+        for (svs_storage_h storage : {sq, lvq, leanvec}) {
+            if (!storage_usable(storage)) {
+                continue;
+            }
+            CATCH_REQUIRE(svs_index_builder_set_storage(builder, storage, error));
+            svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+            check_dimension(index);
+            svs_index_free(index);
+            svs_storage_free(storage);
+        }
+    }
+
+    CATCH_SECTION("Loaded and converted indexes") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        TempDir dir;
+        CATCH_REQUIRE(svs_index_save(index, dir.string().c_str(), error));
+
+        svs_index_h loaded = svs_index_load(builder, dir.string().c_str(), error);
+        check_dimension(loaded);
+        svs_index_free(loaded);
+
+        svs_index_h converted = svs_index_convert(builder, index, error);
+        check_dimension(converted);
+        svs_index_free(converted);
+        svs_index_free(index);
+    }
+
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
+}
