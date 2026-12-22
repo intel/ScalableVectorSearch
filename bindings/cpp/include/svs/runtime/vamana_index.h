@@ -19,7 +19,10 @@
 #include <svs/runtime/training.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <iosfwd>
+#include <string>
+#include <vector>
 
 namespace svs {
 namespace runtime {
@@ -123,6 +126,19 @@ struct SVS_RUNTIME_API VamanaIndex {
         const VamanaIndex::SearchParams& default_search_params = VamanaIndex::SearchParams{}
     ) noexcept;
 
+    /// As above, but the graph build that the first `add()` call triggers runs on `pool`.
+    /// `pool` is borrowed until that `add()` call returns and may be destroyed after it;
+    /// later searches run on a pool the runtime owns.
+    static Status build(
+        VamanaIndex** index,
+        size_t dim,
+        MetricType metric,
+        StorageKind storage_kind,
+        ThreadPoolInterface& pool,
+        const VamanaIndex::BuildParams& params = VamanaIndex::BuildParams{},
+        const VamanaIndex::SearchParams& default_search_params = VamanaIndex::SearchParams{}
+    ) noexcept;
+
     static Status destroy(VamanaIndex* index) noexcept;
 
     virtual Status save(std::ostream& out) const noexcept = 0;
@@ -202,6 +218,93 @@ struct SVS_RUNTIME_API VamanaIndexLeanVec : public VamanaIndex {
         const LeanVecTrainingData* training_data,
         const VamanaIndex::BuildParams& params = {},
         const VamanaIndex::SearchParams& default_search_params = {}
+    ) noexcept;
+};
+
+/// Element type of the per-query PQ distance lookup table. `Auto` picks the widest type
+/// whose table fits half the per-core L2; FP16 and UInt8 approximate the FP32 distances.
+enum class PQTableType { Auto, FP32, FP16, UInt8 };
+
+struct PQParameters {
+    /// Dimensions per subspace; must divide the index dimensionality.
+    size_t subspace_width = Unspecify<size_t>();
+    /// Centroids per subspace, at most 256 (one byte per code). Unspecified means 256.
+    size_t num_centroids = Unspecify<size_t>();
+    PQTableType table_type = PQTableType::Auto;
+    /// Path to a codebook pretrained offline (`quantization::pq::Codebooks::save_raw`'s
+    /// format). Empty (default): train from the data passed to the first `add()` call, as
+    /// before.
+    std::string codebook_path;
+    /// Content id (`quantization::pq::Codebooks::codebook_id`) the file at
+    /// `codebook_path` must have; the build fails before the graph build on a mismatch.
+    /// 0 (default): not checked.
+    uint64_t expected_codebook_id = 0;
+};
+
+// Static Vamana over product-quantized codes (StorageKind::PQ). Requires a runtime built
+// with SVS_RUNTIME_ENABLE_PQ; otherwise every entry point returns NOT_IMPLEMENTED.
+struct SVS_RUNTIME_API VamanaIndexPQ : public VamanaIndex {
+    static Status build(
+        VamanaIndex** index,
+        size_t dim,
+        MetricType metric,
+        const PQParameters& pq_params,
+        const VamanaIndex::BuildParams& params = {},
+        const VamanaIndex::SearchParams& default_search_params = {}
+    ) noexcept;
+
+    /// As above, but the PQ compress and the static Vamana build that the first `add()`
+    /// call triggers both run on `pool`. `pool` is borrowed until that `add()` call
+    /// returns and may be destroyed after it; later searches run on a pool the runtime
+    /// owns.
+    static Status build(
+        VamanaIndex** index,
+        size_t dim,
+        MetricType metric,
+        const PQParameters& pq_params,
+        ThreadPoolInterface& pool,
+        const VamanaIndex::BuildParams& params = {},
+        const VamanaIndex::SearchParams& default_search_params = {}
+    ) noexcept;
+
+    // The table type is not part of the saved index, so every load names it.
+    static Status load(
+        VamanaIndex** index, std::istream& in, MetricType metric, PQTableType table_type
+    ) noexcept;
+
+    static Status map_to_memory(
+        VamanaIndex** index,
+        void* data,
+        size_t size,
+        MetricType metric,
+        PQTableType table_type,
+        size_t* read_bytes = nullptr
+    ) noexcept;
+
+    /// Content hash of the codebook `index` was built with (see
+    /// `quantization::pq::Codebooks::codebook_id`), whether trained or loaded from
+    /// `PQParameters::codebook_path`. A caller that shares a per-query PQ lookup table
+    /// across segments (one process, several PQ indexes built from the same codebook
+    /// path) uses this to key the shared table and to catch a segment built from a
+    /// different codebook file before it scores against the wrong table. A loaded index
+    /// (`load()`/`map_to_memory()`) reports the id of the codebook stored in its file,
+    /// the same id as after the `build()` that wrote it.
+    static Status get_codebook_id(VamanaIndex* index, uint64_t* id) noexcept;
+
+    /// Builds the per-query PQ asymmetric-distance lookup table for `index`'s codebook
+    /// against `query` (length `query_dim`, must equal `index`'s dimensionality) into
+    /// `*table` (resized to `num_subspaces * num_centroids`). `expected_codebook_id`
+    /// (0 = skip) is checked against `index`'s own id first (see `get_codebook_id`) and
+    /// the call fails instead of building a table from an unexpected codebook. A caller
+    /// sharing this table across several PQ indexes built from the same `codebook_path`
+    /// (e.g. once per query instead of once per segment) builds it once and reuses the
+    /// result for every index with the same id.
+    static Status build_table(
+        VamanaIndex* index,
+        const float* query,
+        size_t query_dim,
+        uint64_t expected_codebook_id,
+        std::vector<float>* table
     ) noexcept;
 };
 } // SVS_DECLARE_NAMESPACE_VERSION(0)

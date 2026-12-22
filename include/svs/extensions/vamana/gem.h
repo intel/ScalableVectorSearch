@@ -21,6 +21,7 @@
 #include "svs/concepts/vector_set.h"
 #include "svs/core/data/simple.h"
 #include "svs/core/distance/gem.h"
+#include "svs/core/distance/gem_pair_cache.h"
 #include "svs/index/vamana/extensions.h"
 #include "svs/index/vamana/prune.h"
 #include "svs/lib/exception.h"
@@ -40,6 +41,10 @@ namespace svs::index::vamana {
 // bookkeeping rather than IP/cosine's.
 template <> struct PruneStrategy<svs::distance::QEmd> {
     using type = ProgressivePruneStrategy;
+};
+
+template <> struct PruneStrategy<svs::distance::PairCachedQEmd> {
+    using type = prune_strategy_t<svs::distance::QEmd>;
 };
 
 // qCH is also std::less<>; the MVG ablation (--metric qch) builds the graph with QChamfer
@@ -176,6 +181,14 @@ inline DefaultBuildAdaptor<svs::distance::QChamfer> svs_invoke(
     return DefaultBuildAdaptor<svs::distance::QChamfer>{distance};
 }
 
+inline DefaultBuildAdaptor<svs::distance::PairCachedQEmd> svs_invoke(
+    svs::tag_t<build_adaptor>,
+    const auto& /*data*/,
+    const svs::distance::PairCachedQEmd& distance
+) {
+    return DefaultBuildAdaptor<svs::distance::PairCachedQEmd>{distance};
+}
+
 // Routes a node's own insert like GemRoutedInitializer routes a query; no-op if unrouted.
 template <svs::data::ImmutableVectorSetDataset Data, std::integral Idx>
     requires std::unsigned_integral<typename Data::const_value_type::element_type>
@@ -219,6 +232,19 @@ std::span<const Idx> svs_invoke(
         return entry_points;
     }
     return std::span<const Idx>(scratch);
+}
+
+template <svs::data::ImmutableVectorSetDataset Data, std::integral Idx>
+    requires std::unsigned_integral<typename Data::const_value_type::element_type>
+std::span<const Idx> svs_invoke(
+    svs::tag_t<build_entry_points>,
+    const Data& data,
+    const svs::distance::PairCachedQEmd& distance,
+    Idx node_id,
+    std::span<const Idx> entry_points,
+    std::vector<Idx>& scratch
+) {
+    return build_entry_points(data, distance.inner(), node_id, entry_points, scratch);
 }
 
 // Routes a QChamferExactQuery search; no-op to EntryPointInitializer when unrouted.

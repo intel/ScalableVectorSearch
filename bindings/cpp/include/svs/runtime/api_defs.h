@@ -96,6 +96,13 @@ template <typename T> void set_if_specified(T& target, const T& value) {
 
 enum class MetricType { L2, INNER_PRODUCT };
 
+/// Precision a runtime token store keeps its tokens at. Shared by every binding that owns
+/// a token store for MaxSim rerank (`MaxSimReranker`, and `GemIndex` once it adopts this).
+/// `Int8` quantizes each token from fp32 with one scale (`data::ScaledInt8VectorSetData`,
+/// scored with `distance::MaxSimInt8`); `BF16` rounds to bf16
+/// (`distance::MaxSim<BFloat16>`).
+enum class TokenPrecision { BF16, Int8 };
+
 enum class StorageKind {
     FP32,
     FP16,
@@ -111,7 +118,14 @@ enum class StorageKind {
     // secondary (reranking) tier. Trades reranking accuracy for ~50% less memory.
     LeanVecLVQ4PrimaryOnly,
     LeanVecLVQ8PrimaryOnly,
+    // Built and loaded only through `VamanaIndexPQ`: the generic factories carry no PQ
+    // training parameters.
+    PQ,
 };
+
+/// Element precision of a GEM token store (the kept tokens a GemIndex reranks with, or a
+/// GemFlatIndex's primary store): BF16 is the default; INT8 adds one fp32 scale per token.
+enum class GemTokenPrecision { BF16, INT8 };
 
 enum class ErrorCode {
     SUCCESS = 0,

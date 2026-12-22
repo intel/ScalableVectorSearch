@@ -19,6 +19,7 @@
 #include "svs/runtime/gem_index.h"
 
 #include "gem_stream_magic.h"
+#include "gem_token_precision.h"
 #include "svs_runtime_utils.h"
 
 #include <svs/core/data/simple.h>
@@ -26,7 +27,6 @@
 #include <svs/core/data/vector_set_view.h>
 #include <svs/core/distance/gem.h>
 #include <svs/core/distance/gem_router.h>
-#include <svs/core/distance/maxsim.h>
 #include <svs/core/graph/graph.h>
 #include <svs/extensions/vamana/gem.h>
 #include <svs/index/vamana/gem_build.h>
@@ -48,6 +48,8 @@
 #include <optional>
 #include <ostream>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace svs {
@@ -67,12 +69,123 @@ inline size_t dataset_allocated_bytes(const VectorSetData<uint32_t>& dataset) {
 namespace svs {
 namespace runtime {
 
+// On-disk layout: a fixed POD header (not the TOML SaveTable the rest of the library
+// uses), matching GemRouter's own header convention (gem_router.h) rather than pulling
+// lib::SaveTable machinery in for a handful of scalars. Shared (not a member of the
+// templated GemIndexImpl below) because reading it is how a loader picks which
+// precision's GemIndexImpl to instantiate, before any template is chosen.
+namespace gem_index_detail {
+
+struct ConfigHeader {
+    uint64_t magic = detail::kGemIndexStreamMagic;
+    uint64_t version = 0;
+    uint64_t dim = 0;
+    uint64_t num_centroids = 0;
+    uint64_t entry_point = 0;
+    uint64_t default_search_window = 0;
+    uint64_t default_router_nprobe = 0;
+    uint8_t has_router = 0;
+    // 0: no tokens kept; 1: legacy fp16 (loaded into bf16); 2: bf16
+    // (Bf16TokenPrecision::layout); 3: int8 with per-token scale
+    // (Int8TokenPrecision::layout).
+    uint8_t has_tokens = 0;
+};
+
+// Pre-magic layout every stream written before the magic/version header used (every
+// existing Knowhere/Milvus SVS_GEM index, including v4): same fields, no magic/version.
+// `read_header` falls back to this whenever the leading 8 bytes are not
+// `ConfigHeader::magic`.
+struct LegacyConfigHeader {
+    uint64_t dim = 0;
+    uint64_t num_centroids = 0;
+    uint64_t entry_point = 0;
+    uint64_t default_search_window = 0;
+    uint64_t default_router_nprobe = 0;
+    uint8_t has_router = 0;
+    uint8_t has_tokens = 0;
+};
+
+inline constexpr uint64_t kCurrentVersion = 1;
+
+// Consumes the single stream-wide magic `save()` wrote via begin_serialization, then this
+// type's own header; every component after this point is its own metadata-table-plus-
+// payload unit. Streams may be non-seekable (e.g. Knowhere wraps this call with a
+// streambuf that only implements forward reads), so the header is never rewound: the
+// leading magic, once classified, is spliced into the matching struct instead of being
+// re-read from the start.
+inline ConfigHeader read_header(std::istream& in) {
+    svs::lib::detail::Deserializer::build(in);
+
+    uint64_t magic = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    if (!in) {
+        throw StatusException{
+            ErrorCode::RUNTIME_ERROR, "GemIndex::load: stream too short for a header"};
+    }
+
+    ConfigHeader header{};
+    if (magic == detail::kGemFlatIndexStreamMagicV1 ||
+        magic == detail::kGemFlatIndexStreamMagicV2) {
+        // Named specifically because it is the one real stream type this can collide
+        // with; a GemFlatIndex header would otherwise be misread as a legacy GemIndex
+        // header (no magic field) instead of failing.
+        throw StatusException{
+            ErrorCode::INVALID_ARGUMENT,
+            "GemIndex::load: stream is a GemFlatIndex stream, not a GemIndex stream"};
+    }
+    if (magic == detail::kGemIndexStreamMagic) {
+        header.magic = magic;
+        in.read(
+            reinterpret_cast<char*>(&header) + sizeof(magic), sizeof(header) - sizeof(magic)
+        );
+        if (!in) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR, "GemIndex::load: stream too short for a header"};
+        }
+        if (header.version != kCurrentVersion) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                fmt::format(
+                    "GemIndex::load: unsupported GemIndex stream version {} (expected {})",
+                    header.version,
+                    kCurrentVersion
+                )};
+        }
+    } else {
+        // No real GemIndex/GemFlatIndex header ever has `dim` (its leading field, also a
+        // uint64_t) equal to the fixed `kGemIndexStreamMagic` bit pattern, so a mismatch
+        // here means "stream predates the magic field", not corruption; `magic` is that
+        // legacy stream's already-consumed `dim` field.
+        LegacyConfigHeader legacy{};
+        legacy.dim = magic;
+        in.read(
+            reinterpret_cast<char*>(&legacy) + sizeof(magic), sizeof(legacy) - sizeof(magic)
+        );
+        if (!in) {
+            throw StatusException{
+                ErrorCode::RUNTIME_ERROR, "GemIndex::load: stream too short for a header"};
+        }
+        header.dim = legacy.dim;
+        header.num_centroids = legacy.num_centroids;
+        header.entry_point = legacy.entry_point;
+        header.default_search_window = legacy.default_search_window;
+        header.default_router_nprobe = legacy.default_router_nprobe;
+        header.has_router = legacy.has_router;
+        header.has_tokens = legacy.has_tokens;
+    }
+    return header;
+}
+
+} // namespace gem_index_detail
+
 // GEM runtime implementation: a Vamana graph over per-document centroid-id sets, served
 // with QChamferExactQuery (qCH, raw float query against bf16 fine centroids). Unlike
 // VamanaIndexImpl, there is only one Data/Distance instantiation: GEM has no storage-kind
-// dispatch, so this class holds a single `VIndex` directly rather than dispatching through
-// a type-erased orchestrator.
-class GemIndexImpl {
+// dispatch for the graph, so this class holds a single `VIndex` directly rather than
+// dispatching through a type-erased orchestrator. `Precision` (Bf16TokenPrecision or
+// Int8TokenPrecision, see gem_token_precision.h) only selects the kept-tokens store used
+// for native_rerank; the graph itself always runs over quantized centroid ids.
+template <typename Precision> class GemIndexImpl {
   public:
     using IdSets = svs::data::VectorSetData<uint32_t>;
     // Not svs::HugepageAllocator: this process mmaps many files concurrently (many
@@ -81,6 +194,7 @@ class GemIndexImpl {
     using Graph = svs::graphs::SimpleGraph<uint32_t, svs::lib::Allocator<uint32_t>>;
     using Dist = svs::distance::QChamferExactQuery;
     using VIndex = svs::index::vamana::VamanaIndex<Graph, IdSets, Dist>;
+    using TokenStore = typename Precision::TokenStore;
 
     GemIndexImpl(
         size_t dim,
@@ -94,7 +208,7 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        validate_build_inputs(dim, n_docs);
+        validate_build_inputs(dim, n_docs, build_params);
         auto build_start = std::chrono::steady_clock::now();
 
         auto offsets64 = make_offsets64(offsets, n_docs);
@@ -118,9 +232,8 @@ class GemIndexImpl {
         );
     }
 
-    // As above, but from a codebook already trained by GemTrainingData: no k-means runs,
-    // so quantize_timings' sample/train/normalize/coarse fields stay at their zero
-    // default and finish_build's train_s is correctly 0 for this path.
+    // As above, but the codebook is already trained, so train_s is 0. A positive
+    // codebook_refine_epochs is timed into quantize_timings.refine.
     GemIndexImpl(
         size_t dim,
         size_t n_docs,
@@ -134,15 +247,16 @@ class GemIndexImpl {
         : dim_{dim}
         , default_search_{default_search}
         , keep_tokens_{build_params.keep_tokens_for_rerank} {
-        validate_build_inputs(dim, n_docs);
+        validate_build_inputs(dim, n_docs, build_params);
         auto build_start = std::chrono::steady_clock::now();
 
         auto offsets64 = make_offsets64(offsets, n_docs);
         auto token_view = make_token_view(tokens, offsets64, dim);
 
-        // Assign/ground-structure parameters only: num_centroids/seed are training
-        // knobs, meaningless once a codebook is already trained.
+        // Assign/ground-structure parameters, plus refine_epochs: num_centroids/seed are
+        // training knobs, meaningless once a codebook is already trained.
         svs::quantization::gem::CodebookParameters codebook_params{};
+        codebook_params.refine_epochs = build_params.codebook_refine_epochs;
 
         auto [quantized, quantize_timings] = svs::quantization::gem::quantize_timed(
             token_view, codebook, codebook_params, pool
@@ -170,8 +284,7 @@ class GemIndexImpl {
             total += (router_->num_fine() + router_->num_coarse()) * sizeof(uint32_t);
         }
         if (tokens_) {
-            total +=
-                tokens_->tokens().size() * tokens_->dimensions() * sizeof(svs::BFloat16);
+            total += Precision::token_bytes(*tokens_);
         }
         return total;
     }
@@ -226,15 +339,15 @@ class GemIndexImpl {
     void save(std::ostream& out) const {
         svs::lib::begin_serialization(out);
 
-        ConfigHeader header{};
+        gem_index_detail::ConfigHeader header{};
+        header.version = gem_index_detail::kCurrentVersion;
         header.dim = dim_;
         header.num_centroids = num_centroids_;
         header.entry_point = index_->parameters().entry_point;
         header.default_search_window = default_search_.search_window_size;
         header.default_router_nprobe = default_search_.router_nprobe;
         header.has_router = router_ ? 1 : 0;
-        header.has_tokens =
-            keep_tokens_ ? 2 : 0; // 2: bf16 tokens; 1 is the legacy fp16 layout
+        header.has_tokens = keep_tokens_ ? Precision::layout : 0;
         out.write(reinterpret_cast<const char*>(&header), sizeof(header));
 
         const IdSets& ids = index_->view_data();
@@ -250,8 +363,7 @@ class GemIndexImpl {
         }
 
         if (keep_tokens_) {
-            svs::lib::save_to_stream(tokens_->tokens(), out);
-            save_offsets(tokens_->offsets(), out);
+            Precision::save(*tokens_, out);
         }
 
         if (!out) {
@@ -259,77 +371,12 @@ class GemIndexImpl {
         }
     }
 
-    static std::unique_ptr<GemIndexImpl> load(std::istream& in) {
-        // Consumes the single stream-wide magic `save()` wrote via begin_serialization;
-        // every component after this point is its own metadata-table-plus-payload unit.
-        svs::lib::detail::Deserializer::build(in);
-
-        // Streams may be non-seekable (e.g. Knowhere wraps this call with a streambuf
-        // that only implements forward reads), so the header is never rewound: the
-        // leading magic, once classified below, is spliced into the matching struct
-        // instead of being re-read from the start.
-        uint64_t magic = 0;
-        in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-        if (!in) {
-            throw StatusException{
-                ErrorCode::RUNTIME_ERROR, "GemIndex::load: stream too short for a header"};
-        }
-
-        ConfigHeader header{};
-        if (magic == detail::kGemFlatIndexStreamMagic) {
-            // Named specifically because it is the one real stream type this can collide
-            // with; a GemFlatIndex header would otherwise be misread as a legacy GemIndex
-            // header (no magic field) instead of failing.
-            throw StatusException{
-                ErrorCode::INVALID_ARGUMENT,
-                "GemIndex::load: stream is a GemFlatIndex stream, not a GemIndex stream"};
-        }
-        if (magic == detail::kGemIndexStreamMagic) {
-            header.magic = magic;
-            in.read(
-                reinterpret_cast<char*>(&header) + sizeof(magic),
-                sizeof(header) - sizeof(magic)
-            );
-            if (!in) {
-                throw StatusException{
-                    ErrorCode::RUNTIME_ERROR,
-                    "GemIndex::load: stream too short for a header"};
-            }
-            if (header.version != kCurrentVersion) {
-                throw StatusException{
-                    ErrorCode::INVALID_ARGUMENT,
-                    fmt::format(
-                        "GemIndex::load: unsupported GemIndex stream version {} "
-                        "(expected {})",
-                        header.version,
-                        kCurrentVersion
-                    )};
-            }
-        } else {
-            // No real GemIndex/GemFlatIndex header ever has `dim` (its leading field,
-            // also a uint64_t) equal to the fixed `kGemIndexStreamMagic` bit pattern, so
-            // a mismatch here means "stream predates the magic field", not corruption;
-            // `magic` is that legacy stream's already-consumed `dim` field.
-            LegacyConfigHeader legacy{};
-            legacy.dim = magic;
-            in.read(
-                reinterpret_cast<char*>(&legacy) + sizeof(magic),
-                sizeof(legacy) - sizeof(magic)
-            );
-            if (!in) {
-                throw StatusException{
-                    ErrorCode::RUNTIME_ERROR,
-                    "GemIndex::load: stream too short for a header"};
-            }
-            header.dim = legacy.dim;
-            header.num_centroids = legacy.num_centroids;
-            header.entry_point = legacy.entry_point;
-            header.default_search_window = legacy.default_search_window;
-            header.default_router_nprobe = legacy.default_router_nprobe;
-            header.has_router = legacy.has_router;
-            header.has_tokens = legacy.has_tokens;
-        }
-
+    // Loads everything after the header that `gem_index_detail::read_header` already
+    // consumed. A caller picks `Precision` from `header.has_tokens` before calling this
+    // (see `GemIndex::load` in gem_index.cpp), since that choice is what this template
+    // parameter is.
+    static std::unique_ptr<GemIndexImpl>
+    continue_load(const gem_index_detail::ConfigHeader& header, std::istream& in) {
         auto token_ids = svs::lib::load_from_stream<svs::data::SimpleData<uint32_t>>(in);
         auto id_offsets = load_offsets(in);
         IdSets ids(std::move(token_ids), std::move(id_offsets));
@@ -348,25 +395,9 @@ class GemIndexImpl {
             );
         }
 
-        std::optional<svs::data::VectorSetData<svs::BFloat16>> tokens;
-        if (header.has_tokens == 2) {
-            auto token_matrix =
-                svs::lib::load_from_stream<svs::data::SimpleData<svs::BFloat16>>(in);
-            auto token_offsets = load_offsets(in);
-            tokens.emplace(std::move(token_matrix), std::move(token_offsets));
-        } else if (header.has_tokens == 1) {
-            // Legacy fp16 stream: convert once at load so native_rerank always sees bf16.
-            auto fp16_matrix =
-                svs::lib::load_from_stream<svs::data::SimpleData<svs::Float16>>(in);
-            auto token_offsets = load_offsets(in);
-            tokens.emplace(bf16_from_fp16(fp16_matrix), std::move(token_offsets));
-        } else if (header.has_tokens != 0) {
-            throw StatusException{
-                ErrorCode::RUNTIME_ERROR,
-                fmt::format(
-                    "GemIndex::load: unknown has_tokens value {}",
-                    static_cast<unsigned>(header.has_tokens)
-                )};
+        std::optional<TokenStore> tokens;
+        if (header.has_tokens != 0) {
+            tokens.emplace(Precision::load_for_header(header.has_tokens, in));
         }
 
         auto result = std::make_unique<GemIndexImpl>(PrivateLoadTag{});
@@ -395,17 +426,44 @@ class GemIndexImpl {
     }
 
   private:
-    static void validate_build_inputs(size_t dim, size_t n_docs) {
+    static void validate_build_inputs(
+        size_t dim, size_t n_docs, const GemBuildParameters& build_params
+    ) {
         if (dim == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "dim must be non-zero"};
         }
         if (n_docs == 0) {
             throw StatusException{ErrorCode::INVALID_ARGUMENT, "n_docs must be non-zero"};
         }
+        if (build_params.qemd_pair_cache &&
+            (build_params.qemd_pair_cache_gib == 0 ||
+             build_params.qemd_pair_cache_gib > kMaxPairCacheGib)) {
+            throw StatusException{
+                ErrorCode::INVALID_ARGUMENT,
+                "qemd_pair_cache_gib must be in [1, " + std::to_string(kMaxPairCacheGib) +
+                    "], got " + std::to_string(build_params.qemd_pair_cache_gib)};
+        }
+    }
+
+    // Far above any host's memory; it only keeps the GiB-to-bytes shift from overflowing.
+    static constexpr size_t kMaxPairCacheGib = size_t{1} << 20;
+
+    static svs::index::vamana::GemPairCache
+    pair_cache_from(const GemBuildParameters& build_params) {
+        return {build_params.qemd_pair_cache, build_params.qemd_pair_cache_gib << 30};
     }
 
     static std::vector<uint64_t> make_offsets64(const size_t* offsets, size_t n_docs) {
         return std::vector<uint64_t>(offsets, offsets + n_docs + 1);
+    }
+
+    // GemBuildParameters::qemd_skip_s == 0 means the lower-bound skip is off; QEmd's own
+    // ctor takes that as nullopt (see QEmd::lower_bound).
+    static std::optional<float> qemd_skip_s_from(const GemBuildParameters& build_params) {
+        if (build_params.qemd_skip_s == 0.0F) {
+            return std::nullopt;
+        }
+        return build_params.qemd_skip_s;
     }
 
     static svs::data::ConstVectorSetView<float> make_token_view(
@@ -419,7 +477,7 @@ class GemIndexImpl {
         );
     }
 
-    // Shared tail of both constructors: entry point, router, graph, optional fp16
+    // Shared tail of both constructors: entry point, router, graph, optional kept
     // tokens, and assembly, driven only by `quantized`/`quantize_timings` so the two
     // constructors differ only in how those are produced (full train vs. a pretrained
     // codebook).
@@ -441,6 +499,7 @@ class GemIndexImpl {
 
         double train_s =
             quantize_timings.sample + quantize_timings.train + quantize_timings.normalize;
+        double refine_s = quantize_timings.refine;
         double assign_s = quantize_timings.assign;
         double ground_s = quantize_timings.ground_table + quantize_timings.coarse;
         num_centroids_ = quantized.K;
@@ -473,7 +532,8 @@ class GemIndexImpl {
         svs::distance::QEmd build_distance{
             quantized.centroid_table,
             build_params.route_inserts ? router_ : nullptr,
-            start};
+            start,
+            qemd_skip_s_from(build_params)};
 
         size_t prune_to =
             build_params.prune_to != 0
@@ -500,14 +560,92 @@ class GemIndexImpl {
             vamana_params,
             pool,
             entry_point,
+            pair_cache_from(build_params),
             svs::lib::Allocator<uint32_t>()
         );
-        (void)report;
         double graph_s = elapsed_s(graph_start);
+
+#ifdef SVS_GEM_QEMD_COUNT
+        // Item 3 step 1 measurement build only; never compiled into a runtime a build
+        // config doesn't explicitly request. See gem.h's QemdCounters.
+        {
+            const auto& qc = svs::distance::gem_detail::qemd_counters;
+            uint64_t total = qc.total_solves.load();
+            uint64_t search = qc.search_candidates.load();
+            uint64_t prune = total > search ? total - search : 0;
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT total_solves=%lu search_candidates=%lu "
+                "prune_solves=%lu bound_calls=%lu mean_bound_ns=%.1f\n",
+                static_cast<unsigned long>(total),
+                static_cast<unsigned long>(search),
+                static_cast<unsigned long>(prune),
+                static_cast<unsigned long>(qc.bound_calls.load()),
+                qc.bound_calls.load() == 0 ? 0.0
+                                           : static_cast<double>(qc.bound_ns_total.load()) /
+                                                 static_cast<double>(qc.bound_calls.load())
+            );
+            for (size_t i = 0; i < svs::distance::gem_detail::kQemdCountSValues.size();
+                 ++i) {
+                std::fprintf(
+                    stderr,
+                    "SVS_GEM_QEMD_COUNT s=%.2f would_skip=%lu share=%.4f\n",
+                    static_cast<double>(svs::distance::gem_detail::kQemdCountSValues[i]),
+                    static_cast<unsigned long>(qc.skip_at_s[i].load()),
+                    qc.bound_calls.load() == 0
+                        ? 0.0
+                        : static_cast<double>(qc.skip_at_s[i].load()) /
+                              static_cast<double>(qc.bound_calls.load())
+                );
+            }
+            // Prune pairs counted separately from search's share above.
+            uint64_t prune_pairs = qc.prune_candidates.load();
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT prune_pairs=%lu prune_decided=%lu "
+                "prune_decided_share=%.4f prune_bound_mean_ns=%.1f "
+                "prune_solve_mean_ns=%.1f "
+                "prune_nw_decided=%lu prune_nw_decided_share=%.4f prune_nw_mean_ns=%.1f\n",
+                static_cast<unsigned long>(prune_pairs),
+                static_cast<unsigned long>(qc.prune_decided.load()),
+                prune_pairs == 0 ? 0.0
+                                 : static_cast<double>(qc.prune_decided.load()) /
+                                       static_cast<double>(prune_pairs),
+                qc.prune_bound_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_bound_ns_total.load()) /
+                          static_cast<double>(qc.prune_bound_calls.load()),
+                qc.prune_solve_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_solve_ns_total.load()) /
+                          static_cast<double>(qc.prune_solve_calls.load()),
+                static_cast<unsigned long>(qc.prune_nw_decided.load()),
+                prune_pairs == 0 ? 0.0
+                                 : static_cast<double>(qc.prune_nw_decided.load()) /
+                                       static_cast<double>(prune_pairs),
+                qc.prune_nw_calls.load() == 0
+                    ? 0.0
+                    : static_cast<double>(qc.prune_nw_ns_total.load()) /
+                          static_cast<double>(qc.prune_nw_calls.load())
+            );
+            uint64_t lookups = qc.pair_cache_lookups.load();
+            uint64_t hits = qc.pair_cache_hits.load();
+            std::fprintf(
+                stderr,
+                "SVS_GEM_QEMD_COUNT pair_cache_lookups=%lu pair_cache_hits=%lu "
+                "pair_cache_hit_rate=%.4f\n",
+                static_cast<unsigned long>(lookups),
+                static_cast<unsigned long>(hits),
+                lookups == 0 ? 0.0
+                             : static_cast<double>(hits) / static_cast<double>(lookups)
+            );
+            std::fflush(stderr);
+        }
+#endif
 
         auto tokens_start = std::chrono::steady_clock::now();
         if (keep_tokens_) {
-            tokens_ = make_bf16_tokens(tokens, offsets64, dim_, pool);
+            tokens_ = Precision::quantize(tokens, offsets64, dim_, pool);
         }
         double tokens_s = elapsed_s(tokens_start);
 
@@ -529,13 +667,16 @@ class GemIndexImpl {
         std::fprintf(
             stderr,
             "SVS_GEM_BUILD_PHASES n_docs=%zu n_tokens=%zu K=%zu threads=%zu "
-            "train_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f router_s=%.3f "
-            "graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f\n",
+            "train_s=%.3f refine_s=%.3f assign_s=%.3f ground_s=%.3f entry_s=%.3f "
+            "router_s=%.3f graph_s=%.3f tokens_s=%.3f assemble_s=%.3f total_s=%.3f "
+            "qemd_skip_s=%.3f refine_epochs=%zu pair_cache=%d pair_cache_gib=%zu "
+            "pair_cache_hit_rate=%.4f\n",
             n_docs,
             total_tokens,
             num_centroids_,
             pool.size(),
             train_s,
+            refine_s,
             assign_s,
             ground_s,
             entry_s,
@@ -543,7 +684,12 @@ class GemIndexImpl {
             graph_s,
             tokens_s,
             assemble_s,
-            total_s
+            total_s,
+            build_params.qemd_skip_s,
+            build_params.codebook_refine_epochs,
+            build_params.qemd_pair_cache ? 1 : 0,
+            build_params.qemd_pair_cache_gib,
+            report.pair_cache_hit_rate()
         );
         std::fflush(stderr);
     }
@@ -554,8 +700,8 @@ class GemIndexImpl {
         return svs::threads::DefaultThreadPool(1);
     }
 
-    // Tag-dispatched constructor `load()` uses to build an otherwise-empty instance
-    // before filling in every member from the stream.
+    // Tag-dispatched constructor `continue_load()` uses to build an otherwise-empty
+    // instance before filling in every member from the stream.
     struct PrivateLoadTag {};
 
   public:
@@ -564,78 +710,10 @@ class GemIndexImpl {
     explicit GemIndexImpl(PrivateLoadTag) {}
 
   private:
-    // On-disk layout: a fixed POD header (not the TOML SaveTable the rest of the library
-    // uses), matching GemRouter's own header convention (gem_router.h) rather than
-    // pulling lib::SaveTable machinery in for a handful of scalars. `magic`/`version`
-    // are this type's own tag, matching GemFlatIndex's convention: without them, loading
-    // a GemFlatIndex stream here would silently misread its header instead of failing.
-    struct ConfigHeader {
-        uint64_t magic = detail::kGemIndexStreamMagic;
-        uint64_t version = kCurrentVersion;
-        uint64_t dim = 0;
-        uint64_t num_centroids = 0;
-        uint64_t entry_point = 0;
-        uint64_t default_search_window = 0;
-        uint64_t default_router_nprobe = 0;
-        uint8_t has_router = 0;
-        uint8_t has_tokens = 0;
-    };
-
-    // Pre-magic layout every stream written before this change used (every existing
-    // Knowhere/Milvus SVS_GEM index, including v4): same fields, no magic/version.
-    // `load` falls back to this whenever the leading 8 bytes are not `ConfigHeader::magic`.
-    struct LegacyConfigHeader {
-        uint64_t dim = 0;
-        uint64_t num_centroids = 0;
-        uint64_t entry_point = 0;
-        uint64_t default_search_window = 0;
-        uint64_t default_router_nprobe = 0;
-        uint8_t has_router = 0;
-        uint8_t has_tokens = 0;
-    };
-
-    static constexpr uint64_t kCurrentVersion = 1;
-
     static svs::index::vamana::VamanaSearchParameters
     make_vamana_search_parameters(const GemSearchParameters& sp) {
         size_t window = std::max(sp.search_window_size, size_t{1});
         return svs::index::vamana::VamanaSearchParameters{}.buffer_config({window, window});
-    }
-
-    // The flat input buffer is already laid out exactly as the CSR token matrix wants it
-    // (same order, same row width), so this is a per-element cast, not a per-document copy.
-    static svs::data::VectorSetData<svs::BFloat16> make_bf16_tokens(
-        const float* tokens,
-        const std::vector<uint64_t>& offsets64,
-        size_t dim,
-        svs::threads::ThreadPoolHandle& pool
-    ) {
-        size_t total = static_cast<size_t>(offsets64.back());
-        auto matrix = svs::data::SimpleData<svs::BFloat16>(total, dim);
-        svs::BFloat16* dst = matrix.data();
-        svs::threads::parallel_for(
-            pool,
-            svs::threads::StaticPartition{total * dim},
-            [&](const auto& range, uint64_t /*tid*/) {
-                for (size_t i : range) {
-                    dst[i] = svs::BFloat16(tokens[i]);
-                }
-            }
-        );
-        return svs::data::VectorSetData<svs::BFloat16>(std::move(matrix), offsets64);
-    }
-
-    // Legacy load path only: converts a fp16 token matrix saved by has_tokens=1 streams
-    // once, so native_rerank always runs the bf16 kernel regardless of on-disk vintage.
-    static svs::data::SimpleData<svs::BFloat16>
-    bf16_from_fp16(const svs::data::SimpleData<svs::Float16>& fp16) {
-        auto matrix = svs::data::SimpleData<svs::BFloat16>(fp16.size(), fp16.dimensions());
-        svs::BFloat16* dst = matrix.data();
-        const svs::Float16* src = fp16.data();
-        for (size_t i = 0, n = fp16.size() * fp16.dimensions(); i < n; ++i) {
-            dst[i] = svs::BFloat16(static_cast<float>(src[i]));
-        }
-        return matrix;
     }
 
     // Upcasts the bf16 fine centroids this index already holds, rather than keeping a
@@ -656,9 +734,10 @@ class GemIndexImpl {
     // One query's qCH search plus, with a filter, growing the window until `k` filtered
     // matches are found or the whole index has been scanned; with native_rerank, every
     // surviving candidate in the final window is rescored by exact MaxSim over the kept
-    // bf16 tokens (AMX kernel) and re-sorted, matching the design note's "exact MaxSim
-    // over the search buffer". The sign is flipped (-score) to keep this API's "smaller is
-    // closer" contract for every search, routed or reranked.
+    // tokens (`Precision::Distance`, AMX for bf16 and AMX/VNNI for int8) and re-sorted,
+    // matching the design note's "exact MaxSim over the search buffer". The sign is
+    // flipped (-score) to keep this API's "smaller is closer" contract for every search,
+    // routed or reranked.
     void run_one_query(
         const svs::data::ConstVectorSet<float>& query,
         VIndex::scratchspace_type& scratch,
@@ -706,7 +785,7 @@ class GemIndexImpl {
         }
 
         if (sp.native_rerank) {
-            svs::distance::MaxSim<svs::BFloat16> maxsim{};
+            typename Precision::Distance maxsim{};
             maxsim.fix_argument(query);
             for (auto& candidate : picked) {
                 auto doc = tokens_->get_datum(candidate.id);
@@ -738,7 +817,7 @@ class GemIndexImpl {
     bool keep_tokens_ = false;
     std::shared_ptr<const svs::distance::FineCentroids> fine_centroids_;
     std::shared_ptr<const svs::distance::GemRouter> router_;
-    std::optional<svs::data::VectorSetData<svs::BFloat16>> tokens_;
+    std::optional<TokenStore> tokens_;
     std::unique_ptr<VIndex> index_;
 };
 
