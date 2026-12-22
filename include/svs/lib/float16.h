@@ -78,8 +78,29 @@ inline uint16_t float_to_float16_untyped_slow(const float x) {
     return static_cast<uint16_t>(sign);
 }
 
+// Exact for every input, subnormals, infinities and NaN included, so the scalar widening
+// agrees with the hardware one (`_mm512_cvtph_ps`) the SIMD distance kernels use.
+// Reference: F. Giesen, "half_to_float_fast4" (public domain).
+inline float float16_to_float_exact(const uint16_t x) {
+    constexpr uint32_t shifted_exp = 0x7C00U << 13;
+    uint32_t bits = (static_cast<uint32_t>(x) & 0x7FFFU) << 13;
+    const uint32_t exp = shifted_exp & bits;
+    bits += (127U - 15U) << 23;
+    if (exp == shifted_exp) {
+        bits += (128U - 16U) << 23; // infinity or NaN
+    } else if (exp == 0) {
+        // Subnormal: renormalize with one exact float subtraction.
+        bits += 1U << 23;
+        bits = bitcast_float_to_uint32(
+            bitcast_uint32_to_float(bits) - bitcast_uint32_to_float(113U << 23)
+        );
+    }
+    bits |= (static_cast<uint32_t>(x) & 0x8000U) << 16;
+    return bitcast_uint32_to_float(bits);
+}
+
 inline float float16_to_float_untyped(const uint16_t x) {
-    return float16_to_float_untyped_slow(x);
+    return float16_to_float_exact(x);
 }
 inline uint16_t float_to_float16_untyped(const float x) {
     return float_to_float16_untyped_slow(x);

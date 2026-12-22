@@ -116,6 +116,14 @@ template <typename Dist> class CountingDistance {
         return distance::compute(distance_, a, b);
     }
 
+    // Without this forward, wrapping a distance in stats builds silently disables the
+    // greedy-search and prune lower-bound skips.
+    template <typename A, typename B>
+        requires requires(const Dist& d, A a, B b) { d.lower_bound(a, b); }
+    float lower_bound(A a, B b) const {
+        return distance_.lower_bound(a, b);
+    }
+
     // Constrained to Dist's own fix_argument support, so ShouldFix matches Dist exactly.
     template <typename A>
         requires requires(Dist& d, A a) { d.fix_argument(a); }

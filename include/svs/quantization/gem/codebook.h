@@ -141,6 +141,9 @@ struct CodebookParameters {
     /// are left to svs::kmeans::EMeansParameters's scaling-law defaults. Defaults to
     /// EMeansParameters's own default so the two never drift apart.
     size_t emeans_epochs = svs::kmeans::EMeansParameters{}.epochs;
+    /// E-means epochs that warm-start-refine a PretrainedCodebook on the segment's tokens.
+    /// Only the PretrainedCodebook quantize overload reads this; 0 skips refine.
+    size_t refine_epochs = 0;
 };
 
 /// Any contiguous vector-set dataset of float or Float16 tokens: VectorSetData<T> and
@@ -238,6 +241,33 @@ void plain_mean_update(
             }
         }
     );
+}
+
+/// Every token of `tokens` as one row of a non-owning matrix, in document order: refine
+/// fits the segment's exact tokens without copying them (305 GB fp32 at 8.8M documents).
+/// Relies on both TokenVectorStore types keeping one row-major buffer from offset 0;
+/// throws if a store does not.
+template <TokenVectorStore Data>
+svs::data::ConstSimpleDataView<typename Data::element_type>
+flat_token_view(const Data& tokens) {
+    using T = typename Data::element_type;
+    size_t dim = tokens.dimensions();
+    size_t total = tokens.total_tokens();
+    size_t num_passages = tokens.size();
+    const T* base = num_passages == 0 ? nullptr : tokens.get_datum(0).data();
+    for (size_t p = 0, first = 0; p < num_passages; ++p) {
+        auto doc = tokens.get_datum(p);
+        if (doc.cardinality() != 0 && doc.data() != base + first * dim) {
+            throw ANNEXCEPTION(
+                "flat_token_view: document {} does not start at token row {} of one "
+                "contiguous buffer",
+                p,
+                first
+            );
+        }
+        first += doc.cardinality();
+    }
+    return svs::data::ConstSimpleDataView<T>(base, total, dim);
 }
 
 } // namespace detail
@@ -919,6 +949,41 @@ PretrainedCodebook pretrain_codebook(
         trained.num_training_tokens};
 }
 
+/// Refined centroids and the e-means objective reached on the segment's own tokens.
+struct RefinedCodebook {
+    svs::data::SimpleData<float> centroids;
+    double objective = 0.0;
+};
+
+/// Refine always runs e-means, ignoring parameters.kmeans_algorithm: only
+/// svs::kmeans::emeans_train accepts seeded centroids. E-means reads `tokens` in place and
+/// widens Float16 rows to fp32 as it gathers them, so fp16 and fp32 inputs holding the same
+/// values give the same centroids.
+template <TokenVectorStore Data, threads::ThreadPool Pool>
+RefinedCodebook refine_codebook(
+    const Data& tokens,
+    const PretrainedCodebook& codebook,
+    const CodebookParameters& parameters,
+    Pool& threadpool
+) {
+    if (parameters.refine_epochs == 0) {
+        throw ANNEXCEPTION("refine_codebook: refine_epochs must be positive, got 0");
+    }
+    auto flat = detail::flat_token_view(tokens);
+
+    svs::kmeans::EMeansParameters emeans_params;
+    emeans_params.epochs = parameters.refine_epochs;
+    emeans_params.assignment_chunk = parameters.minibatch_size;
+    // seed+2 keeps refine off the fine (seed+0) and coarse (seed+1) RNG streams.
+    std::mt19937 rng(parameters.seed + 2);
+    svs::lib::Timer scratch_timer;
+    auto result = svs::kmeans::emeans_train(
+        emeans_params, flat, codebook.centroids, rng, threadpool, scratch_timer
+    );
+    svs::kmeans::normalize_centroids(result.centroids, threadpool, scratch_timer);
+    return RefinedCodebook{std::move(result.centroids), result.objective};
+}
+
 /// build_ground_structures's output: the bf16 FineCentroids and pairwise CentroidTable
 /// GEM's distances need, built from the same trained centroids.
 struct GroundStructures {
@@ -973,8 +1038,8 @@ struct Quantized {
     size_t num_training_tokens = 0;
 };
 
-/// Assigns tokens against an already-trained codebook and builds the ground structures:
-/// no k-means runs here, so this is the pipeline a build from a PretrainedCodebook uses.
+/// Runs k-means only when refine_epochs > 0. Keeps the pretrained coarse routing: a few
+/// refine epochs barely move centroids, so recomputing coarse clusters is not worth it.
 template <TokenVectorStore Data, threads::ThreadPool Pool>
 Quantized quantize(
     const Data& tokens,
@@ -982,19 +1047,29 @@ Quantized quantize(
     const CodebookParameters& parameters,
     Pool& threadpool
 ) {
-    size_t K = codebook.centroids.size();
-    auto ids = assign_tokens(tokens, codebook.centroids, parameters, threadpool);
-    auto ground = build_ground_structures(codebook.centroids, parameters, threadpool);
+    double objective = codebook.objective;
+    svs::data::SimpleData<float> refined;
+    const svs::data::SimpleData<float>* centroids = &codebook.centroids;
+    if (parameters.refine_epochs > 0) {
+        auto result = refine_codebook(tokens, codebook, parameters, threadpool);
+        objective = result.objective;
+        refined = std::move(result.centroids);
+        centroids = &refined;
+    }
+
+    size_t K = centroids->size();
+    auto ids = assign_tokens(tokens, *centroids, parameters, threadpool);
+    auto ground = build_ground_structures(*centroids, parameters, threadpool);
 
     return Quantized{
-        codebook.centroids,
+        *centroids,
         std::move(ground.fine_centroids),
         std::move(ground.centroid_table),
         std::move(ids),
         codebook.coarse_of_fine,
         codebook.num_coarse,
         K,
-        codebook.objective,
+        objective,
         codebook.num_sampled_passages,
         codebook.num_training_tokens};
 }

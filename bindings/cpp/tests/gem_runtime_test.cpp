@@ -19,13 +19,18 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-// Only used to hand-build a pre-bf16 (has_tokens=1) stream for the legacy-load regression
-// test below; GemIndex's own save/load path never names these core types directly.
+// Used to hand-build golden streams and an independent int8 reference; GemIndex's own
+// save/load path never names these core types directly.
+#include <svs/core/data/int8_scaled_vector_set.h>
 #include <svs/core/data/simple.h>
+#include <svs/core/data/vector_set_view.h>
+#include <svs/core/distance/maxsim_int8.h>
+#include <svs/lib/bfloat16.h>
 #include <svs/lib/float16.h>
 #include <svs/lib/saveload.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,8 +40,10 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -147,12 +154,16 @@ RefResult reference_topk(
     return result;
 }
 
-GemBuildParameters small_build_params(bool keep_tokens = false) {
+GemBuildParameters small_build_params(
+    bool keep_tokens = false,
+    svs::runtime::GemTokenPrecision token_precision = svs::runtime::GemTokenPrecision::BF16
+) {
     GemBuildParameters params{};
     params.num_centroids = kNumCentroids;
     params.graph_max_degree = 16;
     params.construction_window_size = 32;
     params.keep_tokens_for_rerank = keep_tokens;
+    params.token_precision = token_precision;
     params.num_threads = 1;
     return params;
 }
@@ -231,6 +242,78 @@ CATCH_TEST_CASE("GemIndex build and search returns sane ids", "[runtime][gem]") 
     }
 
     GemIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex build honors qemd_skip_s, rejecting a negative value", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1234);
+
+    // qemd_skip_s is build-time only (AR 4): a positive value still builds and searches
+    // normally for both the greedy-search and robust-prune skips it gates.
+    auto params = small_build_params();
+    params.qemd_skip_s = 0.1F;
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index != nullptr);
+
+    auto queries = make_corpus(5, 0x5678);
+    constexpr size_t k = 10;
+    std::vector<float> distances(5 * k);
+    std::vector<size_t> labels(5 * k);
+    status = index->search(
+        5, queries.tokens.data(), queries.offsets.data(), k, distances.data(), labels.data()
+    );
+    CATCH_REQUIRE(status.ok());
+    GemIndex::destroy(index);
+
+    // QEmd's own ctor rejects a negative skip (see gem.h); GemIndex::build must surface
+    // that as an error status rather than letting it escape the noexcept API boundary.
+    auto bad_params = small_build_params();
+    bad_params.qemd_skip_s = -0.1F;
+    GemIndex* bad_index = nullptr;
+    status = GemIndex::build(
+        &bad_index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), bad_params
+    );
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(bad_index == nullptr);
+}
+
+CATCH_TEST_CASE("GemIndex reports the build's qEMD request account", "[runtime][gem]") {
+    auto corpus = make_corpus(kNumDocs, 0x1234);
+    auto params = small_build_params();
+    params.qemd_skip_s = 0.1F;
+    params.qemd_pair_cache = true;
+    params.qemd_pair_cache_gib = 1;
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto account = index->qemd_account();
+    for (const auto* phase : {&account.search, &account.prune, &account.other}) {
+        CATCH_REQUIRE(phase->identity_holds);
+        CATCH_REQUIRE(
+            phase->requests == phase->skipped_bound + phase->cache_hits + phase->solved
+        );
+    }
+    CATCH_REQUIRE(account.search.requests > 0);
+    CATCH_REQUIRE(account.prune.requests > 0);
+
+    std::stringstream stream;
+    CATCH_REQUIRE(index->save(stream).ok());
+    GemIndex::destroy(index);
+    GemIndex* loaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&loaded, stream).ok());
+    auto loaded_account = loaded->qemd_account();
+    CATCH_REQUIRE(loaded_account.search.requests == 0);
+    CATCH_REQUIRE(loaded_account.prune.requests == 0);
+    CATCH_REQUIRE(loaded_account.other.requests == 0);
+    GemIndex::destroy(loaded);
 }
 
 CATCH_TEST_CASE("GemIndex search respects an IDFilter", "[runtime][gem]") {
@@ -564,6 +647,306 @@ CATCH_TEST_CASE(
     GemIndex::destroy(reloaded);
 }
 
+CATCH_TEST_CASE("GemIndex native_rerank works with int8 tokens", "[runtime][gem]") {
+    auto corpus = make_corpus(kNumDocs, 0x1a1a);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8)
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index->get_memory_usage() > 0);
+
+    auto queries = make_corpus(1, 0x1b1b);
+    constexpr size_t k = 5;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    status = index->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &search_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(labels[0] < kNumDocs);
+
+    GemIndex::destroy(index);
+}
+
+namespace {
+
+// One document's tokens quantized with the core quantizer, kept independent of the
+// runtime's token store so a dispatch to the wrong precision cannot match it.
+struct Int8Doc {
+    std::vector<int8_t> values;
+    std::vector<float> scales;
+};
+
+Int8Doc quantize_doc_int8(const float* doc, size_t d_card, size_t dim) {
+    Int8Doc out{std::vector<int8_t>(d_card * dim), std::vector<float>(d_card)};
+    for (size_t j = 0; j < d_card; ++j) {
+        out.scales[j] = svs::quantization::quantize_token_int8(
+            std::span<const float>(doc + j * dim, dim),
+            std::span<int8_t>(out.values.data() + j * dim, dim)
+        );
+    }
+    return out;
+}
+
+// `-MaxSimInt8Reference` over the int8-quantized query and document.
+float reference_int8_distance(
+    const float* query, size_t q_card, const float* doc, size_t d_card, size_t dim
+) {
+    auto q = svs::data::ConstVectorSet<float>(
+        std::span<const float>(query, q_card * dim), q_card, dim
+    );
+    auto quantized = quantize_doc_int8(doc, d_card, dim);
+    auto d = svs::data::ConstScaledInt8VectorSet<>(
+        svs::data::ConstVectorSet<int8_t>(
+            std::span<const int8_t>(quantized.values), d_card, dim
+        ),
+        std::span<const float>(quantized.scales)
+    );
+    svs::distance::MaxSimInt8Reference maxsim{};
+    maxsim.fix_argument(q);
+    return -maxsim.compute(q, d);
+}
+
+// Rigorous bound on |fp32 MaxSim - int8 MaxSim|: each component is off by at most half
+// its token's scale, so a dot product is off by at most this, and a max by the worst one.
+float int8_error_bound(
+    const float* query, size_t q_card, const float* doc, size_t d_card, size_t dim
+) {
+    auto max_abs = [dim](const float* t) {
+        float m = 0.0F;
+        for (size_t k = 0; k < dim; ++k) {
+            m = std::max(m, std::abs(t[k]));
+        }
+        return m;
+    };
+    auto l1 = [dim](const float* t) {
+        double sum = 0.0;
+        for (size_t k = 0; k < dim; ++k) {
+            sum += std::abs(t[k]);
+        }
+        return sum;
+    };
+    double total = 0.0;
+    for (size_t i = 0; i < q_card; ++i) {
+        const float* q = query + i * dim;
+        double eq = max_abs(q) / 127.0 / 2.0;
+        double worst = 0.0;
+        for (size_t j = 0; j < d_card; ++j) {
+            const float* d = doc + j * dim;
+            double ed = max_abs(d) / 127.0 / 2.0;
+            double err = eq * l1(d) + ed * l1(q) + static_cast<double>(dim) * eq * ed;
+            worst = std::max(worst, err);
+        }
+        total += worst;
+    }
+    // Plus float rounding of the scores themselves.
+    return static_cast<float>(total * 1.0001 + 1e-4);
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "GemIndex native_rerank with int8 tokens scores exactly as the int8 reference",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1c1c);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8)
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto queries = make_corpus(1, 0x1d1d);
+    size_t q_card = queries.offsets[1] - queries.offsets[0];
+    // k == kNumDocs with the default search window makes the candidate set exhaustive.
+    constexpr size_t k = kNumDocs;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    status = index->search(
+        1,
+        queries.tokens.data(),
+        queries.offsets.data(),
+        k,
+        distances.data(),
+        labels.data(),
+        &search_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    // Exact equality: MaxSimInt8 sums the same exact int32 dot products, scaled the same
+    // way, in the same order as MaxSimInt8Reference. bf16 or fp32 scores would not match.
+    std::vector<float> int8_reference_all;
+    for (size_t doc = 0; doc < kNumDocs; ++doc) {
+        size_t begin = corpus.offsets[doc];
+        size_t d_card = corpus.offsets[doc + 1] - begin;
+        int8_reference_all.push_back(reference_int8_distance(
+            queries.tokens.data(), q_card, corpus.tokens.data() + begin * kDim, d_card, kDim
+        ));
+    }
+    std::vector<float> sorted_reference = int8_reference_all;
+    std::sort(sorted_reference.begin(), sorted_reference.end());
+
+    std::set<size_t> seen;
+    for (size_t i = 0; i < k; ++i) {
+        size_t label = labels[i];
+        CATCH_REQUIRE(label < kNumDocs);
+        CATCH_REQUIRE(seen.insert(label).second);
+        CATCH_REQUIRE(distances[i] == int8_reference_all[label]);
+        // The full order, not just the top: int8 scores are deterministic.
+        CATCH_REQUIRE(distances[i] == sorted_reference[i]);
+
+        size_t begin = corpus.offsets[label];
+        size_t d_card = corpus.offsets[label + 1] - begin;
+        const float* doc = corpus.tokens.data() + begin * kDim;
+        float fp32 =
+            reference_maxsim_distance(queries.tokens.data(), q_card, doc, d_card, kDim);
+        CATCH_REQUIRE(
+            std::abs(distances[i] - fp32) <=
+            int8_error_bound(queries.tokens.data(), q_card, doc, d_card, kDim)
+        );
+    }
+
+    GemIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex with int8 tokens uses less memory than with bf16 tokens", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x2b2b);
+    auto build = [&](svs::runtime::GemTokenPrecision precision) {
+        GemIndex* index = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &index,
+                          kDim,
+                          kNumDocs,
+                          corpus.tokens.data(),
+                          corpus.offsets.data(),
+                          small_build_params(/*keep_tokens=*/true, precision)
+        )
+                          .ok());
+        size_t bytes = index->get_memory_usage();
+        GemIndex::destroy(index);
+        return bytes;
+    };
+    size_t bf16 = build(svs::runtime::GemTokenPrecision::BF16);
+    size_t int8 = build(svs::runtime::GemTokenPrecision::INT8);
+    // Per token: dim int8 values plus one float scale, against dim bf16 values.
+    size_t total_tokens = corpus.offsets.back();
+    CATCH_REQUIRE(int8 < bf16);
+    CATCH_REQUIRE(bf16 - int8 == total_tokens * (kDim - sizeof(float)));
+}
+
+CATCH_TEST_CASE(
+    "GemIndex build rejects an out-of-range GemTokenPrecision, naming it", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x2d2d);
+    auto params = small_build_params(/*keep_tokens=*/true);
+    params.token_precision = static_cast<svs::runtime::GemTokenPrecision>(7);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+    );
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(index == nullptr);
+    CATCH_REQUIRE(
+        std::string(status.message()).find("unknown GemTokenPrecision value 7") !=
+        std::string::npos
+    );
+}
+
+CATCH_TEST_CASE(
+    "GemIndex native_rerank save/load round trip with int8 tokens gives identical results",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x1e1e);
+
+    GemIndex* index = nullptr;
+    Status status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        small_build_params(/*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8)
+    );
+    CATCH_REQUIRE(status.ok());
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+
+    GemIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&reloaded, buffer).ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+
+    auto queries = make_corpus(3, 0x1f1f);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data(),
+                          &search_params
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data(),
+                          &search_params
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemIndex::destroy(index);
+    GemIndex::destroy(reloaded);
+}
+
 namespace {
 
 // The CSR offsets format `GemIndex::save` writes for both the id-set and the kept-token
@@ -690,18 +1073,155 @@ CATCH_TEST_CASE(
     GemIndex::destroy(reloaded);
 }
 
+CATCH_TEST_CASE(
+    "GemIndex bf16 stream keeps the layout from before GemTokenPrecision", "[runtime][gem]"
+) {
+    // Golden tail written by hand in the old layout. Two builds' graph bytes differ (row
+    // padding is uninitialized), so only the flag and the tail are compared byte for byte.
+    auto corpus = make_corpus(kNumDocs, 0x2a2a);
+    auto probe = locate_has_tokens_byte(corpus, kNumDocs, kDim);
+
+    size_t total_tokens = corpus.tokens.size() / kDim;
+    auto bf16_matrix = svs::data::SimpleData<svs::BFloat16>(total_tokens, kDim);
+    for (size_t i = 0; i < total_tokens * kDim; ++i) {
+        bf16_matrix.data()[i] = svs::BFloat16(corpus.tokens[i]);
+    }
+    // save_to_stream pads its metadata by absolute stream position, so the tail is
+    // written after the prefix, not into an empty stream.
+    std::string golden = probe.without_tokens_stream;
+    golden[probe.offset] = static_cast<char>(2);
+    std::ostringstream golden_stream_out(golden, std::ios::ate);
+    svs::lib::save_to_stream(bf16_matrix, golden_stream_out);
+    write_legacy_offsets(
+        std::vector<uint64_t>(corpus.offsets.begin(), corpus.offsets.end()),
+        golden_stream_out
+    );
+    golden = golden_stream_out.str();
+    std::string tail = golden.substr(probe.without_tokens_stream.size());
+
+    GemIndex* index = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index,
+                      kDim,
+                      kNumDocs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params(/*keep_tokens=*/true)
+    )
+                      .ok());
+    std::stringstream saved;
+    CATCH_REQUIRE(index->save(saved).ok());
+    std::string actual = saved.str();
+
+    // The token tail is exactly what the old writer appended after a has_tokens=0 stream.
+    CATCH_REQUIRE(actual.size() == probe.without_tokens_stream.size() + tail.size());
+    CATCH_REQUIRE(actual[probe.offset] == static_cast<char>(2));
+    CATCH_REQUIRE(actual.compare(actual.size() - tail.size(), tail.size(), tail) == 0);
+
+    // A blob assembled by hand in the old layout loads; with an exhaustive candidate set it
+    // reranks to the same scores as the index above, whose graph differs.
+    std::stringstream golden_stream(golden);
+    GemIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemIndex::load(&reloaded, golden_stream).ok());
+    auto queries = make_corpus(2, 0x2b2b);
+    constexpr size_t k = kNumDocs;
+    std::vector<float> distances_a(2 * k);
+    std::vector<size_t> labels_a(2 * k);
+    std::vector<float> distances_b(2 * k);
+    std::vector<size_t> labels_b(2 * k);
+    GemSearchParameters search_params{};
+    search_params.native_rerank = true;
+    CATCH_REQUIRE(index
+                      ->search(
+                          2,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data(),
+                          &search_params
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          2,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data(),
+                          &search_params
+                      )
+                      .ok());
+    CATCH_REQUIRE(distances_a == distances_b);
+
+    GemIndex::destroy(index);
+    GemIndex::destroy(reloaded);
+}
+
 CATCH_TEST_CASE("GemIndex load rejects an unknown has_tokens value", "[runtime][gem]") {
     auto corpus = make_corpus(kNumDocs, 0x1234);
     auto probe = locate_has_tokens_byte(corpus, kNumDocs, kDim);
 
-    std::string corrupted_bytes = std::move(probe.without_tokens_stream);
-    corrupted_bytes[probe.offset] = static_cast<char>(5); // not 0, 1 or 2
+    for (int bad : {4, 5, 255}) { // not 0-3
+        std::string corrupted_bytes = probe.without_tokens_stream;
+        corrupted_bytes[probe.offset] = static_cast<char>(bad);
 
-    std::stringstream corrupted(corrupted_bytes);
+        std::stringstream corrupted(corrupted_bytes);
+        GemIndex* reloaded = nullptr;
+        Status status = GemIndex::load(&reloaded, corrupted);
+        CATCH_REQUIRE_FALSE(status.ok());
+        CATCH_REQUIRE(reloaded == nullptr);
+        CATCH_REQUIRE(
+            std::string(status.message())
+                .find("unknown has_tokens value " + std::to_string(bad)) !=
+            std::string::npos
+        );
+    }
+}
+
+CATCH_TEST_CASE(
+    "GemIndex load rejects an int8 stream with a corrupt scale count", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0x3c3c);
+    GemIndex* index = nullptr;
+    CATCH_REQUIRE(GemIndex::build(
+                      &index,
+                      kDim,
+                      kNumDocs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      small_build_params(
+                          /*keep_tokens=*/true, svs::runtime::GemTokenPrecision::INT8
+                      )
+    )
+                      .ok());
+    std::stringstream saved;
+    CATCH_REQUIRE(index->save(saved).ok());
+    GemIndex::destroy(index);
+
+    // The int8 tail ends with {uint64_t num_scales, num_scales floats}.
+    std::string bytes = saved.str();
+    uint64_t total_tokens = corpus.offsets.back();
+    size_t count_at = bytes.size() - total_tokens * sizeof(float) - sizeof(uint64_t);
+    uint64_t stored = 0;
+    std::memcpy(&stored, bytes.data() + count_at, sizeof(stored));
+    CATCH_REQUIRE(stored == total_tokens);
+    uint64_t huge = uint64_t{1} << 60;
+    std::memcpy(bytes.data() + count_at, &huge, sizeof(huge));
+
+    std::stringstream corrupted(bytes);
     GemIndex* reloaded = nullptr;
     Status status = GemIndex::load(&reloaded, corrupted);
     CATCH_REQUIRE_FALSE(status.ok());
     CATCH_REQUIRE(reloaded == nullptr);
+    CATCH_REQUIRE(
+        std::string(status.message())
+            .find(
+                "stream has " + std::to_string(huge) + " scales for " +
+                std::to_string(total_tokens) + " tokens"
+            ) != std::string::npos
+    );
 }
 
 namespace {
@@ -980,6 +1500,123 @@ CATCH_TEST_CASE("GemIndex build runs on the injected pool", "[runtime][gem]") {
     GemIndex::destroy(index);
 }
 
+// Records every pair-cache call GemIndex::build makes, in order.
+struct RecordingObserver : svs::runtime::GemBuildObserver {
+    std::vector<std::string> calls;
+    svs::runtime::GemPairCacheStatistics sized;
+    svs::runtime::GemPairCacheStatistics finished;
+    std::vector<svs::runtime::GemPairCacheReading> readings;
+
+    void pair_cache_sized(const svs::runtime::GemPairCacheStatistics& s) noexcept override {
+        calls.emplace_back("sized");
+        sized = s;
+    }
+    void pair_cache_reading(const svs::runtime::GemPairCacheReading& r) noexcept override {
+        calls.emplace_back("reading");
+        readings.push_back(r);
+    }
+    void pair_cache_finished(const svs::runtime::GemPairCacheStatistics& s
+    ) noexcept override {
+        calls.emplace_back("finished");
+        finished = s;
+    }
+};
+
+CATCH_TEST_CASE(
+    "GemIndex build reports pair-cache statistics to its observer", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kNumDocs, 0xcace);
+
+    CATCH_SECTION("With the cache on: sized, six readings, then finished") {
+        RecordingObserver observer;
+        auto params = small_build_params();
+        params.qemd_pair_cache = true;
+        params.qemd_pair_cache_gib = 1;
+        params.observer = &observer;
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        );
+        CATCH_REQUIRE(status.ok());
+        GemIndex::destroy(index);
+
+        CATCH_REQUIRE(observer.calls.size() == 8);
+        CATCH_REQUIRE(observer.calls.front() == "sized");
+        CATCH_REQUIRE(observer.calls.back() == "finished");
+        CATCH_REQUIRE(observer.sized.budget_bytes == size_t{1} << 30);
+        CATCH_REQUIRE(observer.sized.slots_per_doc == 1000.0);
+        CATCH_REQUIRE(observer.sized.lookups == 0);
+        CATCH_REQUIRE(
+            observer.sized.predicted_hit_rate ==
+            svs::runtime::gem_pair_cache_predicted_hit_rate(1000.0, kNumDocs)
+        );
+        CATCH_REQUIRE(observer.readings.size() == 6);
+        CATCH_REQUIRE(observer.readings[2].target_fraction == 0.05);
+        CATCH_REQUIRE(observer.readings.back().lookups <= observer.finished.lookups);
+        CATCH_REQUIRE(observer.finished.lookups > 0);
+        CATCH_REQUIRE(observer.finished.hits <= observer.finished.lookups);
+        CATCH_REQUIRE(observer.finished.slots == observer.sized.slots);
+    }
+
+    CATCH_SECTION(
+        "A fractional budget is used as given; 0, NaN and under one bucket are rejected"
+    ) {
+        RecordingObserver observer;
+        auto params = small_build_params();
+        params.qemd_pair_cache = true;
+        params.qemd_pair_cache_gib = 1.0 / 1024; // 1 MiB: under 1,000 slots per document
+        params.observer = &observer;
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        );
+        CATCH_REQUIRE(status.ok());
+        GemIndex::destroy(index);
+        CATCH_REQUIRE(observer.sized.budget_bytes == size_t{1} << 20);
+        CATCH_REQUIRE(observer.sized.slots_per_doc < 1000.0);
+
+        for (double gib : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(), 1e-9}) {
+            params.qemd_pair_cache_gib = gib;
+            index = nullptr;
+            status = GemIndex::build(
+                &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+            );
+            CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+            CATCH_REQUIRE(index == nullptr);
+        }
+    }
+
+    CATCH_SECTION("With the cache off: no call") {
+        RecordingObserver observer;
+        auto params = small_build_params();
+        params.qemd_pair_cache = false;
+        params.observer = &observer;
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), params
+        );
+        CATCH_REQUIRE(status.ok());
+        GemIndex::destroy(index);
+        CATCH_REQUIRE(observer.calls.empty());
+    }
+}
+
+CATCH_TEST_CASE(
+    "gem_pair_cache_gib_for_hit_rate inverts the prediction", "[runtime][gem]"
+) {
+    // 1M documents at 8 GiB: about 358 slots per document.
+    constexpr size_t n = 1000000;
+    double gib = svs::runtime::gem_pair_cache_gib_for_hit_rate(0.6, n);
+    CATCH_REQUIRE(gib > 1.0);
+    CATCH_REQUIRE(gib < 8.0);
+    double slots = gib * double(size_t{1} << 30) / 24.0 / double(n);
+    CATCH_REQUIRE(
+        std::abs(svs::runtime::gem_pair_cache_predicted_hit_rate(slots, n) - 0.6) < 1e-9
+    );
+    // Past the most the cache holds per document (1,000 slots) no budget reaches it.
+    CATCH_REQUIRE(std::isinf(svs::runtime::gem_pair_cache_gib_for_hit_rate(0.69, n)));
+}
+
 CATCH_TEST_CASE(
     "GemIndex build fails cleanly when the injected pool throws", "[runtime][gem]"
 ) {
@@ -1073,6 +1710,44 @@ CATCH_TEST_CASE(
 
     GemIndex::destroy(from_training);
     GemIndex::destroy(from_internal);
+    GemTrainingData::destroy(training);
+}
+
+CATCH_TEST_CASE(
+    "GemIndex build from GemTrainingData with codebook_refine_epochs set still builds",
+    "[runtime][gem]"
+) {
+    // Smoke check only: refine numerics are tested in the core codebook unit tests.
+    auto corpus = make_corpus(kNumDocs, 0xbeef);
+
+    GemTrainingData* training = nullptr;
+    GemTrainingParameters train_params{};
+    train_params.num_centroids = kNumCentroids;
+    train_params.num_threads = 1;
+    Status status = GemTrainingData::build(
+        &training, kDim, kNumDocs, corpus.tokens.data(), corpus.offsets.data(), train_params
+    );
+    CATCH_REQUIRE(status.ok());
+
+    auto build_params = small_build_params();
+    CATCH_REQUIRE(build_params.codebook_refine_epochs == 0);
+    build_params.codebook_refine_epochs = 2;
+
+    GemIndex* index = nullptr;
+    status = GemIndex::build(
+        &index,
+        kDim,
+        kNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        training,
+        build_params
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index->size() == kNumDocs);
+    CATCH_REQUIRE(index->num_centroids() == kNumCentroids);
+
+    GemIndex::destroy(index);
     GemTrainingData::destroy(training);
 }
 
@@ -1420,6 +2095,278 @@ CATCH_TEST_CASE(
 }
 
 CATCH_TEST_CASE(
+    "GemFlatIndex with int8 tokens save/load round trip gives identical results",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x7778);
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index,
+        kDim,
+        kFlatNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        svs::runtime::GemTokenPrecision::INT8
+    );
+    CATCH_REQUIRE(status.ok());
+    CATCH_REQUIRE(index->get_memory_usage() > 0);
+
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+
+    GemFlatIndex* reloaded = nullptr;
+    CATCH_REQUIRE(GemFlatIndex::load(&reloaded, buffer).ok());
+    CATCH_REQUIRE(reloaded != nullptr);
+    CATCH_REQUIRE(reloaded->size() == index->size());
+    CATCH_REQUIRE(reloaded->dimensions() == index->dimensions());
+
+    auto queries = make_corpus(3, 0x8889);
+    constexpr size_t k = 5;
+    std::vector<float> distances_a(3 * k);
+    std::vector<size_t> labels_a(3 * k);
+    std::vector<float> distances_b(3 * k);
+    std::vector<size_t> labels_b(3 * k);
+    CATCH_REQUIRE(index
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_a.data(),
+                          labels_a.data()
+                      )
+                      .ok());
+    CATCH_REQUIRE(reloaded
+                      ->search(
+                          3,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances_b.data(),
+                          labels_b.data()
+                      )
+                      .ok());
+
+    CATCH_REQUIRE(labels_a == labels_b);
+    for (size_t i = 0; i < labels_a.size(); ++i) {
+        CATCH_REQUIRE(distances_a[i] == distances_b[i]);
+    }
+
+    GemFlatIndex::destroy(index);
+    GemFlatIndex::destroy(reloaded);
+}
+
+namespace {
+
+// Literal copies of src/gem_stream_magic.h, so a changed constant fails these tests.
+constexpr uint64_t kFlatMagicV1 = 0x47454d464c415401ULL;
+constexpr uint64_t kFlatMagicV2 = 0x47454d464c415402ULL;
+
+// The v1 GemFlatIndex layout every binary before GemTokenPrecision wrote and reads: the
+// stream-wide magic, `{magic v1, dim}`, the fp32 token matrix, then its CSR offsets.
+std::string build_flat_v1_stream(const TokenCorpus& corpus, size_t dim) {
+    size_t total_tokens = corpus.tokens.size() / dim;
+    auto matrix = svs::data::SimpleData<float>(total_tokens, dim);
+    std::copy(corpus.tokens.begin(), corpus.tokens.end(), matrix.data());
+
+    std::ostringstream out;
+    svs::lib::begin_serialization(out);
+    uint64_t dim64 = dim;
+    out.write(reinterpret_cast<const char*>(&kFlatMagicV1), sizeof(kFlatMagicV1));
+    out.write(reinterpret_cast<const char*>(&dim64), sizeof(dim64));
+    svs::lib::save_to_stream(matrix, out);
+    write_legacy_offsets(
+        std::vector<uint64_t>(corpus.offsets.begin(), corpus.offsets.end()), out
+    );
+    return out.str();
+}
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "GemFlatIndex fp32 build still writes the v1 stream layout", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x4d4d);
+    GemFlatIndex* index = nullptr;
+    CATCH_REQUIRE(
+        GemFlatIndex::build(
+            &index, kDim, kFlatNumDocs, corpus.tokens.data(), corpus.offsets.data()
+        )
+            .ok()
+    );
+    std::stringstream saved;
+    CATCH_REQUIRE(index->save(saved).ok());
+    std::string actual = saved.str();
+    std::string golden = build_flat_v1_stream(corpus, kDim);
+    CATCH_REQUIRE(actual.size() == golden.size());
+    auto mismatch = std::mismatch(actual.begin(), actual.end(), golden.begin());
+    CATCH_REQUIRE(static_cast<size_t>(mismatch.first - actual.begin()) == actual.size());
+    GemFlatIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex loads a hand-built v1 stream as exact fp32", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x4e4e);
+    std::stringstream v1(build_flat_v1_stream(corpus, kDim));
+    GemFlatIndex* index = nullptr;
+    CATCH_REQUIRE(GemFlatIndex::load(&index, v1).ok());
+    CATCH_REQUIRE(index->size() == kFlatNumDocs);
+    CATCH_REQUIRE(index->dimensions() == kDim);
+
+    auto queries = make_corpus(1, 0x4f4f);
+    size_t q_card = queries.offsets[1] - queries.offsets[0];
+    constexpr size_t k = kFlatNumDocs;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    CATCH_REQUIRE(index
+                      ->search(
+                          1,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances.data(),
+                          labels.data()
+                      )
+                      .ok());
+    // fp32 storage: only summation order separates it from the reference.
+    for (size_t i = 0; i < k; ++i) {
+        size_t begin = corpus.offsets[labels[i]];
+        size_t d_card = corpus.offsets[labels[i] + 1] - begin;
+        float expected = reference_maxsim_distance(
+            queries.tokens.data(), q_card, corpus.tokens.data() + begin * kDim, d_card, kDim
+        );
+        CATCH_REQUIRE(
+            std::abs(distances[i] - expected) <= 1e-4F * std::abs(expected) + 1e-5F
+        );
+    }
+    GemFlatIndex::destroy(index);
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex load rejects an unknown precision byte, naming it", "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x5a5a);
+    GemFlatIndex* index = nullptr;
+    CATCH_REQUIRE(GemFlatIndex::build(
+                      &index,
+                      kDim,
+                      kFlatNumDocs,
+                      corpus.tokens.data(),
+                      corpus.offsets.data(),
+                      svs::runtime::GemTokenPrecision::INT8
+    )
+                      .ok());
+    std::stringstream saved;
+    CATCH_REQUIRE(index->save(saved).ok());
+    GemFlatIndex::destroy(index);
+
+    std::string bytes = saved.str();
+    std::ostringstream prefix;
+    svs::lib::begin_serialization(prefix);
+    size_t magic_at = prefix.str().size();
+    uint64_t magic = 0;
+    std::memcpy(&magic, bytes.data() + magic_at, sizeof(magic));
+    CATCH_REQUIRE(magic == kFlatMagicV2);
+    size_t precision_at = magic_at + 2 * sizeof(uint64_t);
+    CATCH_REQUIRE(bytes[precision_at] == static_cast<char>(2));
+    bytes[precision_at] = static_cast<char>(9);
+
+    std::stringstream corrupted(bytes);
+    GemFlatIndex* reloaded = nullptr;
+    Status status = GemFlatIndex::load(&reloaded, corrupted);
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(reloaded == nullptr);
+    CATCH_REQUIRE(
+        std::string(status.message()).find("unknown precision byte 9") != std::string::npos
+    );
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex with int8 tokens scores exactly as the int8 reference and is smaller",
+    "[runtime][gem]"
+) {
+    auto corpus = make_corpus(kFlatNumDocs, 0x5b5b);
+    auto build = [&](svs::runtime::GemTokenPrecision precision) {
+        GemFlatIndex* index = nullptr;
+        CATCH_REQUIRE(GemFlatIndex::build(
+                          &index,
+                          kDim,
+                          kFlatNumDocs,
+                          corpus.tokens.data(),
+                          corpus.offsets.data(),
+                          precision
+        )
+                          .ok());
+        return index;
+    };
+    GemFlatIndex* bf16 = build(svs::runtime::GemTokenPrecision::BF16);
+    GemFlatIndex* int8 = build(svs::runtime::GemTokenPrecision::INT8);
+    CATCH_REQUIRE(int8->get_memory_usage() < bf16->get_memory_usage());
+
+    auto queries = make_corpus(1, 0x5c5c);
+    size_t q_card = queries.offsets[1] - queries.offsets[0];
+    constexpr size_t k = kFlatNumDocs;
+    std::vector<float> distances(k);
+    std::vector<size_t> labels(k);
+    CATCH_REQUIRE(int8->search(
+                          1,
+                          queries.tokens.data(),
+                          queries.offsets.data(),
+                          k,
+                          distances.data(),
+                          labels.data()
+    )
+                      .ok());
+    for (size_t i = 0; i < k; ++i) {
+        size_t begin = corpus.offsets[labels[i]];
+        size_t d_card = corpus.offsets[labels[i] + 1] - begin;
+        CATCH_REQUIRE(
+            distances[i] == reference_int8_distance(
+                                queries.tokens.data(),
+                                q_card,
+                                corpus.tokens.data() + begin * kDim,
+                                d_card,
+                                kDim
+                            )
+        );
+    }
+    CATCH_REQUIRE(std::is_sorted(distances.begin(), distances.end()));
+
+    GemFlatIndex::destroy(bf16);
+    GemFlatIndex::destroy(int8);
+}
+
+CATCH_TEST_CASE(
+    "GemFlatIndex int8 build rejects a non-finite token, naming it", "[runtime][gem]"
+) {
+    // The flat tier shares Int8TokenPrecision::quantize with GemIndex and has no graph
+    // build in front of it, whose codebook training would also see the infinity.
+    auto corpus = make_corpus(kFlatNumDocs, 0x2c2c);
+    size_t bad_token = corpus.offsets[7] + 1;
+    corpus.tokens[bad_token * kDim + 3] = std::numeric_limits<float>::infinity();
+
+    GemFlatIndex* index = nullptr;
+    Status status = GemFlatIndex::build(
+        &index,
+        kDim,
+        kFlatNumDocs,
+        corpus.tokens.data(),
+        corpus.offsets.data(),
+        svs::runtime::GemTokenPrecision::INT8
+    );
+    CATCH_REQUIRE_FALSE(status.ok());
+    CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+    CATCH_REQUIRE(index == nullptr);
+    std::string message = status.message();
+    CATCH_REQUIRE(
+        message.find("token " + std::to_string(bad_token) + " has a non-finite") !=
+        std::string::npos
+    );
+}
+
+CATCH_TEST_CASE(
     "GemFlatIndex::load rejects a GemIndex stream with a clear error", "[runtime][gem]"
 ) {
     auto corpus = make_corpus(kNumDocs, 0x9090);
@@ -1445,4 +2392,215 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(flat_index == nullptr);
 
     GemIndex::destroy(gem_index);
+}
+
+namespace {
+// `corpus` rounded to fp16, plus the fp32 widening of those fp16 values: the two inputs
+// the fp16 and fp32 build overloads must turn into the same index.
+struct Fp16Corpus {
+    std::vector<svs::Float16> fp16;
+    TokenCorpus widened;
+};
+
+Fp16Corpus to_fp16(const TokenCorpus& corpus) {
+    Fp16Corpus out;
+    out.fp16.reserve(corpus.tokens.size());
+    out.widened.offsets = corpus.offsets;
+    out.widened.tokens.reserve(corpus.tokens.size());
+    for (float x : corpus.tokens) {
+        out.fp16.emplace_back(x);
+        out.widened.tokens.push_back(static_cast<float>(out.fp16.back()));
+    }
+    return out;
+}
+
+std::string saved_bytes(const GemIndex* index) {
+    std::stringstream buffer;
+    CATCH_REQUIRE(index->save(buffer).ok());
+    return buffer.str();
+}
+
+std::string saved_bytes(const GemTrainingData* training_data) {
+    std::stringstream buffer;
+    CATCH_REQUIRE(training_data->save(buffer).ok());
+    return buffer.str();
+}
+} // namespace
+
+// One build thread keeps every step deterministic, so the fp16 and fp32 builds must save
+// the same bytes: ids, graph, centroids, router and int8 token store are all in the stream.
+CATCH_TEST_CASE(
+    "GemIndex fp16 build overloads build the index their fp32 widening builds",
+    "[runtime][gem]"
+) {
+    auto corpus = to_fp16(make_corpus(kNumDocs, 0xf160));
+    auto params = small_build_params(true, svs::runtime::GemTokenPrecision::INT8);
+
+    CATCH_SECTION("from scratch") {
+        GemIndex* from_fp16 = nullptr;
+        GemIndex* from_fp32 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp32,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(saved_bytes(from_fp16) == saved_bytes(from_fp32));
+        GemIndex::destroy(from_fp16);
+        GemIndex::destroy(from_fp32);
+    }
+
+    CATCH_SECTION("from a pretrained codebook, with refine") {
+        GemTrainingParameters training_params{};
+        training_params.num_centroids = kNumCentroids;
+        training_params.num_threads = 1;
+        GemTrainingData* trained_fp16 = nullptr;
+        GemTrainingData* trained_fp32 = nullptr;
+        CATCH_REQUIRE(GemTrainingData::build(
+                          &trained_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          training_params
+        )
+                          .ok());
+        CATCH_REQUIRE(GemTrainingData::build(
+                          &trained_fp32,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          training_params
+        )
+                          .ok());
+        CATCH_REQUIRE(saved_bytes(trained_fp16) == saved_bytes(trained_fp32));
+
+        params.codebook_refine_epochs = 2;
+        GemIndex* from_fp16 = nullptr;
+        GemIndex* from_fp32 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          trained_fp32,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp32,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          trained_fp32,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(saved_bytes(from_fp16) == saved_bytes(from_fp32));
+        GemIndex::destroy(from_fp16);
+        GemIndex::destroy(from_fp32);
+        GemTrainingData::destroy(trained_fp16);
+        GemTrainingData::destroy(trained_fp32);
+    }
+
+    CATCH_SECTION("on an injected pool, then search") {
+        GemTrainingParameters training_params{};
+        training_params.num_centroids = kNumCentroids;
+        training_params.num_threads = 1;
+        GemTrainingData* trained = nullptr;
+        CATCH_REQUIRE(GemTrainingData::build(
+                          &trained,
+                          kDim,
+                          kNumDocs,
+                          corpus.widened.tokens.data(),
+                          corpus.widened.offsets.data(),
+                          training_params
+        )
+                          .ok());
+
+        CountingThreadPool pool;
+        GemIndex* from_fp16 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &from_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          trained,
+                          pool,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(pool.num_calls > 0);
+        CATCH_REQUIRE(from_fp16->size() == kNumDocs);
+
+        CountingThreadPool scratch_pool;
+        GemIndex* scratch_fp16 = nullptr;
+        CATCH_REQUIRE(GemIndex::build(
+                          &scratch_fp16,
+                          kDim,
+                          kNumDocs,
+                          corpus.fp16.data(),
+                          corpus.widened.offsets.data(),
+                          scratch_pool,
+                          params
+        )
+                          .ok());
+        CATCH_REQUIRE(scratch_pool.num_calls > 0);
+
+        auto queries = make_corpus(5, 0xf161);
+        constexpr size_t k = 10;
+        std::vector<float> distances(5 * k);
+        std::vector<size_t> labels(5 * k);
+        GemSearchParameters search{};
+        search.native_rerank = true;
+        CATCH_REQUIRE(from_fp16
+                          ->search(
+                              5,
+                              queries.tokens.data(),
+                              queries.offsets.data(),
+                              k,
+                              distances.data(),
+                              labels.data(),
+                              &search
+                          )
+                          .ok());
+        for (size_t label : labels) {
+            CATCH_REQUIRE(label < kNumDocs);
+        }
+        GemIndex::destroy(from_fp16);
+        GemIndex::destroy(scratch_fp16);
+        GemTrainingData::destroy(trained);
+    }
+
+    CATCH_SECTION("rejects null training data like the fp32 overload") {
+        GemIndex* index = nullptr;
+        Status status = GemIndex::build(
+            &index,
+            kDim,
+            kNumDocs,
+            corpus.fp16.data(),
+            corpus.widened.offsets.data(),
+            static_cast<const GemTrainingData*>(nullptr),
+            params
+        );
+        CATCH_REQUIRE_FALSE(status.ok());
+        CATCH_REQUIRE(status.code == ErrorCode::INVALID_ARGUMENT);
+        CATCH_REQUIRE(index == nullptr);
+    }
 }

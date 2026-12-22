@@ -20,6 +20,7 @@
 // svs
 #include "svs/concepts/vector_set.h"
 #include "svs/core/data/vector_set.h"
+#include "svs/lib/float16.h"
 #include "svs/lib/saveload.h"
 #include "svs/lib/threads.h"
 
@@ -209,6 +210,60 @@ CATCH_TEST_CASE("ScaledInt8VectorSetData", "[core][data][int8_scaled]") {
         CATCH_REQUIRE_THROWS_WITH(
             svs::data::ScaledInt8VectorSetData<>::from_fp32(bad.view(), pool),
             Catch::Matchers::ContainsSubstring("token 2 has a non-finite")
+        );
+    }
+
+    CATCH_SECTION("from_fp16 gives the bytes from_fp32 gives for the widened tokens") {
+        std::mt19937 rng(0xF16);
+        std::uniform_real_distribution<float> dist(-3.0F, 3.0F);
+        std::uniform_int_distribution<size_t> card(0, 9);
+        size_t n_docs = 193;
+        size_t dims = 11;
+        std::vector<uint64_t> offsets{0};
+        for (size_t i = 0; i < n_docs; ++i) {
+            offsets.push_back(offsets.back() + card(rng));
+        }
+        auto fp16 = svs::data::SimpleData<svs::Float16>(offsets.back(), dims);
+        auto widened = svs::data::SimpleData<float>(offsets.back(), dims);
+        for (size_t t = 0; t < fp16.size(); ++t) {
+            for (size_t d = 0; d < dims; ++d) {
+                fp16.get_datum(t)[d] = svs::Float16(dist(rng));
+                widened.get_datum(t)[d] = static_cast<float>(fp16.get_datum(t)[d]);
+            }
+        }
+        auto src16 = svs::data::VectorSetData<svs::Float16>(std::move(fp16), offsets);
+        auto src32 = svs::data::VectorSetData<float>(std::move(widened), offsets);
+
+        for (size_t num_threads : {1, 4}) {
+            auto pool = svs::threads::DefaultThreadPool(num_threads);
+            auto a = svs::data::ScaledInt8VectorSetData<>::from_fp16(src16.view(), pool);
+            auto b = svs::data::ScaledInt8VectorSetData<>::from_fp32(src32.view(), pool);
+            CATCH_REQUIRE(std::ranges::equal(a.scales(), b.scales()));
+            CATCH_REQUIRE(std::ranges::equal(a.tokens().offsets(), b.tokens().offsets()));
+            const auto& ta = a.tokens().tokens();
+            const auto& tb = b.tokens().tokens();
+            CATCH_REQUIRE(ta.size() == tb.size());
+            CATCH_REQUIRE(std::equal(ta.data(), ta.data() + ta.size() * dims, tb.data()));
+        }
+    }
+
+    CATCH_SECTION("from_fp16 names a non-finite token by its global index") {
+        auto tokens = svs::data::SimpleData<svs::Float16>(3, 3);
+        for (size_t t = 0; t < 3; ++t) {
+            for (size_t d = 0; d < 3; ++d) {
+                tokens.get_datum(t)[d] = svs::Float16(1.0F);
+            }
+        }
+        // Raw +inf bits: svs::Float16(float) does not map a float infinity to fp16
+        // infinity.
+        tokens.get_datum(1)[2] = svs::Float16::from_raw(0x7C00);
+        auto bad = svs::data::VectorSetData<svs::Float16>(
+            std::move(tokens), std::vector<uint64_t>{0, 2, 3}
+        );
+        auto pool = svs::threads::DefaultThreadPool(2);
+        CATCH_REQUIRE_THROWS_WITH(
+            svs::data::ScaledInt8VectorSetData<>::from_fp16(bad.view(), pool),
+            Catch::Matchers::ContainsSubstring("from_fp16: token 1 has a non-finite")
         );
     }
 

@@ -258,7 +258,9 @@ void centroid_assignment(
     Pool& threadpool,
     lib::Timer& timer
 ) {
-    using DataType = typename Data::element_type;
+    // A const-element view (ConstSimpleDataView<float>) is already fp32; without
+    // remove_const it would be copied chunk by chunk below.
+    using DataType = std::remove_const_t<typename Data::element_type>;
     using CentroidType = T;
 
     // Convert data to match centroid type if necessary, otherwise use original data

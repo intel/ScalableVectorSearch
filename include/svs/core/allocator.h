@@ -32,6 +32,7 @@
 /// @defgroup core_allocators_public Public API for Allocators
 ///
 
+#include "svs/core/logging.h"
 #include "svs/lib/datatype.h"
 #include "svs/lib/memory.h"
 #include "svs/lib/misc.h"
@@ -40,6 +41,8 @@
 #include "tsl/robin_map.h"
 
 #include <array>
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <mutex>
@@ -167,17 +170,35 @@ class GenericHugepageAllocator {
         return ptr;
     }
 
-    static void deallocate(void* ptr) {
-        std::lock_guard lock{mutex_};
-        auto& registry = ptr_to_size();
-        auto itr = registry.find(ptr);
-        if (itr == registry.end()) {
-            throw ANNEXCEPTION("Could not find a corresponding size of unmap pointer!");
+    // Runs from destructors, where an exception terminates the process; a failed munmap
+    // (ENOMEM against vm.max_map_count) leaks the mapping instead.
+    static void deallocate(void* ptr) noexcept {
+        size_t sz = 0;
+        {
+            std::lock_guard lock{mutex_};
+            auto& registry = ptr_to_size();
+            auto itr = registry.find(ptr);
+            if (itr == registry.end()) {
+                svs::logging::log(
+                    svs::logging::Level::Error,
+                    "GenericHugepageAllocator::deallocate: no recorded size for pointer {}",
+                    ptr
+                );
+                return;
+            }
+            sz = itr->second;
+            registry.erase(itr);
         }
-        size_t sz = itr->second;
-        registry.erase(itr);
         if (!hugepage_unmap(ptr, sz)) {
-            throw ANNEXCEPTION("Unmap failed!");
+            int err = errno;
+            svs::logging::log(
+                svs::logging::Level::Error,
+                "GenericHugepageAllocator::deallocate: munmap failed for size {} "
+                "(errno {}: {})",
+                sz,
+                err,
+                std::strerror(err)
+            );
         }
     }
 
