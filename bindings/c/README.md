@@ -191,6 +191,7 @@ Runnable sample applications live in [`examples/c/`](../../examples/c/):
   disk
 - [`save_load_stream.c`](../../examples/c/save_load_stream.c) – stream-based index save
   and load
+- [`flat.c`](../../examples/c/flat.c) – exhaustive search with a Flat index
 
 ## Further Reading
 

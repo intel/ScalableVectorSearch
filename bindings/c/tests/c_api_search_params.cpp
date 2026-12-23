@@ -163,6 +163,74 @@ CATCH_TEST_CASE("C API Search Parameters", "[c_api][search_params]") {
     }
 }
 
+CATCH_TEST_CASE("C API Flat Search Parameters", "[c_api][search_params][flat]") {
+    svs_error_h error = svs_error_create();
+    size_t value = static_cast<size_t>(-1);
+    auto require_rejected = [&](bool ok) {
+        CATCH_REQUIRE_FALSE(ok);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+    };
+
+    CATCH_SECTION("Creation and batch sizes") {
+        // (0, 0) leaves both batch sizes to the library and is reported as given.
+        svs_search_params_h params = svs_search_params_create_flat(0, 0, error);
+        CATCH_REQUIRE(params != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(svs_search_params_flat_get_data_batch_size(params, &value, error));
+        CATCH_REQUIRE(value == 0);
+        value = static_cast<size_t>(-1);
+        CATCH_REQUIRE(svs_search_params_flat_get_query_batch_size(params, &value, error));
+        CATCH_REQUIRE(value == 0);
+        svs_search_params_free(params);
+
+        params = svs_search_params_create_flat(4096, 16, nullptr);
+        CATCH_REQUIRE(params != nullptr);
+        CATCH_REQUIRE(svs_search_params_flat_get_data_batch_size(params, &value, nullptr));
+        CATCH_REQUIRE(value == 4096);
+        CATCH_REQUIRE(svs_search_params_flat_get_query_batch_size(params, &value, nullptr));
+        CATCH_REQUIRE(value == 16);
+        svs_search_params_free(params);
+    }
+
+    CATCH_SECTION("Accessors with NULL arguments") {
+        require_rejected(svs_search_params_flat_get_data_batch_size(nullptr, &value, error)
+        );
+        require_rejected(svs_search_params_flat_get_query_batch_size(nullptr, &value, error)
+        );
+
+        svs_search_params_h params = svs_search_params_create_flat(0, 0, error);
+        CATCH_REQUIRE(params != nullptr);
+        require_rejected(svs_search_params_flat_get_data_batch_size(params, nullptr, error)
+        );
+        require_rejected(svs_search_params_flat_get_query_batch_size(params, nullptr, error)
+        );
+        svs_search_params_free(params);
+    }
+
+    CATCH_SECTION("Each family's accessors reject the other family's parameters") {
+        svs_search_params_h flat = svs_search_params_create_flat(0, 0, error);
+        svs_search_params_h vamana = svs_search_params_create_vamana(100, error);
+        CATCH_REQUIRE(flat != nullptr);
+        CATCH_REQUIRE(vamana != nullptr);
+
+        require_rejected(svs_search_params_flat_get_data_batch_size(vamana, &value, error));
+        require_rejected(svs_search_params_flat_get_query_batch_size(vamana, &value, error)
+        );
+
+        require_rejected(svs_search_params_vamana_get_window_size(flat, &value, error));
+        require_rejected(svs_search_params_vamana_get_buffer_capacity(flat, &value, error));
+        require_rejected(svs_search_params_vamana_set_buffer_capacity(flat, 200, error));
+        require_rejected(svs_search_params_get_prefetch_lookahead(flat, &value, error));
+        require_rejected(svs_search_params_get_prefetch_step(flat, &value, error));
+        require_rejected(svs_search_params_set_prefetch(flat, 4, 1, error));
+
+        svs_search_params_free(vamana);
+        svs_search_params_free(flat);
+    }
+
+    svs_error_free(error);
+}
+
 namespace {
 bool never_cancelled(void*) { return false; }
 } // namespace
@@ -182,6 +250,13 @@ CATCH_TEST_CASE(
     // A NULL error handle is allowed, and a NULL interface removes the previous one.
     CATCH_REQUIRE(svs_search_params_set_cancel(params, &cancel, nullptr));
     CATCH_REQUIRE(svs_search_params_set_cancel(params, nullptr, nullptr));
+
+    // The interface belongs to the parameters of every algorithm.
+    svs_search_params_h flat_params = svs_search_params_create_flat(0, 0, nullptr);
+    CATCH_REQUIRE(flat_params != nullptr);
+    CATCH_REQUIRE(svs_search_params_set_cancel(flat_params, &cancel, error));
+    CATCH_REQUIRE(svs_search_params_set_cancel(flat_params, nullptr, error));
+    svs_search_params_free(flat_params);
 
     // Invalid interfaces are rejected.
     auto expect_invalid = [&](svs_cancel_i bad) {

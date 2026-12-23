@@ -23,11 +23,12 @@ This directory contains comprehensive tests for the SVS C API using the Catch2 t
 The tests are organized into separate files by functionality:
 
 - **c_api_error.cpp**: Tests for error handling functionality
-- **c_api_algorithm.cpp**: Tests for algorithm creation and configuration (Vamana)
+- **c_api_algorithm.cpp**: Tests for algorithm creation and configuration (Vamana, Flat)
 - **c_api_storage.cpp**: Tests for storage configurations (Simple, LeanVec, LVQ, SQ)
 - **c_api_search_params.cpp**: Tests for search parameter creation and configuration
 - **c_api_index_builder.cpp**: Tests for index builder creation and configuration
 - **c_api_index.cpp**: Tests for index building, searching, and basic operations
+- **c_api_flat_index.cpp**: Tests for the Flat (exhaustive search) index: exact results, storage kinds, batch sizes, save/load, cancel, and the operations it does not implement
 - **c_api_dynamic_index.cpp**: Tests for dynamic index operations (add, delete, consolidate, compact)
 - **c_api_logging.cpp**: Tests for logger handles (output kinds, custom callback, level, pattern, default logger)
 - **c_api_dynamic_index_sync.cpp**: Tests for dynamic index parameters (`_ex` functions) and internal synchronization under concurrent readers/writers

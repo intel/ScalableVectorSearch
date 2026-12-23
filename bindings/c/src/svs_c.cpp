@@ -17,6 +17,7 @@
 #include "svs/c/svs_c.h"
 
 #include "algorithm.hpp"
+#include "algorithm_flat.hpp"
 #include "algorithm_vamana.hpp"
 #include "allocator.hpp"
 #include "error.hpp"
@@ -200,6 +201,21 @@ extern "C" svs_algorithm_h svs_algorithm_create_vamana(
     );
 }
 
+extern "C" svs_algorithm_h svs_algorithm_create_flat(
+    size_t data_batch_size, size_t query_batch_size, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            auto result = new svs_algorithm;
+            result->impl =
+                std::make_shared<AlgorithmFlat>(data_batch_size, query_batch_size);
+            return result;
+        },
+        out_err
+    );
+}
+
 extern "C" bool svs_algorithm_get_type(
     svs_algorithm_h algorithm, svs_algorithm_type_t* out_type, svs_error_h out_err
 ) {
@@ -377,6 +393,22 @@ svs_search_params_create_vamana(size_t search_window_size, svs_error_h out_err) 
     );
 }
 
+extern "C" svs_search_params_h svs_search_params_create_flat(
+    size_t data_batch_size, size_t query_batch_size, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            auto result = new svs_search_params;
+            result->impl = std::make_shared<AlgorithmFlat::SearchParams>(
+                data_batch_size, query_batch_size
+            );
+            return result;
+        },
+        out_err
+    );
+}
+
 extern "C" void svs_search_params_free(svs_search_params_h params) { delete params; }
 
 #define EXPECT_VAMANA_SEARCH_PARAMS(params)                      \
@@ -414,6 +446,47 @@ extern "C" bool svs_search_params_vamana_get_buffer_capacity(
             auto vamana_params =
                 std::static_pointer_cast<AlgorithmVamana::SearchParams>(params->impl);
             *out_buffer_capacity = vamana_params->buffer_config.get_total_capacity();
+            return true;
+        },
+        out_err
+    );
+}
+
+#define EXPECT_FLAT_SEARCH_PARAMS(params)                        \
+    EXPECT_ARG_NOT_NULL(params);                                 \
+    INVALID_ARGUMENT_IF(                                         \
+        (params->impl->type != SVS_ALGORITHM_TYPE_FLAT),         \
+        "Search parameters type does not support this operation" \
+    )
+
+extern "C" bool svs_search_params_flat_get_data_batch_size(
+    svs_search_params_h params, size_t* out_data_batch_size, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_FLAT_SEARCH_PARAMS(params);
+            EXPECT_ARG_NOT_NULL(out_data_batch_size);
+            auto flat_params =
+                std::static_pointer_cast<AlgorithmFlat::SearchParams>(params->impl);
+            *out_data_batch_size = flat_params->params.data_batch_size_;
+            return true;
+        },
+        out_err
+    );
+}
+
+extern "C" bool svs_search_params_flat_get_query_batch_size(
+    svs_search_params_h params, size_t* out_query_batch_size, svs_error_h out_err
+) {
+    using namespace svs::c_runtime;
+    return wrap_exceptions(
+        [&]() {
+            EXPECT_FLAT_SEARCH_PARAMS(params);
+            EXPECT_ARG_NOT_NULL(out_query_batch_size);
+            auto flat_params =
+                std::static_pointer_cast<AlgorithmFlat::SearchParams>(params->impl);
+            *out_query_batch_size = flat_params->params.query_batch_size_;
             return true;
         },
         out_err
@@ -1540,6 +1613,17 @@ class SearchCancel {
     std::atomic<bool> fired_{false};
     svs::lib::DefaultPredicate predicate_ = svs::lib::Returns(svs::lib::Const<false>());
 };
+
+// Indexes downcast the search parameters to their algorithm's type without a check.
+void expect_search_params_match(
+    const svs::c_runtime::Index& index, svs_search_params_h search_params
+) {
+    INVALID_ARGUMENT_IF(
+        search_params != nullptr &&
+            search_params->impl->type != index.get_builder().algorithm->type,
+        "Search parameters type does not match the index algorithm"
+    );
+}
 } // namespace
 
 extern "C" bool svs_index_search_topk(
@@ -1562,6 +1646,7 @@ extern "C" bool svs_index_search_topk(
             EXPECT_ARG_NOT_NULL(out_results);
             auto& index_ptr = index->impl;
             INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
+            expect_search_params_match(*index_ptr, search_params);
             SearchResults results{*out_results};
             results.validate();
             // Early fail if no enough capacity in caller-owned buffers.
@@ -1610,6 +1695,7 @@ extern "C" bool svs_index_search_range(
             EXPECT_ARG_NOT_NULL(out_results);
             auto& index_ptr = index->impl;
             INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
+            expect_search_params_match(*index_ptr, search_params);
             SearchResults results{*out_results};
             results.validate();
             // Early fail if no enough offsets capacity in caller-owned buffers.

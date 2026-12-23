@@ -59,7 +59,7 @@ make_blocking_parameters(size_t blocksize_bytes, size_t blocksize_elements = 0) 
 }
 
 // What an index is created from: data to build, a saved directory or a saved stream.
-// The dispatchers match the alternative against their targets' second argument.
+// The dispatchers match the alternative against their targets' source argument.
 using IndexSource = std::variant<
     svs::data::ConstSimpleDataView<float>,
     std::filesystem::path,

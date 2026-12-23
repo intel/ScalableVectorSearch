@@ -34,6 +34,7 @@
 #ifdef SVS_LVQ_HEADER
 #include SVS_LVQ_HEADER
 #else // SVS_LVQ_HEADER not defined
+#include <svs/extensions/flat/lvq.h>
 #ifdef SVS_RUNTIME_ENABLE_IVF
 #include <svs/extensions/ivf/lvq.h>
 #endif
