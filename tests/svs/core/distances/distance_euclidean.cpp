@@ -19,13 +19,8 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
-#include <cstdlib>
 #include <iostream>
-#include <optional>
-#include <string>
-#include <string_view>
 #include <tuple>
-#include <type_traits>
 #include <vector>
 
 // svs
@@ -251,39 +246,10 @@ CATCH_TEST_CASE("Dispatch surface warning", "[core][distance][dispatch]") {
     namespace detail = svs::distance::detail;
     int count = 0;
     auto sink = [&]() { ++count; };
-
-    CATCH_SECTION("exactly one warning per process flag") {
-        std::atomic<bool> warned{false};
-        CATCH_REQUIRE(detail::warn_once_if_needed(warned, sink));
-        for (size_t i = 0; i < 5; ++i) {
-            CATCH_REQUIRE(!detail::warn_once_if_needed(warned, sink));
-        }
-        CATCH_REQUIRE(count == 1);
+    std::atomic<bool> warned{false};
+    CATCH_REQUIRE(detail::warn_once_if_needed(warned, sink));
+    for (size_t i = 0; i < 5; ++i) {
+        CATCH_REQUIRE(!detail::warn_once_if_needed(warned, sink));
     }
-
-    CATCH_SECTION("macro compiles to nothing for levels in the surface") {
-        // Would call the warning function; compiles only as a no-op expression.
-#if defined(SVS_ISA_LEVEL_AVX512)
-        static_assert(std::is_void_v<decltype(SVS_WARN_IF_NOT_IN_SURFACE(AVX512))>);
-        SVS_WARN_IF_NOT_IN_SURFACE(AVX512);
-#endif
-#if defined(SVS_ISA_LEVEL_AVX2)
-        static_assert(std::is_void_v<decltype(SVS_WARN_IF_NOT_IN_SURFACE(AVX2))>);
-        SVS_WARN_IF_NOT_IN_SURFACE(AVX2);
-#endif
-        CATCH_REQUIRE(count == 0);
-    }
-
-    CATCH_SECTION("level detection follows the surface macros") {
-#if defined(SVS_ISA_LEVEL_AVX512)
-        static_assert(SVS_LEVEL_IN_SURFACE(AVX512) == 1);
-#else
-        static_assert(SVS_LEVEL_IN_SURFACE(AVX512) == 0);
-#endif
-#if defined(SVS_ISA_LEVEL_AVX2)
-        static_assert(SVS_LEVEL_IN_SURFACE(AVX2) == 1);
-#else
-        static_assert(SVS_LEVEL_IN_SURFACE(AVX2) == 0);
-#endif
-    }
+    CATCH_REQUIRE(count == 1);
 }

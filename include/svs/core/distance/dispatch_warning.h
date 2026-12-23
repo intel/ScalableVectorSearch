@@ -16,10 +16,14 @@
 
 #pragma once
 
+// Included by the public dispatcher headers only, never by the *_kernels.h headers or
+// the per-ISA translation units: logging must not reach the per-ISA objects.
+
 // svs
 #include "svs/core/distance/dispatch_surface.h"
 #include "svs/core/distance/distance_core.h"
 #include "svs/core/logging.h"
+#include "svs/lib/preprocessor.h"
 
 // stl
 #include <atomic>
@@ -27,15 +31,32 @@
 
 namespace svs::distance::detail {
 
-// `{}` is the ISA level name.
+// True for the levels in the generated dispatch surface. Identical in every translation
+// unit of a build because the surface header is.
+template <AVX_AVAILABILITY L> inline constexpr bool level_in_surface = false;
+#define SVS_LEVEL_IN_SURFACE_ENTRY(level) \
+    template <> inline constexpr bool level_in_surface<AVX_AVAILABILITY::level> = true;
+SVS_FOR_EACH_ISA_LEVEL(SVS_LEVEL_IN_SURFACE_ENTRY)
+#undef SVS_LEVEL_IN_SURFACE_ENTRY
+
+// `{0}` is the ISA level name.
 inline constexpr std::string_view dispatch_warning_message =
     "SVS: this CPU supports {0}, but {0} is not in the SVS dispatch surface, so "
-    "distance kernels run slower code of a lower ISA level. Add {0} to "
-    "cmake/dispatch-surface.cmake. To silence this warning, raise the SVS log level above "
-    "warning with svs::logging::set_level or SVS_LOG_LEVEL.";
+    "distance kernels run slower generic code. Add {0} to cmake/dispatch-surface.cmake. "
+    "To silence this warning, raise the SVS log level above warning with "
+    "svs::logging::set_level or SVS_LOG_LEVEL.";
+
+template <AVX_AVAILABILITY L> constexpr const char* level_name() {
+    return L == AVX_AVAILABILITY::AVX512 ? "AVX512"
+           : L == AVX_AVAILABILITY::AVX2 ? "AVX2"
+                                         : "NONE";
+}
+
+// One flag per level, shared by every dispatcher.
+template <AVX_AVAILABILITY L> inline std::atomic<bool> dispatch_warned{false};
 
 // Decision logic, separated from the global state so it can be tested directly.
-// Returns true if `sink` was invoked. `warned` makes the sink fire at most once.
+// Returns true if `sink` was invoked; `warned` makes the sink fire at most once.
 template <typename Sink> bool warn_once_if_needed(std::atomic<bool>& warned, Sink&& sink) {
     if (warned.load(std::memory_order_relaxed) || warned.exchange(true)) {
         return false;
@@ -44,41 +65,22 @@ template <typename Sink> bool warn_once_if_needed(std::atomic<bool>& warned, Sin
     return true;
 }
 
-// One flag per level, shared by every dispatcher. Set by the first warn attempt.
-template <AVX_AVAILABILITY Level> inline std::atomic<bool> dispatch_warned{false};
-
 // Cold and out of line so a dispatcher branch gains only the inline flag check.
-template <AVX_AVAILABILITY Level>
-[[gnu::cold, gnu::noinline]] void warn_not_in_surface(const char* level_name) {
-    warn_once_if_needed(dispatch_warned<Level>, [level_name]() {
-        svs::logging::warn(fmt::runtime(dispatch_warning_message), level_name);
+template <AVX_AVAILABILITY L> [[gnu::cold, gnu::noinline]] void warn_not_in_surface() {
+    warn_once_if_needed(dispatch_warned<L>, []() {
+        svs::logging::warn(fmt::runtime(dispatch_warning_message), level_name<L>());
     });
 }
 
-template <AVX_AVAILABILITY Level>
-inline void check_warned_not_in_surface(const char* name) {
-    if (__builtin_expect(!dispatch_warned<Level>.load(std::memory_order_relaxed), 0)) {
-        warn_not_in_surface<Level>(name);
+// Cost: 0 instructions in the surface; else one load, test and branch per call, warning
+// once per process. Silence it by raising the log level (svs::logging::set_level,
+// SVS_LOG_LEVEL).
+template <AVX_AVAILABILITY L> SVS_FORCE_INLINE void warn_if_not_in_surface() {
+    if constexpr (!level_in_surface<L>) {
+        if (__builtin_expect(!dispatch_warned<L>.load(std::memory_order_relaxed), 0)) {
+            warn_not_in_surface<L>();
+        }
     }
 }
 
 } // namespace svs::distance::detail
-
-// Presence test for a generated `SVS_ISA_LEVEL_<level>` macro, which is defined to 1 only
-// for levels in the surface; plain `#if` cannot take the level as a macro argument.
-#define SVS_PP_CAT_(a, b) a##b
-#define SVS_PP_CAT(a, b) SVS_PP_CAT_(a, b)
-#define SVS_PP_SECOND_(...) SVS_PP_SECOND(__VA_ARGS__)
-#define SVS_PP_SECOND(a, b, ...) b
-#define SVS_PP_PROBE_1 ~, 1
-#define SVS_LEVEL_IN_SURFACE(level) \
-    SVS_PP_SECOND_(SVS_PP_CAT(SVS_PP_PROBE_, SVS_PP_CAT(SVS_ISA_LEVEL_, level)), 0, ~)
-#define SVS_WARN_WHEN_0(level)                            \
-    ::svs::distance::detail::check_warned_not_in_surface< \
-        ::svs::distance::AVX_AVAILABILITY::level>(#level)
-#define SVS_WARN_WHEN_1(level) ((void)0)
-
-// Cost: 0 instructions in the surface; else one load, test, branch per call, warning once.
-// Silence it by raising the SVS log level (svs::logging::set_level or SVS_LOG_LEVEL).
-#define SVS_WARN_IF_NOT_IN_SURFACE(level) \
-    SVS_PP_CAT(SVS_WARN_WHEN_, SVS_LEVEL_IN_SURFACE(level))(level)
