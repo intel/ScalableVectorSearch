@@ -65,7 +65,7 @@ bool warn_once_if_needed(
 }
 
 // Called at most once per process via `check_avx512_kernel`; the host has AVX512.
-inline void warn_avx512_dispatch_without_avx512_kernel() {
+[[gnu::cold, gnu::noinline]] inline void warn_avx512_dispatch_without_avx512_kernel() {
     static std::atomic<bool> warned{false};
     warn_once_if_needed(
         true,
@@ -76,16 +76,24 @@ inline void warn_avx512_dispatch_without_avx512_kernel() {
     );
 }
 
-// One gate per kernel, since each kernel may come from a different object. After the
-// first call the cost is one relaxed load and a predictable branch.
-template <typename Kernel> void check_avx512_kernel() {
-    static std::atomic<bool> checked{false};
-    if (__builtin_expect(checked.load(std::memory_order_relaxed), 1)) {
-        return;
-    }
-    checked.store(true, std::memory_order_relaxed);
+// One gate per kernel, since each kernel may come from a different object.
+template <typename Kernel> inline std::atomic<bool> avx512_kernel_checked{false};
+
+// Out of line so the dispatcher's fast path needs no stack frame for the first call.
+template <typename Kernel>
+[[gnu::cold, gnu::noinline]] void check_avx512_kernel_first_call() {
+    avx512_kernel_checked<Kernel>.store(true, std::memory_order_relaxed);
     if (!Kernel::compiled_with_avx512()) {
         warn_avx512_dispatch_without_avx512_kernel();
+    }
+}
+
+// After the first call per kernel: one relaxed load and a predictable branch.
+template <typename Kernel> inline void check_avx512_kernel() {
+    if (__builtin_expect(
+            !avx512_kernel_checked<Kernel>.load(std::memory_order_relaxed), 0
+        )) {
+        check_avx512_kernel_first_call<Kernel>();
     }
 }
 
