@@ -18,15 +18,21 @@
 
 #include "svs/lib/preprocessor.h"
 
+#include <atomic>
 #include <dlfcn.h>
 
 namespace svs::detail {
 
 #ifdef __x86_64__
 struct AVXRuntimeFlags {
-    // Always inlined: per-ISA kernels construct one, and an out-of-line copy emitted there
-    // would be built at their -march and could be the copy the linker keeps.
-    SVS_FORCE_INLINE AVXRuntimeFlags() {
+    struct Undetected {};
+    // All false, for constant initialization; detection is the default constructor.
+    constexpr explicit AVXRuntimeFlags(Undetected) noexcept
+        : avx2{false}
+        , avx512f{false}
+        , avx512vnni{false} {}
+
+    AVXRuntimeFlags() {
         unsigned int eax, ebx, ecx, edx;
 
         __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
@@ -58,11 +64,39 @@ struct AVXRuntimeFlags {
 };
 #endif
 
-// Detected on first use: an inline variable would run cpuid in every includer's static
-// initializer, including those of the per-ISA objects. Not const, so tests may patch it.
+#ifdef __x86_64__
+// Constant-initialized: no includer runs cpuid at startup. Not const: tests patch flags.
+struct AVXRuntimeFlagsStorage {
+    AVXRuntimeFlags flags{AVXRuntimeFlags::Undetected{}};
+    std::atomic<bool> ready{false};
+};
+inline constinit AVXRuntimeFlagsStorage avx_runtime_flags_storage{};
+
+// Cold and out of line, so the inlined accessor costs callers a load, test and branch.
+[[gnu::cold, gnu::noinline]] inline const AVXRuntimeFlags& init_avx_runtime_flags() {
+    static const bool done = [] {
+        avx_runtime_flags_storage.flags = AVXRuntimeFlags{};
+        avx_runtime_flags_storage.ready.store(true, std::memory_order_release);
+        return true;
+    }();
+    static_cast<void>(done);
+    return avx_runtime_flags_storage.flags;
+}
+
+// Detected on first use.
+SVS_FORCE_INLINE const AVXRuntimeFlags& avx_runtime_flags() {
+    if (__builtin_expect(
+            avx_runtime_flags_storage.ready.load(std::memory_order_acquire), 1
+        )) {
+        return avx_runtime_flags_storage.flags;
+    }
+    return init_avx_runtime_flags();
+}
+#else
 inline const AVXRuntimeFlags& avx_runtime_flags() {
-    static AVXRuntimeFlags flags{};
+    static constexpr AVXRuntimeFlags flags{};
     return flags;
 }
+#endif
 
 } // namespace svs::detail

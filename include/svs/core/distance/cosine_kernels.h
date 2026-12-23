@@ -22,7 +22,6 @@
 // svs
 #include "svs/core/distance/distance_core.h"
 #include "svs/core/distance/simd_utils.h"
-#include "svs/lib/avx_detection.h"
 #include "svs/lib/preprocessor.h"
 #include "svs/lib/static.h"
 
@@ -120,8 +119,7 @@ template <size_t N>
 struct CosineSimilarityImpl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
     SVS_NOINLINE static float
     compute(const int8_t* a, const int8_t* b, float a_norm, lib::MaybeStatic<N> length) {
-        static const bool vnni = svs::detail::AVXRuntimeFlags{}.avx512vnni;
-        if (__builtin_expect(vnni, 1)) {
+        if (__builtin_expect(__builtin_cpu_supports("avx512vnni"), 1)) {
             auto sum = _mm512_setzero_epi32();
             auto bnorm_accum = _mm512_setzero_epi32();
             auto mask = create_mask<32>(length);
@@ -155,8 +153,7 @@ template <size_t N>
 struct CosineSimilarityImpl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX512> {
     SVS_NOINLINE static float
     compute(const uint8_t* a, const uint8_t* b, float a_norm, lib::MaybeStatic<N> length) {
-        static const bool vnni = svs::detail::AVXRuntimeFlags{}.avx512vnni;
-        if (__builtin_expect(vnni, 1)) {
+        if (__builtin_expect(__builtin_cpu_supports("avx512vnni"), 1)) {
             auto sum = _mm512_setzero_epi32();
             auto bnorm_accum = _mm512_setzero_epi32();
             auto mask = create_mask<32>(length);

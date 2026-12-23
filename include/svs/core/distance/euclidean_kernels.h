@@ -22,7 +22,6 @@
 // svs
 #include "svs/core/distance/distance_core.h"
 #include "svs/core/distance/simd_utils.h"
-#include "svs/lib/avx_detection.h"
 #include "svs/lib/float16.h"
 #include "svs/lib/preprocessor.h"
 #include "svs/lib/static.h"
@@ -167,8 +166,7 @@ template <> struct L2VNNIOp<int16_t, 32> : public svs::simd::ConvertForVNNI<int1
 template <size_t N> struct L2Impl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
     SVS_NOINLINE static float
     compute(const int8_t* a, const int8_t* b, lib::MaybeStatic<N> length) {
-        static const bool vnni = svs::detail::AVXRuntimeFlags{}.avx512vnni;
-        if (__builtin_expect(vnni, 1)) {
+        if (__builtin_expect(__builtin_cpu_supports("avx512vnni"), 1)) {
             return simd::generic_simd_op(L2VNNIOp<int16_t, 32>(), a, b, length);
         }
         // fallback to AVX512
@@ -179,8 +177,7 @@ template <size_t N> struct L2Impl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
 template <size_t N> struct L2Impl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX512> {
     SVS_NOINLINE static float
     compute(const uint8_t* a, const uint8_t* b, lib::MaybeStatic<N> length) {
-        static const bool vnni = svs::detail::AVXRuntimeFlags{}.avx512vnni;
-        if (__builtin_expect(vnni, 1)) {
+        if (__builtin_expect(__builtin_cpu_supports("avx512vnni"), 1)) {
             return simd::generic_simd_op(L2VNNIOp<int16_t, 32>(), a, b, length);
         }
         // fallback to AVX512

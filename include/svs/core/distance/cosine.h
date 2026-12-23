@@ -45,12 +45,13 @@ class CosineSimilarity {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm, size_t N) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx512f_supported(), 1)) {
+        const auto& avx = svs::detail::avx_runtime_flags();
+        if (__builtin_expect(avx.is_avx512f_supported(), 1)) {
             return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                 a, b, a_norm, lib::MaybeStatic(N)
             );
         }
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx2_supported(), 1)) {
+        if (__builtin_expect(avx.is_avx2_supported(), 1)) {
             // We do not support AVX2 on CS yet, but it will fallback to generic anyway
             return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                 a, b, a_norm, lib::MaybeStatic(N)
@@ -63,7 +64,8 @@ class CosineSimilarity {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx512f_supported(), 1)) {
+        const auto& avx = svs::detail::avx_runtime_flags();
+        if (__builtin_expect(avx.is_avx512f_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                     a, b, a_norm, lib::MaybeStatic<N>()
@@ -73,7 +75,7 @@ class CosineSimilarity {
                     compute(a, b, a_norm, lib::MaybeStatic(N));
             }
         }
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx2_supported(), 1)) {
+        if (__builtin_expect(avx.is_avx2_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                     a, b, a_norm, lib::MaybeStatic<N>()

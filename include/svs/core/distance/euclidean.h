@@ -45,12 +45,13 @@ class L2 {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, size_t N) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx512f_supported(), 1)) {
+        const auto& avx = svs::detail::avx_runtime_flags();
+        if (__builtin_expect(avx.is_avx512f_supported(), 1)) {
             return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                 a, b, lib::MaybeStatic(N)
             );
         }
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx2_supported(), 1)) {
+        if (__builtin_expect(avx.is_avx2_supported(), 1)) {
             return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                 a, b, lib::MaybeStatic(N)
             );
@@ -62,7 +63,8 @@ class L2 {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx512f_supported(), 1)) {
+        const auto& avx = svs::detail::avx_runtime_flags();
+        if (__builtin_expect(avx.is_avx512f_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                     a, b, lib::MaybeStatic<N>()
@@ -73,7 +75,7 @@ class L2 {
                 );
             }
         }
-        if (__builtin_expect(svs::detail::avx_runtime_flags().is_avx2_supported(), 1)) {
+        if (__builtin_expect(avx.is_avx2_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                     a, b, lib::MaybeStatic<N>()
