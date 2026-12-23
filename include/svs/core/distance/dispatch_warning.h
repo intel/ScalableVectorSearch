@@ -42,7 +42,8 @@ SVS_FOR_EACH_ISA_LEVEL(SVS_LEVEL_IN_SURFACE_ENTRY)
 // `{0}` is the ISA level name.
 inline constexpr std::string_view dispatch_warning_message =
     "SVS: this CPU supports {0}, but {0} is not in the SVS dispatch surface, so "
-    "distance kernels run slower generic code. Add {0} to cmake/dispatch-surface.cmake. "
+    "distance kernels run at this program's compile flags, which may be slower generic "
+    "code. Add {0} to cmake/dispatch-surface.cmake. "
     "To silence this warning, raise the SVS log level above warning with "
     "svs::logging::set_level or SVS_LOG_LEVEL.";
 
