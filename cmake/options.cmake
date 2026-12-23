@@ -137,6 +137,8 @@ if (SVS_NO_AVX512)
     # AVX512F is the base for the Intel(R) AVX-512 instruction set.
     # Adding the `-mno-avx512f` flag will disable all Intel(R) AVX-512 dependent instructions.
     target_compile_options(${SVS_LIB} INTERFACE -mno-avx512f)
+    # Every kernel is then built without AVX512, so the runtime dispatch warning is noise.
+    target_compile_definitions(${SVS_LIB} INTERFACE SVS_NO_DISPATCH_WARNING)
 endif()
 
 if (SVS_EXPERIMENTAL_CHECK_BOUNDS)

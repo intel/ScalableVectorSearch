@@ -17,6 +17,7 @@
 #pragma once
 
 // svs
+#include "svs/core/distance/dispatch_probe.h"
 #include "svs/core/distance/dispatch_warning.h"
 #include "svs/core/distance/distance_core.h"
 #include "svs/core/distance/simd_utils.h"
@@ -177,7 +178,7 @@ float generic_ip(
 }
 
 template <size_t N, typename Ea, typename Eb, AVX_AVAILABILITY Avx> struct IPImpl {
-    SVS_DISPATCH_ISA_PROBE()
+    SVS_DISPATCH_ISA_PROBE(requires(Avx == AVX_AVAILABILITY::AVX512))
     SVS_NOINLINE static float
     compute(const Ea* a, const Eb* b, lib::MaybeStatic<N> length = lib::MaybeStatic<N>()) {
         return generic_ip(a, b, length);

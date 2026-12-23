@@ -17,8 +17,9 @@
 #pragma once
 
 // svs
+#include "svs/core/distance/dispatch_probe.h"
+#include "svs/core/distance/dispatch_surface.h"
 #include "svs/core/logging.h"
-#include "svs/lib/preprocessor.h"
 
 // stl
 #include <atomic>
@@ -27,10 +28,19 @@
 
 namespace svs::distance::detail {
 
-inline constexpr std::string_view dispatch_warning_message =
-    "SVS: AVX512 host, but this distance kernel was compiled without AVX512; it runs "
-    "slower non-AVX512 code. Add AVX512 to the SVS dispatch surface or build with "
-    "-mavx512f. Set SVS_SUPPRESS_DISPATCH_WARNING=1 to silence.";
+// The advice depends on the dispatch surface, which is the same for the whole build.
+#if defined(SVS_ISA_LEVEL_AVX512)
+inline constexpr std::string_view dispatch_warning_format =
+    "SVS: AVX512 host, but distance kernel {} was compiled without AVX512 and runs slower "
+    "generic code. Expected for a type pair SVS does not dispatch; for a dispatched pair, "
+    "the SVS AVX512 object was built without AVX512 (SVS_NO_AVX512). "
+    "Set SVS_SUPPRESS_DISPATCH_WARNING=1 to silence.";
+#else
+inline constexpr std::string_view dispatch_warning_format =
+    "SVS: AVX512 host, but distance kernel {} was compiled without AVX512 and runs slower "
+    "generic code. Add AVX512 to the SVS dispatch surface or build with -mavx512f. "
+    "Set SVS_SUPPRESS_DISPATCH_WARNING=1 to silence.";
+#endif
 
 inline constexpr const char* dispatch_warning_env_name() {
     return "SVS_SUPPRESS_DISPATCH_WARNING";
@@ -44,35 +54,37 @@ inline bool suppression_requested(const char* value) {
 // Decision logic, separated from the global state so it can be tested directly.
 // Returns true if `sink` was invoked. `warned` makes the sink fire at most once.
 template <typename Sink>
-bool warn_once_if_needed(
-    bool host_has_avx512,
-    bool kernel_has_avx512,
-    bool suppressed,
-    std::atomic<bool>& warned,
-    Sink&& sink
-) {
-    if (!host_has_avx512 || kernel_has_avx512) {
-        return false;
-    }
+bool warn_once_if_needed(bool suppressed, std::atomic<bool>& warned, Sink&& sink) {
     if (warned.load(std::memory_order_relaxed) || warned.exchange(true)) {
         return false;
     }
     if (suppressed) {
         return false;
     }
-    sink(dispatch_warning_message);
+    sink();
     return true;
 }
 
-// Called at most once per process via `check_avx512_kernel`; the host has AVX512.
-[[gnu::cold, gnu::noinline]] inline void warn_avx512_dispatch_without_avx512_kernel() {
+// Takes `T` out of GCC's and Clang's "[... T = <type>]" in __PRETTY_FUNCTION__.
+constexpr std::string_view template_argument_name(std::string_view pretty) {
+    constexpr std::string_view key = "Kernel = ";
+    auto begin = pretty.find(key);
+    auto end = pretty.rfind(']');
+    if (begin == std::string_view::npos || end == std::string_view::npos || end < begin) {
+        return pretty;
+    }
+    begin += key.size();
+    return pretty.substr(begin, end - begin);
+}
+
+// Called once per non-AVX512 kernel; logs at most once per process. The host has AVX512.
+[[gnu::cold, gnu::noinline]] inline void
+warn_avx512_dispatch_without_avx512_kernel(std::string_view kernel) {
     static std::atomic<bool> warned{false};
     warn_once_if_needed(
-        true,
-        false,
         suppression_requested(std::getenv(dispatch_warning_env_name())),
         warned,
-        [](std::string_view message) { svs::logging::warn("{}", message); }
+        [kernel]() { svs::logging::warn(dispatch_warning_format, kernel); }
     );
 }
 
@@ -84,7 +96,9 @@ template <typename Kernel>
 [[gnu::cold, gnu::noinline]] void check_avx512_kernel_first_call() {
     avx512_kernel_checked<Kernel>.store(true, std::memory_order_relaxed);
     if (!Kernel::compiled_with_avx512()) {
-        warn_avx512_dispatch_without_avx512_kernel();
+        warn_avx512_dispatch_without_avx512_kernel(
+            template_argument_name(__PRETTY_FUNCTION__)
+        );
     }
 }
 
@@ -99,22 +113,11 @@ template <typename Kernel> inline void check_avx512_kernel() {
 
 } // namespace svs::distance::detail
 
-// Must not be inlined or constant-propagated into the caller: the answer has to come from
-// the object holding the kernel's explicit instantiation (see dispatch_surface.h).
-#if defined(__clang__)
-#define SVS_DISPATCH_PROBE_ATTRIBUTES [[gnu::noinline]]
-#else
-#define SVS_DISPATCH_PROBE_ATTRIBUTES [[gnu::noinline, gnu::noipa]]
-#endif
-
-// Member of every kernel the AVX512 branch can call, instantiated along with `compute`.
-#define SVS_DISPATCH_ISA_PROBE()                                       \
-    SVS_DISPATCH_PROBE_ATTRIBUTES static bool compiled_with_avx512() { \
-        return SVS_AVX512_F != 0;                                      \
-    }
-
 // Call in the AVX512 branch of a dispatcher with the kernel it is about to call. Opt out
-// with SVS_SUPPRESS_DISPATCH_WARNING=1, or compile with SVS_NO_DISPATCH_WARNING.
+// with SVS_SUPPRESS_DISPATCH_WARNING=1, or define SVS_NO_DISPATCH_WARNING program-wide.
+
+// The macro changes the inline dispatchers, so every TU must agree. SVS_NO_AVX512=ON
+// sets it on the svs target's interface, since the warning would fire on every call site.
 #if defined(SVS_NO_DISPATCH_WARNING)
 #define SVS_CHECK_AVX512_DISPATCH(Kernel) ((void)0)
 #else
