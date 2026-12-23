@@ -37,11 +37,13 @@
 #####   template`, and `supported_dim_list` follow automatically.
 #####
 ##### To add an ISA level:
-#####   1. Add a row to `SVS_ISA_LEVELS`.
-#####   2. Add a `SVS_TYPE_PAIRS_<enumerator>` list in
+#####   1. Add the enumerator to `AVX_AVAILABILITY` in
+#####      include/svs/core/distance/distance_core.h.
+#####   2. Add a row to `SVS_ISA_LEVELS`.
+#####   3. Add a `SVS_TYPE_PAIRS_<enumerator>` list in
 #####      include/svs/multi-arch/x86/preprocessor.h, listing the element-type
 #####      pairs that level has kernels for.
-#####   3. Add the level's translation unit at
+#####   4. Add the level's translation unit at
 #####      include/svs/multi-arch/x86/<infix>.cpp.
 #####   The object library and its compile flags follow from the row here. A
 #####   level without a type-pair list is a compile error, not an empty
@@ -51,6 +53,11 @@
 #####   Edit that level's `SVS_TYPE_PAIRS_<enumerator>` list in
 #####   include/svs/multi-arch/x86/preprocessor.h. Not configured here: a type
 #####   pair exists because an implementation exists for it.
+#####
+##### To remove an ISA level:
+#####   Delete its row. The dispatcher still branches to AVX2 and AVX512, so configure
+#####   warns for either one that is missing: its kernels then compile at the consumer's
+#####   own -march and hosts of that level run slower code.
 #####
 ##### To change a level's instruction budget:
 #####   Edit the middle field of its row in `SVS_ISA_LEVELS`, observing the
@@ -73,7 +80,7 @@ set(SVS_SUPPORTED_DIMS 64 96 100 128 160 200 512 768)
 ## NONE is not added; it only serves as a fallback and it will compile with
 ## the flags set by the consumer.
 ## Format is "ENUM|arch|infix", where
-##   - ENUM is the AVX_AVAILABILITY value from distance_core.h
+##   - ENUM is an AVX_AVAILABILITY enumerator with a SVS_TYPE_PAIRS_<ENUM> list; a wrong name fails to compile
 ##   - arch is the -march flag passed to the compiler
 ##   - infix is a **unique** string used for object and library names
 

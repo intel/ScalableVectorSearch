@@ -92,26 +92,6 @@ if(NOT SVS_ISA_LEVELS)
     message(FATAL_ERROR "SVS_ISA_LEVELS is empty in ${SVS_DISPATCH_SURFACE_FILE}.")
 endif()
 
-set(svs_distance_core_header
-    "${CMAKE_CURRENT_LIST_DIR}/../include/svs/core/distance/distance_core.h"
-)
-if(NOT EXISTS "${svs_distance_core_header}")
-    message(FATAL_ERROR
-        "Cannot find ${svs_distance_core_header} to read AVX_AVAILABILITY from."
-    )
-endif()
-file(READ "${svs_distance_core_header}" svs_distance_core_text)
-if(NOT svs_distance_core_text MATCHES "enum class AVX_AVAILABILITY[ \t\r\n]*{([^}]*)}")
-    message(FATAL_ERROR
-        "Cannot find 'enum class AVX_AVAILABILITY { ... }' in "
-        "${svs_distance_core_header}."
-    )
-endif()
-string(REPLACE "," ";" svs_legal_levels "${CMAKE_MATCH_1}")
-list(TRANSFORM svs_legal_levels STRIP)
-# NONE means "no level is present" and is only there as fallback
-list(REMOVE_ITEM svs_legal_levels "NONE")
-
 set(svs_seen_levels)
 set(svs_seen_infixes)
 set(svs_seen_archs)
@@ -133,16 +113,6 @@ foreach(level_spec IN LISTS SVS_ISA_LEVELS)
             "ISA level 'NONE' in SVS_ISA_LEVELS is not declarable: it means no "
             "level is present, so it has no translation unit and no object "
             "library for a row to name."
-        )
-    endif()
-
-    # unknown ISA
-    if(NOT level IN_LIST svs_legal_levels)
-        string(REPLACE ";" ", " svs_legal_levels_display "${svs_legal_levels}")
-        message(FATAL_ERROR
-            "Unknown ISA level '${level}' in SVS_ISA_LEVELS: not an enumerator "
-            "of svs::distance::AVX_AVAILABILITY in ${svs_distance_core_header} "
-            "(legal levels: ${svs_legal_levels_display})."
         )
     endif()
 
@@ -181,6 +151,19 @@ foreach(level_spec IN LISTS SVS_ISA_LEVELS)
     list(APPEND svs_seen_levels ${level})
     list(APPEND svs_seen_infixes ${infix})
     list(APPEND svs_seen_archs ${arch})
+endforeach()
+
+# The levels euclidean.h, inner_product.h and cosine.h branch to; keep in sync with them.
+foreach(dispatched_level AVX2 AVX512)
+    if(NOT dispatched_level IN_LIST svs_seen_levels)
+        message(WARNING
+            "${dispatched_level} is not in the SVS dispatch surface, but SVS still "
+            "dispatches to it. Its kernels are compiled at the consumer's own -march, so "
+            "${dispatched_level} machines run slower non-${dispatched_level} code. Add "
+            "${dispatched_level} to the surface (cmake/dispatch-surface.cmake) unless "
+            "this is intended."
+        )
+    endif()
 endforeach()
 
 cmake_policy(POP)

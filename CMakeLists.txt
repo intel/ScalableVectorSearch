@@ -91,6 +91,23 @@ add_library(svs::x86_options_base ALIAS svs_x86_options_base)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
     target_compile_options(svs_x86_options_base INTERFACE -march=x86-64 -mtune=generic)
     include("cmake/multi-arch.cmake")
+else()
+    if(DEFINED SVS_DISPATCH_SURFACE_FILE)
+        file(REAL_PATH "${SVS_DISPATCH_SURFACE_FILE}" given_surface_file
+             BASE_DIRECTORY "${CMAKE_BINARY_DIR}")
+        file(REAL_PATH "${PROJECT_SOURCE_DIR}/cmake/dispatch-surface.cmake" default_surface_file)
+        if(NOT given_surface_file STREQUAL default_surface_file)
+            message(WARNING
+                "SVS_DISPATCH_SURFACE_FILE is ignored on ${CMAKE_SYSTEM_PROCESSOR}: only x86 builds "
+                "generate a dispatch surface, so the committed default header is used."
+            )
+        endif()
+    endif()
+    # distance_core.h includes dispatch_surface.h on every host, but only x86 generates it.
+    install(
+        FILES "${PROJECT_SOURCE_DIR}/include/svs/core/distance/dispatch_surface.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svs/core/distance"
+    )
 endif()
 
 #####
