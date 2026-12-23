@@ -16,7 +16,8 @@
 # Runs cmake/validate-dispatch-surface.cmake over the fixtures in
 # tests/cmake/dispatch-surface and checks each verdict.
 #
-#   valid-*.cmake    must be accepted.
+#   valid-*.cmake    must be accepted, with no warning unless the fixture's
+#                    `# EXPECT-WARNING:` line gives a substring the output must contain.
 #   invalid-*.cmake  must be rejected, with a message containing the substring
 #                    given by that fixture's `# EXPECT-ERROR:` line.
 #
@@ -47,11 +48,20 @@ failures=0
 checked=0
 
 check_accepted() {
-    local fixture=$1 name=$2 output status
+    local fixture=$1 name=$2 output status expected_warning flat
+    expected_warning=$(sed -n 's/^# EXPECT-WARNING: *//p' "${fixture}")
     output=$(run_validator "${fixture}")
     status=$?
+    flat=$(printf '%s' "${output}" | flatten)
     if ((status != 0)); then
         echo "FAIL ${name}: expected to be accepted, but validation failed:" >&2
+        echo "${output}" | sed 's/^/    /' >&2
+        ((failures++))
+    elif [[ -n ${expected_warning} && ${flat} != *"${expected_warning}"* ]]; then
+        echo "FAIL ${name}: accepted, but the expected warning is missing: ${expected_warning}" >&2
+        ((failures++))
+    elif [[ -z ${expected_warning} && ${flat} == *Warning* ]]; then
+        echo "FAIL ${name}: accepted, but with an unexpected warning:" >&2
         echo "${output}" | sed 's/^/    /' >&2
         ((failures++))
     else
