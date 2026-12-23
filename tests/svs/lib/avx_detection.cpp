@@ -24,19 +24,19 @@
 CATCH_TEST_CASE("AVX detection", "[lib][lib-avx-detection]") {
     std::cout << "Checking AVX availability...\n";
     std::cout << "AVX2: " << std::boolalpha
-              << svs::detail::avx_runtime_flags.is_avx2_supported() << "\n";
+              << svs::detail::avx_runtime_flags().is_avx2_supported() << "\n";
     std::cout << "AVX512F: " << std::boolalpha
-              << svs::detail::avx_runtime_flags.is_avx512f_supported() << "\n";
+              << svs::detail::avx_runtime_flags().is_avx512f_supported() << "\n";
     std::cout << "AVX512VNNI: " << std::boolalpha
-              << svs::detail::avx_runtime_flags.is_avx512vnni_supported() << "\n";
+              << svs::detail::avx_runtime_flags().is_avx512vnni_supported() << "\n";
 
 #ifdef __x86_64__
     CATCH_SECTION("Patching") {
         auto& mutable_flags =
-            const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+            const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags());
         auto original = mutable_flags.avx512f;
         mutable_flags.avx512f = false;
-        CATCH_REQUIRE(svs::detail::avx_runtime_flags.is_avx512f_supported() == false);
+        CATCH_REQUIRE(svs::detail::avx_runtime_flags().is_avx512f_supported() == false);
         mutable_flags.avx512f = original;
     }
 #endif

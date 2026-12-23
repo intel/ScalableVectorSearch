@@ -16,13 +16,17 @@
 
 #pragma once
 
+#include "svs/lib/preprocessor.h"
+
 #include <dlfcn.h>
 
 namespace svs::detail {
 
 #ifdef __x86_64__
 struct AVXRuntimeFlags {
-    AVXRuntimeFlags() {
+    // Always inlined: per-ISA kernels construct one, and an out-of-line copy emitted there
+    // would be built at their -march and could be the copy the linker keeps.
+    SVS_FORCE_INLINE AVXRuntimeFlags() {
         unsigned int eax, ebx, ecx, edx;
 
         __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
@@ -54,6 +58,11 @@ struct AVXRuntimeFlags {
 };
 #endif
 
-inline const AVXRuntimeFlags avx_runtime_flags = {};
+// Detected on first use: an inline variable would run cpuid in every includer's static
+// initializer, including those of the per-ISA objects. Not const, so tests may patch it.
+inline const AVXRuntimeFlags& avx_runtime_flags() {
+    static AVXRuntimeFlags flags{};
+    return flags;
+}
 
 } // namespace svs::detail
