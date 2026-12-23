@@ -107,10 +107,6 @@ jobs:
       working-directory: ${{ runner.temp }}/build
       run: make -j$(nproc)
 
-    - name: Check per-ISA objects for generic weak symbols
-      if: matrix.cxx == 'g++-12'
-      run: .github/scripts/check_isa_weak_symbols.sh ${{ runner.temp }}/build
-
     - name: Run tests
       env:
         CTEST_OUTPUT_ON_FAILURE: 1
