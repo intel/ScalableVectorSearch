@@ -130,10 +130,10 @@ CATCH_TEMPLATE_TEST_CASE(
     CATCH_SECTION("Default") { run_test(); }
 
 #ifdef __x86_64__
-    if (svs::detail::avx_runtime_flags.is_avx512vnni_supported()) {
+    if (svs::detail::avx_runtime_flags().is_avx512vnni_supported()) {
         CATCH_SECTION("No AVX512VNNI") {
             auto& mutable_flags =
-                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags());
             auto original = mutable_flags;
             mutable_flags.avx512vnni = false;
             run_test();
@@ -141,10 +141,10 @@ CATCH_TEMPLATE_TEST_CASE(
         }
     }
 
-    if (svs::detail::avx_runtime_flags.is_avx512f_supported()) {
+    if (svs::detail::avx_runtime_flags().is_avx512f_supported()) {
         CATCH_SECTION("No AVX512F") {
             auto& mutable_flags =
-                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags());
             auto original = mutable_flags;
             mutable_flags.avx512vnni = false;
             mutable_flags.avx512f = false;
@@ -153,10 +153,10 @@ CATCH_TEMPLATE_TEST_CASE(
         }
     }
 
-    if (svs::detail::avx_runtime_flags.is_avx2_supported()) {
+    if (svs::detail::avx_runtime_flags().is_avx2_supported()) {
         CATCH_SECTION("No AVX2") {
             auto& mutable_flags =
-                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags());
             auto original = mutable_flags;
             mutable_flags.avx512vnni = false;
             mutable_flags.avx512f = false;
