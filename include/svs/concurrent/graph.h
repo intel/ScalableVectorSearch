@@ -27,6 +27,7 @@
 #include "svs/lib/concurrency/seqlock.h"
 #include "svs/lib/misc.h"
 #include "svs/lib/saveload.h"
+#include "svs/lib/scopeguard.h"
 #include "svs/lib/segmented_vector.h"
 #include "svs/lib/threads.h"
 
@@ -205,13 +206,12 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
     /// *Note*: As an implementation detail, this method doesn't mutate the actual adjacency
     /// list. Instead, it simply sets the number of neighbors to zero.
     ///
-    /// The complexity of this operation is `O(1)`.
+    /// `O(1)` without reverse edges. With them, ``i`` is also removed from the in-list of
+    /// each old neighbor, which costs the sum of their in-degrees.
     ///
     void clear_node(Idx i) {
         std::lock_guard lock{node_locks_[i]};
-        auto seq = seq_counters_[i].begin_write();
-        relaxed_store(data_.get_datum(i).front(), 0);
-        seq_counters_[i].end_write(seq);
+        replace_node_locked(i, std::span<const Idx>{});
     }
 
     ///
@@ -267,26 +267,16 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
     void replace_node(
         Idx i,
         std::span<const Idx> new_neighbors,
-        const std::unique_lock<SpinLock>& lock,
+        [[maybe_unused]] const std::unique_lock<SpinLock>& lock,
         const Eligible& eligible = {}
     ) {
-        if (try_replace_node(i, new_neighbors, lock, eligible)) {
-            return;
-        }
-        // Insertions still need their other neighbors when a new one is deleted.
-        const auto count = std::min<size_t>(max_degree_, new_neighbors.size());
-        std::vector<Idx> kept{};
-        for (Idx dst : new_neighbors.first(count)) {
-            if (has_edge(i, dst) || eligible(dst)) {
-                kept.push_back(dst);
-            }
-        }
-        try_replace_node_locked(i, lib::as_const_span(kept));
+        assert(lock.owns_lock() && lock.mutex() == &node_locks_[i]);
+        replace_node_locked(i, new_neighbors, eligible);
     }
 
-    /// Attempt to publish `new_neighbors` under the source node's `lock`. If `eligible`
+    /// Attempt to publish `new_neighbors` for `i` under its source `lock`. If `eligible`
     /// rejects a new neighbor after its reverse edge is recorded, return false with the
-    /// outgoing list of `i` intact so a consolidation can walk the original edges again.
+    /// original forward and reverse edges intact so consolidation can retry the walk.
     template <typename Eligible>
     [[nodiscard]] bool try_replace_node(
         Idx i,
@@ -295,7 +285,7 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         const Eligible& eligible
     ) {
         assert(lock.owns_lock() && lock.mutex() == &node_locks_[i]);
-        return try_replace_node_locked(i, new_neighbors, eligible);
+        return replace_node_locked(i, new_neighbors, eligible, OnRejection::KeepOriginal);
     }
 
     ///
@@ -368,6 +358,11 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
             return AddEdgeResult::AlreadyExists;
         }
 
+        // Recorded before the edge is visible, so R(dst) never misses it.
+        if (reverse_edges_) {
+            reverse_edges_->record(src, dst);
+        }
+
         auto seq = seq_counters_[src].begin_write();
 
         // Insert at the new location using atomic stores.
@@ -380,13 +375,6 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         relaxed_store(raw_data.front(), new_size);
 
         seq_counters_[src].end_write(seq);
-        if (reverse_edges_) {
-            if (!has_edge(dst, lib::narrow_cast<Idx>(src))) {
-                reverse_edges_->record(src, dst);
-            } else {
-                reverse_edges_->remove(dst, src);
-            }
-        }
         return AddEdgeResult::Added;
     }
 
@@ -406,12 +394,20 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
     data_type& get_data() { return data_; }
 
     // Resizeable API
+    /// Before a shrink, the caller removes every edge from or to the dropped rows, or turns
+    /// recording off and fixes the reverse edges itself.
     void unsafe_resize(size_t new_size) {
+        const size_t old_size = n_nodes();
         data_.resize(new_size);
         seq_counters_.resize(new_size);
         node_locks_.resize(new_size);
         if (reverse_edges_) {
             reverse_edges_->resize(new_size);
+        }
+        // A new row may hold garbage or an old list from before a shrink. clear_node()
+        // reads the old list to update the reverse edges, so every new row starts empty.
+        for (size_t i = old_size; i < new_size; ++i) {
+            relaxed_store(data_.get_datum(i).front(), 0);
         }
     }
     void add_node() { unsafe_resize(n_nodes() + 1); }
@@ -437,7 +433,7 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
     ///
     /// @brief Rebuild the reverse-edge index from the current (quiescent) graph.
     ///
-    /// Re-derives the asymmetric-only in-neighbor set
+    /// Re-derives the full in-neighbor list of every node.
     ///
     template <threads::ThreadPool Pool> void rebuild_reverse_edges(Pool& threadpool) {
         if (!reverse_edges_) {
@@ -450,11 +446,9 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
             [&](const auto& is, uint64_t /*tid*/) {
                 for (auto src : is) {
                     for (auto dst : get_node(lib::narrow_cast<Idx>(src))) {
-                        if (!has_edge(dst, lib::narrow_cast<Idx>(src))) {
-                            reverse_edges_->record(
-                                lib::narrow_cast<Idx>(src), lib::narrow_cast<Idx>(dst)
-                            );
-                        }
+                        reverse_edges_->record(
+                            lib::narrow_cast<Idx>(src), lib::narrow_cast<Idx>(dst)
+                        );
                     }
                 }
             }
@@ -528,12 +522,21 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
 
     template <typename Span> void replace_node_impl(Idx i, const Span& new_neighbors) {
         std::lock_guard lock{node_locks_[i]};
-        try_replace_node_locked(i, new_neighbors);
+        replace_node_locked(i, new_neighbors);
     }
 
+    // If a proposed neigbore was deleted during publication:
+    // 1. Insertion simply drop it.
+    // 2. Consolidation have to keep it and retry,
+    //    overwise the only navaigation node to a graph region may be lost
+    enum class OnRejection { KeepEligible, KeepOriginal };
+
     template <typename Span, typename Eligible = lib::ReturnsTrueType>
-    bool try_replace_node_locked(
-        Idx i, const Span& new_neighbors, const Eligible& eligible = {}
+    bool replace_node_locked(
+        Idx i,
+        const Span& new_neighbors,
+        const Eligible& eligible = {},
+        OnRejection on_rejection = OnRejection::KeepEligible
     ) {
         std::span<Idx> raw_data = data_.get_datum(i);
 
@@ -541,11 +544,20 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
         // handle the case where the caller passes in too many neighbors.
         Idx elements_to_copy =
             std::min(max_degree_, lib::narrow_cast<Idx>(new_neighbors.size()));
+        auto publish = [&](const auto& list, Idx size) {
+            auto seq = seq_counters_[i].begin_write();
+            for (Idx j = 0; j < size; ++j) {
+                relaxed_store(raw_data[1 + j], list[j]);
+            }
+            relaxed_store(raw_data[0], size);
+            seq_counters_[i].end_write(seq);
+        };
 
-        // [Exact list]
-        // std::vector<Idx> edges_to_remove;
-        // These scans only feed record() and the `eligible` check, so they run only
-        // while recording.
+        // R stays exact: a pair (i, dst) changes only in a writer of i, under the lock of
+        // i. A new edge is recorded before the publish, so R(dst) never misses it. A
+        // dropped edge is removed before the publish too, so a consolidation of dst can
+        // free dst while the old list still points at it. This is safe: without
+        // reuse_empty, only compaction reuses a freed slot, and it waits for this writer.
         if (reverse_edges_ && reverse_edges_->recording()) {
             Idx old_size = relaxed_load(raw_data[0]);
             old_size = std::min(old_size, max_degree_);
@@ -567,6 +579,18 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                 return false;
             };
 
+            // Until publication, only the new reverse entries are provisional. Undo them
+            // if eligibility or allocation prevents this replacement from completing.
+            Idx recorded_end = 0;
+            auto rollback = lib::make_dismissable_scope_guard([&]() noexcept {
+                for (Idx k = 0; k < recorded_end; ++k) {
+                    Idx dst = new_neighbors[k];
+                    if (!in_old(dst)) {
+                        reverse_edges_->remove(i, dst);
+                    }
+                }
+            });
+
             bool rejected = false;
             for (Idx k = 0; k < elements_to_copy; ++k) {
                 Idx dst = new_neighbors[k];
@@ -574,54 +598,43 @@ template <std::unsigned_integral Idx, data::MemoryDataset Data> class SimpleGrap
                     continue;
 
                 reverse_edges_->record(i, dst);
+                recorded_end = k + 1;
                 // The check must come after record(): see replace_node().
-                rejected = rejected || !eligible(dst);
-                // [Exact list]
-                // Commented lines with [Exact list] mark
-                // can be used to maintain exact reverse_edges list
-                // reverse_edges list would be exact for single thread.
-                // Need investigation for concurent case.
-                // if (!has_edge(dst, i)) {
-                //    reverse_edges_->record(i, dst);
-                // } else {
-                //     reverse_edges_->remove(dst, i);
-                // }
+                if (!rejected && !eligible(dst)) {
+                    if (on_rejection == OnRejection::KeepOriginal) {
+                        return false;
+                    }
+                    rejected = true;
+                }
             }
 
+            std::vector<Idx> kept{};
             if (rejected) {
-                return false;
+                kept.reserve(elements_to_copy);
+                for (Idx k = 0; k < elements_to_copy; ++k) {
+                    Idx dst = new_neighbors[k];
+                    if (in_old(dst) || eligible(dst)) {
+                        kept.push_back(dst);
+                    } else {
+                        reverse_edges_->remove(i, dst);
+                    }
+                }
             }
+            rollback.dismiss();
+
             for (Idx j = 0; j < old_size; ++j) {
                 Idx dst = relaxed_load(raw_data[1 + j]);
-                if (in_new(dst))
-                    continue;
-
-                // [Exact list]
-                // edges_to_remove.push_back(dst);
-
-                reverse_edges_->record(dst, i);
-                // [Exact list]
-                // if (has_edge(dst, i)) {
-                //     reverse_edges_->record(dst, i);
-                // }
+                if (!in_new(dst)) {
+                    reverse_edges_->remove(i, dst);
+                }
+            }
+            if (rejected) {
+                publish(kept, lib::narrow_cast<Idx>(kept.size()));
+                return true;
             }
         }
 
-        auto seq = seq_counters_[i].begin_write();
-        for (Idx j = 0; j < elements_to_copy; ++j) {
-            relaxed_store(raw_data[1 + j], new_neighbors[j]);
-        }
-        relaxed_store(raw_data[0], elements_to_copy);
-        seq_counters_[i].end_write(seq);
-
-        // If removing was done before seqlock write,
-        // concurent consolidation may observe the state
-        // with already removed reverse edge but not updated
-        // neighbors list
-        // [Exact list]
-        // for (Idx idx : edges_to_remove) {
-        //     reverse_edges_->remove(i, idx);
-        // }
+        publish(new_neighbors, elements_to_copy);
         return true;
     }
 

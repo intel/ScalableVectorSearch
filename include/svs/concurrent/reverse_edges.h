@@ -38,10 +38,10 @@ namespace svs::index::vamana::concurrent::graphs {
 /// `SegmentedVector`, with a per-node `SpinLock`. Every operation touches only the target
 /// node's list under its own lock.
 ///
-/// `R(n)` is a complete superset of `n`'s in-neighbors: `record` is called unconditionally
-/// on every created edge, so it may hold stale (edge later dropped) or duplicate entries,
-/// but never misses a live in-edge. Consolidation reads it to find who points at a deleted
-/// node, and prunes stale entries via `remove`/`reset_node`.
+/// `R(n)` holds exactly the in-neighbors of `n` while no writer runs, each once and in no
+/// particular order. A new edge is recorded before it is published. A dropped edge is
+/// removed just before the new list is published. Consolidation reads `R(d)` to find who
+/// points at a deleted node. Compaction updates it for the moved nodes.
 ///
 template <std::unsigned_integral Idx, typename Alloc = std::allocator<Idx>>
 class ReverseEdges {
@@ -74,27 +74,23 @@ class ReverseEdges {
     void set_recording(bool on) { recording_.store(on, std::memory_order_release); }
     bool recording() const { return recording_.load(std::memory_order_acquire); }
 
-    // lists are keeped sorted for fast binary search of elements.
     void record(Idx m, Idx n) {
         if (!recording_.load(std::memory_order_acquire)) {
             return;
         }
         std::lock_guard lock{locks_[n]};
         auto& list = lists_[n];
-        // lists_[n].push_back(m);
-        auto it = std::lower_bound(list.begin(), list.end(), m);
-        if (it != list.end() && *it == m)
-            return; // already present
-        list.insert(it, m);
+        list.push_back(m);
     }
 
     void remove(Idx m, Idx n) {
         std::lock_guard lock{locks_[n]};
         auto& list = lists_[n];
-        // list.erase(std::remove(list.begin(), list.end(), m), list.end());
-        auto it = std::lower_bound(list.begin(), list.end(), m);
-        if (it != list.end() && *it == m)
-            list.erase(it);
+        auto it = std::find(list.begin(), list.end(), m);
+        if (it != list.end()) {
+            *it = list.back();
+            list.pop_back();
+        }
     }
 
     template <typename Set, typename Deleted>
@@ -104,6 +100,30 @@ class ReverseEdges {
             if (!is_deleted(m)) {
                 out.insert(m);
             }
+        }
+    }
+
+    // Used by compaction while `recording` is off: they change R directly.
+
+    /// Set R(to) to R(from), with each entry mapped by `new_id_of`.
+    template <typename F> void copy_mapped(Idx from, Idx to, const F& new_id_of) {
+        list_type list(idx_alloc_);
+        {
+            std::lock_guard lock{locks_[from]};
+            list.reserve(lists_[from].size());
+            for (auto m : lists_[from]) {
+                list.push_back(new_id_of(m));
+            }
+        }
+        std::lock_guard lock{locks_[to]};
+        lists_[to].swap(list);
+    }
+
+    /// Map each entry of R(n) by `new_id_of`.
+    template <typename F> void remap(Idx n, const F& new_id_of) {
+        std::lock_guard lock{locks_[n]};
+        for (auto& m : lists_[n]) {
+            m = new_id_of(m);
         }
     }
 
