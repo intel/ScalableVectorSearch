@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -244,43 +246,76 @@ CATCH_TEST_CASE(
     run_benchmark<int8_t, int8_t, 0>(num_elements, -128, 127, 100);
 }
 
+namespace {
+// Stand-in kernel: counts probe calls to check the once-per-kernel gate.
+struct CountingKernel {
+    static inline int probe_calls = 0;
+    static bool compiled_with_avx512() {
+        ++probe_calls;
+        return true;
+    }
+};
+} // namespace
+
 CATCH_TEST_CASE("AVX512 dispatch warning", "[core][distance][dispatch]") {
     namespace detail = svs::distance::detail;
+    using svs::distance::AVX_AVAILABILITY;
     int count = 0;
-    auto sink = [&](std::string_view message) {
+    auto sink = [&]() { ++count; };
+
+    CATCH_SECTION("message") {
         CATCH_REQUIRE(
-            message.find("SVS_SUPPRESS_DISPATCH_WARNING") != std::string_view::npos
+            detail::dispatch_warning_format.find(detail::dispatch_warning_env_name()) !=
+            std::string_view::npos
         );
-        ++count;
-    };
-
-    CATCH_SECTION("kernel compiled with AVX512: no warning") {
-        std::atomic<bool> warned{false};
-        for (size_t i = 0; i < 3; ++i) {
-            CATCH_REQUIRE(!detail::warn_once_if_needed(true, true, false, warned, sink));
-        }
-        CATCH_REQUIRE(count == 0);
+        CATCH_REQUIRE(detail::dispatch_warning_format.find("{}") != std::string_view::npos);
+        constexpr std::string_view gcc = "void f() [with Kernel = A<1, B>]";
+        constexpr std::string_view clang = "void f() [Kernel = A<1, B>]";
+        CATCH_REQUIRE(detail::template_argument_name(gcc) == "A<1, B>");
+        CATCH_REQUIRE(detail::template_argument_name(clang) == "A<1, B>");
+        CATCH_REQUIRE(detail::template_argument_name("f()") == "f()");
     }
 
-    CATCH_SECTION("host without AVX512: no warning") {
+    CATCH_SECTION("exactly one warning per process flag") {
         std::atomic<bool> warned{false};
-        CATCH_REQUIRE(!detail::warn_once_if_needed(false, false, false, warned, sink));
-        CATCH_REQUIRE(count == 0);
-    }
-
-    CATCH_SECTION("kernel without AVX512 on AVX512 host: exactly one warning") {
-        std::atomic<bool> warned{false};
-        CATCH_REQUIRE(detail::warn_once_if_needed(true, false, false, warned, sink));
+        CATCH_REQUIRE(detail::warn_once_if_needed(false, warned, sink));
         for (size_t i = 0; i < 5; ++i) {
-            CATCH_REQUIRE(!detail::warn_once_if_needed(true, false, false, warned, sink));
+            CATCH_REQUIRE(!detail::warn_once_if_needed(false, warned, sink));
         }
         CATCH_REQUIRE(count == 1);
     }
 
     CATCH_SECTION("suppressed: no warning") {
         std::atomic<bool> warned{false};
-        CATCH_REQUIRE(!detail::warn_once_if_needed(true, false, true, warned, sink));
+        CATCH_REQUIRE(!detail::warn_once_if_needed(true, warned, sink));
+        CATCH_REQUIRE(!detail::warn_once_if_needed(false, warned, sink));
         CATCH_REQUIRE(count == 0);
+    }
+
+    CATCH_SECTION("probe runs once per kernel") {
+        for (size_t i = 0; i < 4; ++i) {
+            detail::check_avx512_kernel<CountingKernel>();
+        }
+        CATCH_REQUIRE(CountingKernel::probe_calls == 1);
+        CATCH_REQUIRE(detail::avx512_kernel_checked<CountingKernel>.load());
+    }
+
+    CATCH_SECTION("probe answers from where the kernel is compiled") {
+        // Outside the dispatch surface, so instantiated in this TU at its own flags.
+        CATCH_REQUIRE(
+            svs::distance::L2Impl<svs::Dynamic, double, double, AVX_AVAILABILITY::AVX512>::
+                compiled_with_avx512() == (SVS_AVX512_F != 0)
+        );
+#if defined(__x86_64__) && defined(SVS_ISA_LEVEL_AVX512) && \
+    !defined(SVS_NO_DISPATCH_WARNING)
+        // In the surface: the probe comes from the AVX512 object, whatever this TU's flags.
+        CATCH_REQUIRE(
+            svs::distance::L2Impl<svs::Dynamic, float, float, AVX_AVAILABILITY::AVX512>::
+                compiled_with_avx512()
+        );
+        CATCH_REQUIRE(svs::distance::L2Impl<128, int8_t, int8_t, AVX_AVAILABILITY::AVX512>::
+                          compiled_with_avx512());
+#endif
     }
 
     CATCH_SECTION("environment variable parsing") {
@@ -289,13 +324,18 @@ CATCH_TEST_CASE("AVX512 dispatch warning", "[core][distance][dispatch]") {
         CATCH_REQUIRE(!detail::suppression_requested("0"));
         CATCH_REQUIRE(detail::suppression_requested("1"));
 
-        setenv(detail::dispatch_warning_env_name(), "1", 1);
-        CATCH_REQUIRE(
-            detail::suppression_requested(std::getenv(detail::dispatch_warning_env_name()))
-        );
-        unsetenv(detail::dispatch_warning_env_name());
-        CATCH_REQUIRE(
-            !detail::suppression_requested(std::getenv(detail::dispatch_warning_env_name()))
-        );
+        const char* name = detail::dispatch_warning_env_name();
+        const char* previous = std::getenv(name);
+        std::optional<std::string> saved;
+        if (previous != nullptr) {
+            saved = previous;
+        }
+        setenv(name, "1", 1);
+        CATCH_REQUIRE(detail::suppression_requested(std::getenv(name)));
+        unsetenv(name);
+        CATCH_REQUIRE(!detail::suppression_requested(std::getenv(name)));
+        if (saved) {
+            setenv(name, saved->c_str(), 1);
+        }
     }
 }
