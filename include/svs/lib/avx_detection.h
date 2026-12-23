@@ -99,6 +99,14 @@ SVS_FORCE_INLINE const AVXRuntimeFlags* detected_avx_runtime_flags() {
 }
 #endif
 
+// For code in the per-ISA objects: a macro, so it emits no symbol there; reads the compiler
+// runtime's CPU features, which also require OS support for the AVX512 register state.
+#ifdef __x86_64__
+#define SVS_CPU_SUPPORTS_AVX512VNNI() __builtin_cpu_supports("avx512vnni")
+#else
+#define SVS_CPU_SUPPORTS_AVX512VNNI() false
+#endif
+
 // Detected on first use.
 SVS_FORCE_INLINE const AVXRuntimeFlags& avx_runtime_flags() {
     const auto* flags = detected_avx_runtime_flags();
