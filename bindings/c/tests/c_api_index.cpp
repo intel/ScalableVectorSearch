@@ -25,7 +25,14 @@
 
 // Standard library
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <set>
+#include <utility>
 #include <vector>
 
 CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]") {
@@ -655,6 +662,108 @@ CATCH_TEST_CASE("C API Index Build and Search", "[c_api][index][build][search]")
         svs_algorithm_free(algorithm);
         svs_error_free(error);
     }
+}
+
+CATCH_TEST_CASE("C API Index Search Parameters", "[c_api][index][search_params]") {
+    const size_t NUM_VECTORS = 100;
+    const size_t DIMENSION = 32;
+    const size_t BLOCK_SIZE = 1024 * 1024;
+    const size_t SEARCH_WINDOW_SIZE = 50;
+
+    std::vector<float> data;
+    generate_test_data(data, NUM_VECTORS, DIMENSION);
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm =
+        svs_algorithm_create_vamana(16, 32, SEARCH_WINDOW_SIZE, error);
+    CATCH_REQUIRE(algorithm != nullptr);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(builder != nullptr);
+
+    auto check = [&](bool dynamic) {
+        svs_index_h index =
+            dynamic ? svs_index_build_dynamic(
+                          builder, data.data(), nullptr, NUM_VECTORS, BLOCK_SIZE, error
+                      )
+                    : svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        const auto built = get_prefetch(index, error);
+
+        CATCH_REQUIRE(svs_index_get_search_params(nullptr, error) == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        svs_search_params_h params = svs_index_get_search_params(index, error);
+        CATCH_REQUIRE(params != nullptr);
+        size_t value = 0;
+        CATCH_REQUIRE(svs_search_params_vamana_get_window_size(params, &value, error));
+        CATCH_REQUIRE(value == SEARCH_WINDOW_SIZE);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(params, nullptr, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(params, nullptr, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        svs_search_params_free(params);
+
+        // Created parameters carry no prefetch settings.
+        params = svs_search_params_create_vamana(SEARCH_WINDOW_SIZE, error);
+        CATCH_REQUIRE(params != nullptr);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(params, &value, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(params, &value, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        // Set settings are read back, and searching with them leaves the index's own.
+        const std::pair<size_t, size_t> custom{built.first + 1, built.second + 1};
+        CATCH_REQUIRE(
+            svs_search_params_set_prefetch(params, custom.first, custom.second, error)
+        );
+        CATCH_REQUIRE(svs_search_params_get_prefetch_lookahead(params, &value, error));
+        CATCH_REQUIRE(value == custom.first);
+        CATCH_REQUIRE(svs_search_params_get_prefetch_step(params, &value, error));
+        CATCH_REQUIRE(value == custom.second);
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_topk(
+            index, data.data(), 1, 1, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_ok(error));
+        svs_search_results_free(&results);
+        CATCH_REQUIRE(get_prefetch(index, error) == built);
+        svs_search_params_free(params);
+
+        CATCH_REQUIRE_FALSE(svs_search_params_set_prefetch(nullptr, 1, 1, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_lookahead(nullptr, &value, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_search_params_get_prefetch_step(nullptr, &value, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+        // Saving and loading preserves the settings.
+        TempDir dir;
+        CATCH_REQUIRE(svs_index_save(index, dir.string().c_str(), error));
+        svs_index_h loaded =
+            dynamic
+                ? svs_index_load_dynamic(builder, dir.string().c_str(), BLOCK_SIZE, error)
+                : svs_index_load(builder, dir.string().c_str(), error);
+        CATCH_REQUIRE(loaded != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(get_prefetch(loaded, error) == built);
+
+        svs_index_free(loaded);
+        svs_index_free(index);
+    };
+
+    CATCH_SECTION("Static") { check(false); }
+    CATCH_SECTION("Dynamic") { check(true); }
+
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
 }
 
 CATCH_TEST_CASE("C API Threadpool Management", "[c_api][index][threadpool]") {
@@ -1428,6 +1537,14 @@ bool filter_below_threshold(void* self, size_t id) {
 float filter_rate_odd(void* /*self*/) { return 0.4f; }
 float filter_rate_low(void* /*self*/) { return 0.05f; }
 
+// ID filter callback: accepts its first checks, counted in `self`, and rejects the later
+// ones, whatever the ID.
+const size_t NUM_ACCEPTED_CHECKS = 250;
+bool filter_first_checks(void* self, size_t /*id*/) {
+    return static_cast<std::atomic<size_t>*>(self)->fetch_add(1) < NUM_ACCEPTED_CHECKS;
+}
+float filter_rate_half(void* /*self*/) { return 0.5f; }
+
 } // namespace
 
 CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") {
@@ -1439,8 +1556,8 @@ CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") 
 
     std::vector<float> data;
     std::vector<float> queries;
-    generate_test_data(data, NUM_VECTORS, DIMENSION);
-    generate_test_data(queries, NUM_QUERIES, DIMENSION);
+    generate_random_test_data(data, NUM_VECTORS, DIMENSION, 1);
+    generate_random_test_data(queries, NUM_QUERIES, DIMENSION, 2);
 
     CATCH_SECTION("Normal filter for odd IDs") {
         svs_error_h error = svs_error_create();
@@ -1586,4 +1703,673 @@ CATCH_TEST_CASE("C API Filtered Search topK", "[c_api][index][search][filter]") 
         svs_algorithm_free(algorithm);
         svs_error_free(error);
     }
+
+    CATCH_SECTION("Filter rate above the hit rate seen during the search") {
+        svs_error_h error = svs_error_create();
+
+        svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+        CATCH_REQUIRE(algorithm != nullptr);
+
+        svs_index_builder_h builder = svs_index_builder_create(
+            SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+        );
+        CATCH_REQUIRE(builder != nullptr);
+
+        bool success = svs_index_builder_set_threadpool(
+            builder, SVS_THREADPOOL_KIND_NATIVE, NUM_THREADS, error
+        );
+        CATCH_REQUIRE(success);
+
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        svs_search_params_h search_params = svs_search_params_create_vamana(50, error);
+        CATCH_REQUIRE(search_params != nullptr);
+
+        // The filter accepts the first checks of the search, which then sees the hit rate
+        // fall below the filter_rate estimate.
+        std::atomic<size_t> filter_checks{0};
+        svs_id_filter_interface_ops first_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_first_checks, filter_rate_half);
+        svs_id_filter_interface id_filter = SVS_MAKE_INTERFACE(&filter_checks, first_ops);
+
+        // The hit rate stops the search: the call fails and the rows keep the neighbors
+        // found until then.
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(svs_index_search_topk(
+            index,
+            queries.data(),
+            NUM_QUERIES,
+            K,
+            &results,
+            search_params,
+            &id_filter,
+            error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
+        CATCH_REQUIRE(
+            std::string(svs_error_get_message(error)) ==
+            "Search stopped: filter hit rate below filter_rate"
+        );
+        CATCH_REQUIRE(results.num_queries == NUM_QUERIES);
+
+        // The search gave up long before it had checked every vector for every query.
+        CATCH_REQUIRE(filter_checks > NUM_ACCEPTED_CHECKS);
+        CATCH_REQUIRE(filter_checks < NUM_QUERIES * NUM_VECTORS / 2);
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] <= K);
+        }
+
+        svs_search_results_free(&results);
+        svs_search_params_free(search_params);
+        svs_index_free(index);
+        svs_index_builder_free(builder);
+        svs_algorithm_free(algorithm);
+        svs_error_free(error);
+    }
+}
+
+namespace {
+// ID filter callback: accepts the IDs flagged in the `std::vector<bool>` stored in `self`.
+bool filter_in_set(void* self, size_t id) {
+    const auto& accepted = *static_cast<const std::vector<bool>*>(self);
+    return id < accepted.size() && accepted[id];
+}
+float filter_rate_40(void* /*self*/) { return 0.4f; }
+float filter_rate_none(void* /*self*/) { return 0.0f; }
+} // namespace
+
+CATCH_TEST_CASE(
+    "C API Filtered Search stops early on a low hit rate", "[c_api][index][search][filter]"
+) {
+    const size_t NUM_VECTORS = 1000;
+    const size_t DIMENSION = 32;
+    const size_t K = 10;
+    const size_t NUM_NEAR = 3;
+
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    std::vector<float> data(NUM_VECTORS * DIMENSION);
+    std::vector<float> query(DIMENSION);
+    for (auto& x : data) {
+        x = uniform(rng);
+    }
+    for (auto& x : query) {
+        x = uniform(rng);
+    }
+
+    // Rank the vectors by exact distance to the query. The filter accepts the NUM_NEAR
+    // nearest and the farthest 60%: random sampling sees a ~60% pass rate (above the
+    // 40% filter_rate), but nearly all of the query's nearest neighbors are rejected, so
+    // the hit rate seen while searching falls below the filter_rate.
+    std::vector<size_t> order(NUM_VECTORS);
+    std::iota(order.begin(), order.end(), size_t{0});
+    auto dist2 = [&](size_t id) {
+        float d = 0;
+        for (size_t j = 0; j < DIMENSION; ++j) {
+            const float diff = data[id * DIMENSION + j] - query[j];
+            d += diff * diff;
+        }
+        return d;
+    };
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return dist2(a) < dist2(b);
+    });
+    std::vector<bool> accepted(NUM_VECTORS, false);
+    for (size_t r = 0; r < NUM_NEAR; ++r) {
+        accepted[order[r]] = true;
+    }
+    for (size_t r = NUM_VECTORS * 4 / 10; r < NUM_VECTORS; ++r) {
+        accepted[order[r]] = true;
+    }
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 100, error);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(
+        svs_index_builder_set_threadpool(builder, SVS_THREADPOOL_KIND_NATIVE, 4, error)
+    );
+    svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+    CATCH_REQUIRE(index != nullptr);
+    svs_search_params_h params = svs_search_params_create_vamana(100, error);
+
+    auto run = [&](bool with_rate, svs_search_results_t* results) -> bool {
+        svs_id_filter_interface_ops ops =
+            with_rate ? svs_id_filter_interface_ops(
+                            SVS_INIT_ID_FILTER_OPS(filter_in_set, filter_rate_40)
+                        )
+                      : svs_id_filter_interface_ops(
+                            SVS_INIT_ID_FILTER_OPS(filter_in_set, filter_rate_none)
+                        );
+        svs_id_filter_interface filter = SVS_MAKE_INTERFACE(&accepted, ops);
+        return svs_index_search_topk(
+            index, query.data(), 1, K, results, params, &filter, error
+        );
+    };
+
+    // Without a filter_rate the search keeps going until it has K hits.
+    svs_search_results_t full = SVS_INIT_SEARCH_RESULTS();
+    CATCH_REQUIRE(run(false, &full));
+    CATCH_REQUIRE(full.total_results == K);
+    svs_search_results_free(&full);
+
+    // With filter_rate 0.4 the hit-rate check stops the search early: the hits found so
+    // far are returned, at most K and not necessarily the nearest, and the call reports
+    // SVS_ERROR_FILTER_TOO_STRICT, not the SVS_ERROR_CANCELLED of a cancel interface.
+    svs_search_results_t partial = SVS_INIT_SEARCH_RESULTS();
+    CATCH_REQUIRE_FALSE(run(true, &partial));
+    CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
+    CATCH_REQUIRE(
+        std::string(svs_error_get_message(error)) ==
+        "Search stopped: filter hit rate below filter_rate"
+    );
+    CATCH_REQUIRE(partial.offsets[1] == partial.total_results);
+    CATCH_REQUIRE(partial.total_results > 0);
+    CATCH_REQUIRE(partial.total_results <= K);
+    for (size_t i = 0; i < partial.total_results; ++i) {
+        CATCH_REQUIRE(partial.indices[i] < NUM_VECTORS);
+        CATCH_REQUIRE(accepted[partial.indices[i]]);
+    }
+    svs_search_results_free(&partial);
+
+    svs_search_params_free(params);
+    svs_index_free(index);
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
+}
+
+namespace {
+// Cancel interface state: counts its polls and returns true from poll number
+// `cancel_after` + 1.
+struct CancelState {
+    std::atomic<size_t> calls{0};
+    size_t cancel_after = static_cast<size_t>(-1);
+};
+
+bool cancel_after_polls(void* self) {
+    auto* state = static_cast<CancelState*>(self);
+    return state->calls.fetch_add(1) >= state->cancel_after;
+}
+} // namespace
+
+CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]") {
+    const size_t NUM_VECTORS = 1000;
+    const size_t NUM_QUERIES = 5;
+    const size_t DIMENSION = 32;
+    const size_t K = 10;
+    const size_t INVALID_ID = static_cast<size_t>(-1);
+
+    // Random data: the periodic generate_test_data() pattern has duplicate vectors, which
+    // starves a filtered search.
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    std::vector<float> data(NUM_VECTORS * DIMENSION);
+    std::vector<float> queries(NUM_QUERIES * DIMENSION);
+    for (auto& x : data) {
+        x = uniform(rng);
+    }
+    for (auto& x : queries) {
+        x = uniform(rng);
+    }
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 100, error);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(
+        svs_index_builder_set_threadpool(builder, SVS_THREADPOOL_KIND_NATIVE, 4, error)
+    );
+    svs_search_params_h params = svs_search_params_create_vamana(100, error);
+    svs_id_filter_interface_ops odd_ops =
+        SVS_INIT_ID_FILTER_OPS(filter_is_odd, filter_rate_odd);
+    svs_id_filter_interface odd_filter = SVS_MAKE_INTERFACE(nullptr, odd_ops);
+    svs_cancel_ops_t cancel_ops = SVS_INIT_CANCEL_OPS(cancel_after_polls);
+
+    auto set_cancel = [&](CancelState* state) {
+        svs_cancel_t cancel = SVS_MAKE_INTERFACE(state, cancel_ops);
+        CATCH_REQUIRE(svs_search_params_set_cancel(params, state ? &cancel : nullptr, error)
+        );
+    };
+
+    // Runs the cancel checks on one search: `search(results)` runs it, its rows hold at
+    // most `max_row` neighbors closer than `radius`, and `live(id)` says whether `id` may
+    // be returned.
+    auto check_search = [&](auto search, size_t max_row, float radius, auto live) {
+        svs_search_results_t expected = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(search(&expected));
+        CATCH_REQUIRE(expected.total_results > 0);
+
+        // An interface that never fires, or none, gives the same results.
+        CancelState never;
+        for (CancelState* state : {&never, static_cast<CancelState*>(nullptr)}) {
+            set_cancel(state);
+            svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+            CATCH_REQUIRE(search(&results));
+            CATCH_REQUIRE(results.total_results == expected.total_results);
+            for (size_t i = 0; i < expected.total_results; ++i) {
+                CATCH_REQUIRE(results.indices[i] == expected.indices[i]);
+                CATCH_REQUIRE(results.distances[i] == expected.distances[i]);
+            }
+            svs_search_results_free(&results);
+        }
+        CATCH_REQUIRE(never.calls.load() > 0);
+
+        // Cancelled before the search starts: no results.
+        CancelState always;
+        always.cancel_after = 0;
+        set_cancel(&always);
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(search(&results));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(
+            std::string(svs_error_get_message(error)) == "Search cancelled by callback"
+        );
+        CATCH_REQUIRE(results.total_results == 0);
+        svs_search_results_free(&results);
+
+        // Cancelled in the middle: only live IDs, never the invalid-neighbor marker.
+        CancelState mid;
+        mid.cancel_after = never.calls.load() / 2;
+        set_cancel(&mid);
+        results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(search(&results));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(results.total_results > 0);
+        CATCH_REQUIRE(results.offsets[NUM_QUERIES] == results.total_results);
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] <= max_row);
+        }
+        for (size_t i = 0; i < results.total_results; ++i) {
+            CATCH_REQUIRE(results.indices[i] != INVALID_ID);
+            CATCH_REQUIRE(live(results.indices[i]));
+            CATCH_REQUIRE(results.distances[i] < radius);
+        }
+        svs_search_results_free(&results);
+        svs_search_results_free(&expected);
+        set_cancel(nullptr);
+    };
+
+    // Runs the cancel checks on `index` for TopK and range search.
+    auto check = [&](svs_index_h index, svs_id_filter_i filter, auto live) {
+        auto topk = [&](svs_search_results_t* results) {
+            return svs_index_search_topk(
+                index, queries.data(), NUM_QUERIES, K, results, params, filter, error
+            );
+        };
+        check_search(topk, K, std::numeric_limits<float>::infinity(), live);
+
+        // A radius that holds the TopK neighbors of every query, so no row is empty.
+        svs_search_results_t nearest = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(topk(&nearest));
+        const float farthest =
+            *std::max_element(nearest.distances, nearest.distances + nearest.total_results);
+        const float radius = farthest * 1.01f;
+        svs_search_results_free(&nearest);
+        auto range = [&](svs_search_results_t* results) {
+            const bool ok = svs_index_search_range(
+                index,
+                queries.data(),
+                NUM_QUERIES,
+                radius,
+                2 * K,
+                results,
+                params,
+                filter,
+                error
+            );
+            // A cancelled range search keeps its rows sorted.
+            for (size_t q = 0; q < NUM_QUERIES; ++q) {
+                CATCH_REQUIRE(std::is_sorted(
+                    results->distances + results->offsets[q],
+                    results->distances + results->offsets[q + 1]
+                ));
+            }
+            return ok;
+        };
+        check_search(range, 2 * K, radius, live);
+    };
+
+    CATCH_SECTION("Static index") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        check(index, nullptr, [&](size_t id) { return id < NUM_VECTORS; });
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Static index, filtered") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        check(index, &odd_filter, [&](size_t id) { return id < NUM_VECTORS && id % 2; });
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Dynamic index with deletions") {
+        // Row i has external ID 5000 + i; every 5th vector is deleted.
+        std::vector<size_t> ids(NUM_VECTORS);
+        std::iota(ids.begin(), ids.end(), size_t{5000});
+        svs_index_h index = svs_index_build_dynamic(
+            builder, data.data(), ids.data(), NUM_VECTORS, 1024 * 1024, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+        std::vector<size_t> deleted;
+        for (size_t i = 0; i < NUM_VECTORS; i += 5) {
+            deleted.push_back(ids[i]);
+        }
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, deleted.data(), deleted.size(), nullptr, error
+        ));
+        check(index, nullptr, [&](size_t id) {
+            return id >= 5000 && id < 5000 + NUM_VECTORS && (id - 5000) % 5 != 0;
+        });
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Dynamic index with deletions, filtered") {
+        // Row i has external ID 5000 + i; every 5th vector is deleted, odd IDs pass.
+        std::vector<size_t> ids(NUM_VECTORS);
+        std::iota(ids.begin(), ids.end(), size_t{5000});
+        svs_index_h index = svs_index_build_dynamic(
+            builder, data.data(), ids.data(), NUM_VECTORS, 1024 * 1024, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+        std::vector<size_t> deleted;
+        for (size_t i = 0; i < NUM_VECTORS; i += 5) {
+            deleted.push_back(ids[i]);
+        }
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, deleted.data(), deleted.size(), nullptr, error
+        ));
+        check(index, &odd_filter, [&](size_t id) {
+            return id >= 5000 && id < 5000 + NUM_VECTORS && (id - 5000) % 5 != 0 && id % 2;
+        });
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("FINE_GRAIN index: invalid call reports its own error, not CANCELLED") {
+        std::vector<size_t> ids(NUM_VECTORS);
+        std::iota(ids.begin(), ids.end(), size_t{5000});
+        svs_dynamic_index_params_t dyn_params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+        dyn_params.blocksize_bytes = 1024 * 1024;
+        dyn_params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
+        svs_index_h index = svs_index_build_dynamic_ex(
+            builder, data.data(), ids.data(), NUM_VECTORS, &dyn_params, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+
+        CancelState always;
+        always.cancel_after = 0;
+        svs_cancel_t cancel = SVS_MAKE_INTERFACE(&always, cancel_ops);
+        CATCH_REQUIRE(svs_search_params_set_cancel(params, &cancel, error));
+
+        const float radius = 1.0f;
+        // More than one query is not supported: NOT_IMPLEMENTED even though the
+        // interface already fires.
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(svs_index_search_topk(
+            index, queries.data(), NUM_QUERIES, K, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_NOT_IMPLEMENTED);
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
+            index, queries.data(), NUM_QUERIES, radius, 0, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_NOT_IMPLEMENTED);
+        svs_search_results_free(&results);
+
+        // A valid single-query call is cancelled.
+        results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE_FALSE(svs_index_search_topk(
+            index, queries.data(), 1, K, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(results.total_results == 0);
+        CATCH_REQUIRE_FALSE(svs_index_search_range(
+            index, queries.data(), 1, radius, 0, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+        CATCH_REQUIRE(results.total_results == 0);
+        svs_search_results_free(&results);
+
+        CATCH_REQUIRE(svs_search_params_set_cancel(params, nullptr, error));
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Cancelled and a too strict filter: CANCELLED is reported") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        // 1% of the IDs pass, against an estimate of 40%: the hit rate stops both
+        // searches.
+        size_t threshold = NUM_VECTORS / 100;
+        svs_id_filter_interface_ops strict_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_below_threshold, filter_rate_odd);
+        svs_id_filter_interface strict = SVS_MAKE_INTERFACE(&threshold, strict_ops);
+        auto topk = [&](svs_search_results_t* results) {
+            return svs_index_search_topk(
+                index, queries.data(), NUM_QUERIES, K, results, params, &strict, error
+            );
+        };
+        auto range = [&](svs_search_results_t* results) {
+            return svs_index_search_range(
+                index,
+                queries.data(),
+                NUM_QUERIES,
+                100.0f,
+                0,
+                results,
+                params,
+                &strict,
+                error
+            );
+        };
+        for (auto search :
+             {std::function<bool(svs_search_results_t*)>(topk),
+              std::function<bool(svs_search_results_t*)>(range)}) {
+            svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+            CATCH_REQUIRE_FALSE(search(&results));
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_FILTER_TOO_STRICT);
+
+            CancelState always;
+            always.cancel_after = 0;
+            set_cancel(&always);
+            CATCH_REQUIRE_FALSE(search(&results));
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_CANCELLED);
+            CATCH_REQUIRE(results.total_results == 0);
+            set_cancel(nullptr);
+            svs_search_results_free(&results);
+        }
+        svs_index_free(index);
+    }
+
+    // No cancel: with fewer live points than k, each row holds exactly those points (no
+    // invalid-neighbor marker).
+    auto check_short = [&](svs_index_h index, size_t live, size_t first_id) {
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+        CATCH_REQUIRE(svs_index_search_topk(
+            index, queries.data(), NUM_QUERIES, K, &results, params, nullptr, error
+        ));
+        CATCH_REQUIRE(results.total_results == NUM_QUERIES * live);
+        for (size_t q = 0; q < NUM_QUERIES; ++q) {
+            CATCH_REQUIRE(results.offsets[q + 1] - results.offsets[q] == live);
+            std::set<size_t> seen;
+            for (size_t i = results.offsets[q]; i < results.offsets[q + 1]; ++i) {
+                CATCH_REQUIRE(results.indices[i] != INVALID_ID);
+                CATCH_REQUIRE(results.indices[i] >= first_id);
+                CATCH_REQUIRE(results.indices[i] < first_id + live);
+                seen.insert(results.indices[i]);
+            }
+            CATCH_REQUIRE(seen.size() == live);
+        }
+        svs_search_results_free(&results);
+    };
+
+    CATCH_SECTION("Static index with fewer vectors than k") {
+        svs_index_h index = svs_index_build(builder, data.data(), 5, error);
+        CATCH_REQUIRE(index != nullptr);
+        check_short(index, 5, 0);
+        svs_index_free(index);
+    }
+
+    CATCH_SECTION("Dynamic index with fewer live points than k") {
+        std::vector<size_t> ids(NUM_VECTORS);
+        std::iota(ids.begin(), ids.end(), size_t{5000});
+        svs_index_h index = svs_index_build_dynamic(
+            builder, data.data(), ids.data(), NUM_VECTORS, 1024 * 1024, error
+        );
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(
+            index, ids.data() + 5, NUM_VECTORS - 5, nullptr, error
+        ));
+        check_short(index, 5, 5000);
+        svs_index_free(index);
+    }
+
+    svs_search_params_free(params);
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
+}
+
+CATCH_TEST_CASE("C API Index IDs and Filter Hit Rate Check", "[c_api][index][filter]") {
+    const size_t NUM_VECTORS = 200;
+    const size_t DIMENSION = 16;
+    // Marks buffer slots the call must not write.
+    const size_t INVALID_TEST_ID = static_cast<size_t>(-1);
+    std::vector<float> data;
+    generate_random_test_data(data, NUM_VECTORS, DIMENSION, 3);
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(builder != nullptr);
+
+    // Reads every ID of `index` and checks them against `want`, in any order.
+    auto check_ids = [&](svs_index_h index, std::vector<size_t> want) {
+        size_t size = 0;
+        CATCH_REQUIRE(svs_index_get_size(index, &size, error));
+        CATCH_REQUIRE(size == want.size());
+
+        // Too small a buffer: nothing written, the size needed reported.
+        std::vector<size_t> ids(size, INVALID_TEST_ID);
+        size_t out_size = 0;
+        CATCH_REQUIRE_FALSE(
+            svs_index_get_all_ids(index, ids.data(), size - 1, &out_size, error)
+        );
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE(out_size == size);
+        CATCH_REQUIRE(std::count(ids.begin(), ids.end(), INVALID_TEST_ID) == size);
+
+        // A larger buffer than needed is fine.
+        ids.resize(size + 1, INVALID_TEST_ID);
+        CATCH_REQUIRE(svs_index_get_all_ids(index, ids.data(), ids.size(), &out_size, error)
+        );
+        CATCH_REQUIRE(out_size == size);
+        CATCH_REQUIRE(ids[size] == INVALID_TEST_ID);
+        ids.resize(size);
+        std::sort(ids.begin(), ids.end());
+        std::sort(want.begin(), want.end());
+        CATCH_REQUIRE(ids == want);
+    };
+
+    CATCH_SECTION("Static index") {
+        svs_index_h index = svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(index != nullptr);
+        std::vector<size_t> want(NUM_VECTORS);
+        std::iota(want.begin(), want.end(), size_t{0});
+        check_ids(index, want);
+
+        // Invalid arguments.
+        size_t out_size = 0;
+        size_t id = 0;
+        CATCH_REQUIRE_FALSE(svs_index_get_all_ids(nullptr, &id, 1, &out_size, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_index_get_all_ids(index, &id, 1, nullptr, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE_FALSE(svs_index_get_all_ids(index, nullptr, 1, &out_size, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        // With no buffer at all, the call reports the size needed.
+        CATCH_REQUIRE_FALSE(svs_index_get_all_ids(index, nullptr, 0, &out_size, error));
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        CATCH_REQUIRE(out_size == NUM_VECTORS);
+        svs_index_free(index);
+    }
+
+    for (auto sync_kind : {SVS_SYNC_KIND_NONE, SVS_SYNC_KIND_FINE_GRAIN}) {
+        CATCH_DYNAMIC_SECTION("Dynamic index with deletions, sync kind " << sync_kind) {
+            // Row i has external ID 3000 + 2 * i; every 3rd vector is deleted.
+            std::vector<size_t> ids(NUM_VECTORS);
+            for (size_t i = 0; i < NUM_VECTORS; ++i) {
+                ids[i] = 3000 + 2 * i;
+            }
+            svs_dynamic_index_params_t dyn_params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+            dyn_params.blocksize_bytes = 1024 * 1024;
+            dyn_params.sync_kind = sync_kind;
+            svs_index_h index = svs_index_build_dynamic_ex(
+                builder, data.data(), ids.data(), NUM_VECTORS, &dyn_params, error
+            );
+            CATCH_REQUIRE(index != nullptr);
+            std::vector<size_t> want;
+            for (size_t i = 0; i < NUM_VECTORS; ++i) {
+                if (i % 3 == 0) {
+                    CATCH_REQUIRE(
+                        svs_index_dynamic_delete_points(index, &ids[i], 1, nullptr, error)
+                    );
+                } else {
+                    want.push_back(ids[i]);
+                }
+            }
+            check_ids(index, want);
+            svs_index_free(index);
+        }
+    }
+
+    CATCH_SECTION("Filter hit rate check") {
+        std::vector<size_t> odd_ids;
+        std::vector<size_t> even_ids;
+        for (size_t id = 0; id < 400; ++id) {
+            (id % 2 ? odd_ids : even_ids).push_back(id);
+        }
+        std::vector<size_t> half_ids(400);
+        std::iota(half_ids.begin(), half_ids.end(), size_t{0});
+
+        // filter_rate_odd estimates 40% for a filter that passes the odd IDs.
+        svs_id_filter_interface_ops odd_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_is_odd, filter_rate_odd);
+        svs_id_filter_interface odd = SVS_MAKE_INTERFACE(nullptr, odd_ops);
+        CATCH_REQUIRE(
+            svs_id_filter_hit_rate_sufficient(&odd, odd_ids.data(), odd_ids.size())
+        );
+        CATCH_REQUIRE(
+            svs_id_filter_hit_rate_sufficient(&odd, half_ids.data(), half_ids.size())
+        );
+        CATCH_REQUIRE_FALSE(
+            svs_id_filter_hit_rate_sufficient(&odd, even_ids.data(), even_ids.size())
+        );
+        // No IDs: nothing to judge.
+        CATCH_REQUIRE(svs_id_filter_hit_rate_sufficient(&odd, nullptr, 0));
+
+        // A rate equal to the estimate is enough.
+        svs_id_filter_interface_ops half_ops =
+            SVS_INIT_ID_FILTER_OPS(filter_is_odd, filter_rate_half);
+        svs_id_filter_interface half = SVS_MAKE_INTERFACE(nullptr, half_ops);
+        CATCH_REQUIRE(
+            svs_id_filter_hit_rate_sufficient(&half, half_ids.data(), half_ids.size())
+        );
+
+        // Without an estimate, any rate is enough.
+        svs_id_filter_interface_ops no_rate_ops = SVS_INIT_ID_FILTER_OPS(filter_is_odd);
+        svs_id_filter_interface no_rate = SVS_MAKE_INTERFACE(nullptr, no_rate_ops);
+        CATCH_REQUIRE(
+            svs_id_filter_hit_rate_sufficient(&no_rate, even_ids.data(), even_ids.size())
+        );
+    }
+
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
 }

@@ -25,6 +25,12 @@
 
 // Standard library
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <regex>
+#include <string>
+#include <utility>
 #include <vector>
 
 CATCH_TEST_CASE("C API Index Conversion", "[c_api][index][convert]") {
@@ -810,4 +816,191 @@ CATCH_TEST_CASE("C API Dynamic Index Conversion", "[c_api][index][dynamic][conve
         svs_algorithm_free(algorithm);
         svs_error_free(error);
     }
+}
+
+// Prefetch settings are estimated from the per-vector size of the stored data, so a
+// conversion that changes the storage must re-estimate them instead of inheriting the
+// source's.
+CATCH_TEST_CASE("C API Index Conversion Prefetch", "[c_api][index][convert]") {
+    const size_t NUM_VECTORS = 100;
+    // 256 dimensions put fp32 (1 KiB per vector) and fp16 (512 B per vector) in
+    // different prefetch estimate brackets.
+    const size_t DIMENSION = 256;
+    const size_t NUM_THREADS = 4;
+    const size_t BLOCK_SIZE = 1024 * 1024;
+    const size_t NUM_QUERIES = 10;
+    const size_t K = 5;
+
+    std::vector<float> data;
+    generate_test_data(data, NUM_VECTORS, DIMENSION);
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+    CATCH_REQUIRE(algorithm != nullptr);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(builder != nullptr);
+    CATCH_REQUIRE(svs_index_builder_set_threadpool(
+        builder, SVS_THREADPOOL_KIND_NATIVE, NUM_THREADS, error
+    ));
+    svs_storage_h fp32 = svs_storage_create_simple(SVS_DATA_TYPE_FLOAT32, error);
+    CATCH_REQUIRE(fp32 != nullptr);
+    svs_storage_h fp16 = svs_storage_create_simple(SVS_DATA_TYPE_FLOAT16, error);
+    CATCH_REQUIRE(fp16 != nullptr);
+
+    auto check = [&](bool dynamic) {
+        auto build = [&]() {
+            svs_index_h index =
+                dynamic ? svs_index_build_dynamic(
+                              builder, data.data(), nullptr, NUM_VECTORS, BLOCK_SIZE, error
+                          )
+                        : svs_index_build(builder, data.data(), NUM_VECTORS, error);
+            CATCH_REQUIRE(index != nullptr);
+            CATCH_REQUIRE(svs_error_ok(error));
+            return index;
+        };
+
+        CATCH_REQUIRE(svs_index_builder_set_storage(builder, fp16, error));
+        svs_index_h reference = build();
+
+        CATCH_REQUIRE(svs_index_builder_set_storage(builder, fp32, error));
+        svs_index_h src_index = build();
+
+        CATCH_REQUIRE(svs_index_builder_set_storage(builder, fp16, error));
+        svs_index_h copy_index =
+            dynamic ? svs_index_convert_dynamic(builder, src_index, BLOCK_SIZE, error)
+                    : svs_index_convert(builder, src_index, error);
+        CATCH_REQUIRE(copy_index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+
+        const auto expected = get_prefetch(reference, error);
+        // Guards the test itself: if both storages estimate the same settings, the
+        // comparison below cannot detect settings inherited from the source.
+        CATCH_REQUIRE(get_prefetch(src_index, error) != expected);
+        CATCH_REQUIRE(get_prefetch(copy_index, error) == expected);
+
+        // A search applies the prefetch settings of the parameters it is given, here
+        // the source's, which differ from the searched index's. Prefetching affects
+        // only throughput, so the results must match a search with the index's own.
+        auto search = [&](svs_search_params_h params) {
+            svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
+            CATCH_REQUIRE(svs_index_search_topk(
+                copy_index, data.data(), NUM_QUERIES, K, &results, params, nullptr, error
+            ));
+            CATCH_REQUIRE(svs_error_ok(error));
+            std::vector<size_t> indices(
+                results.indices, results.indices + results.total_results
+            );
+            svs_search_results_free(&results);
+            return indices;
+        };
+        svs_search_params_h src_params = svs_index_get_search_params(src_index, error);
+        CATCH_REQUIRE(src_params != nullptr);
+        CATCH_REQUIRE(search(src_params) == search(nullptr));
+        svs_search_params_free(src_params);
+
+        svs_index_free(copy_index);
+        svs_index_free(src_index);
+        svs_index_free(reference);
+    };
+
+    CATCH_SECTION("Static") { check(false); }
+    CATCH_SECTION("Dynamic") { check(true); }
+
+    svs_storage_free(fp16);
+    svs_storage_free(fp32);
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
+}
+
+CATCH_TEST_CASE("C API Index Conversion Keeps Prefetch", "[c_api][index][convert]") {
+    const size_t NUM_VECTORS = 100;
+    // 32 dimensions put fp32 (128 B per vector) and fp16 (64 B per vector) in the same
+    // prefetch estimate bracket, so conversion must keep the source's settings.
+    const size_t DIMENSION = 32;
+    const size_t NUM_THREADS = 4;
+    const size_t BLOCK_SIZE = 1024 * 1024;
+    // Differ from every estimate, so they can only come from the saved config.
+    const std::pair<size_t, size_t> SAVED_PREFETCH{3, 2};
+
+    std::vector<float> data;
+    generate_test_data(data, NUM_VECTORS, DIMENSION);
+
+    svs_error_h error = svs_error_create();
+    svs_algorithm_h algorithm = svs_algorithm_create_vamana(16, 32, 50, error);
+    CATCH_REQUIRE(algorithm != nullptr);
+    svs_index_builder_h builder = svs_index_builder_create(
+        SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION, algorithm, error
+    );
+    CATCH_REQUIRE(builder != nullptr);
+    CATCH_REQUIRE(svs_index_builder_set_threadpool(
+        builder, SVS_THREADPOOL_KIND_NATIVE, NUM_THREADS, error
+    ));
+    svs_storage_h fp32 = svs_storage_create_simple(SVS_DATA_TYPE_FLOAT32, error);
+    CATCH_REQUIRE(fp32 != nullptr);
+    svs_storage_h fp16 = svs_storage_create_simple(SVS_DATA_TYPE_FLOAT16, error);
+    CATCH_REQUIRE(fp16 != nullptr);
+
+    // The C API cannot set an index's own prefetch settings, so they are set in the
+    // saved config, which loading restores.
+    auto set_saved_prefetch = [&](const std::filesystem::path& dir) {
+        const auto config = dir / "config" / "svs_config.toml";
+        std::ifstream in(config);
+        std::string text{std::istreambuf_iterator<char>(in), {}};
+        in.close();
+        const auto replace = [&](const std::string& key, size_t value) {
+            const std::regex pattern(key + " = [0-9]+");
+            CATCH_REQUIRE(std::regex_search(text, pattern));
+            text = std::regex_replace(text, pattern, key + " = " + std::to_string(value));
+        };
+        replace("prefetch_lookahead", SAVED_PREFETCH.first);
+        replace("prefetch_step", SAVED_PREFETCH.second);
+        std::ofstream(config) << text;
+    };
+
+    auto check = [&](bool dynamic) {
+        CATCH_REQUIRE(svs_index_builder_set_storage(builder, fp32, error));
+        svs_index_h built =
+            dynamic ? svs_index_build_dynamic(
+                          builder, data.data(), nullptr, NUM_VECTORS, BLOCK_SIZE, error
+                      )
+                    : svs_index_build(builder, data.data(), NUM_VECTORS, error);
+        CATCH_REQUIRE(built != nullptr);
+        CATCH_REQUIRE(get_prefetch(built, error) != SAVED_PREFETCH);
+
+        TempDir dir;
+        CATCH_REQUIRE(svs_index_save(built, dir.string().c_str(), error));
+        svs_index_free(built);
+        set_saved_prefetch(dir.path());
+
+        svs_index_h src_index =
+            dynamic
+                ? svs_index_load_dynamic(builder, dir.string().c_str(), BLOCK_SIZE, error)
+                : svs_index_load(builder, dir.string().c_str(), error);
+        CATCH_REQUIRE(src_index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(get_prefetch(src_index, error) == SAVED_PREFETCH);
+
+        CATCH_REQUIRE(svs_index_builder_set_storage(builder, fp16, error));
+        svs_index_h copy_index =
+            dynamic ? svs_index_convert_dynamic(builder, src_index, BLOCK_SIZE, error)
+                    : svs_index_convert(builder, src_index, error);
+        CATCH_REQUIRE(copy_index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        CATCH_REQUIRE(get_prefetch(copy_index, error) == SAVED_PREFETCH);
+
+        svs_index_free(copy_index);
+        svs_index_free(src_index);
+    };
+
+    CATCH_SECTION("Static") { check(false); }
+    CATCH_SECTION("Dynamic") { check(true); }
+
+    svs_storage_free(fp16);
+    svs_storage_free(fp32);
+    svs_index_builder_free(builder);
+    svs_algorithm_free(algorithm);
+    svs_error_free(error);
 }

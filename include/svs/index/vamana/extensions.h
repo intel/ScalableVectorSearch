@@ -24,8 +24,12 @@
 #include "svs/index/vamana/greedy_search.h"
 #include "svs/lib/invoke.h"
 #include "svs/lib/misc.h"
+#include "svs/lib/neighbor.h"
 #include "svs/lib/preprocessor.h"
 #include "svs/lib/threads.h"
+#include "svs/lib/type_traits.h"
+
+#include <type_traits>
 
 namespace svs::index::vamana::extensions {
 
@@ -410,39 +414,45 @@ struct VamanaSingleSearchType {
         typename SearchBuffer,
         typename Scratch,
         typename Query,
-        typename Search,
-        typename Index>
+        typename Search>
     void operator()(
         const Data& data,
         SearchBuffer& search_buffer,
         Scratch& scratch,
         const Query& query,
-        const Search& search,
-        const Index& index,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Search& search
     ) const {
-        svs::svs_invoke(*this, data, search_buffer, scratch, query, search, index, cancel);
+        svs::svs_invoke(*this, data, search_buffer, scratch, query, search);
     }
 };
 
-/// In rare cases, the search buffer may not be filled with enough results.
-/// This can occur in dynamic indexes when many vectors have been deleted
-/// and the graph becomes sparsely connected. It's a corner case and should
-/// not happen frequently, but when it does, we may need to supplement the buffer
-/// with additional results.
+/// Top up a search buffer holding fewer valid results than its search window by a linear
+/// scan of the index. The batch iterator needs it: its search continues from the candidates
+/// kept by the previous batch and can run out of them before the index is exhausted.
+///
+/// The top-up is skipped, or stopped early, if ``cancel`` returns ``true``, so that a
+/// cancelled search keeps the candidates it found before being interrupted.
 template <typename Index, typename SearchBuffer, typename Query>
 void check_and_supplement_search_buffer(
-    const Index& index, SearchBuffer& search_buffer, const Query& query
+    const Index& index,
+    SearchBuffer& search_buffer,
+    const Query& query,
+    const lib::DefaultPredicate& cancel = lib::ReturnsFalseType{}
 ) {
-    if (search_buffer.valid() < search_buffer.target_window() &&
-        search_buffer.valid() < index.size()) {
+    if constexpr (requires { index.supplement_search_buffer(search_buffer, query); }) {
+        // The index tops the buffer up itself.
+        if (!cancel()) {
+            index.supplement_search_buffer(search_buffer, query);
+        }
+    } else if (search_buffer.valid() < search_buffer.target_window() &&
+               search_buffer.valid() < index.size() && !cancel()) {
         search_buffer.sort();
         for (auto external_id : index.external_ids()) {
             auto internal_id = index.translate_external_id(external_id);
             auto dist = index.get_distance(external_id, query);
             auto builder = index.internal_search_builder();
             search_buffer.insert(builder(internal_id, dist));
-            if (search_buffer.valid() >= search_buffer.target_window()) {
+            if (search_buffer.valid() >= search_buffer.target_window() || cancel()) {
                 break;
             }
         }
@@ -452,36 +462,50 @@ void check_and_supplement_search_buffer(
 /// Customization point object for processing single queries.
 inline constexpr VamanaSingleSearchType single_search{};
 
-/// In this function, cancel does not need to be called since search will call cancel
-/// However, lvq requires cancel to be called to skip reranking
-/// Here we have cancel to make the interface consistent with lvq
+// Default Implementation
 template <
     typename Data,
     typename SearchBuffer,
     typename Distance,
     typename Query,
-    typename Search,
-    typename Index>
+    typename Search>
 SVS_FORCE_INLINE void svs_invoke(
     svs::tag_t<single_search>,
     const Data& SVS_UNUSED(dataset),
     SearchBuffer& search_buffer,
     Distance& distance,
     const Query& query,
-    const Search& search,
-    const Index& index,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Search& search
 ) {
-    // Check if request to cancel the search
-    if (cancel()) {
-        return;
-    }
     // Perform graph search.
     auto accessor = data::GetDatumAccessor();
     search(query, accessor, distance, search_buffer);
+}
 
-    if constexpr (Index::needs_id_translation) {
-        check_and_supplement_search_buffer(index, search_buffer, query);
+///
+/// @brief Copy the results of ``search_buffer`` into row ``query`` of ``result``.
+///
+/// At most ``result.n_neighbors()`` entries are copied. If the buffer holds fewer entries
+/// (a cancelled search, an index with fewer than k points, many deletions), the rest of
+/// the row is padded with the invalid-neighbor marker
+/// (``type_traits::sentinel_v<Neighbor<I>, Cmp>``: the largest ``I`` as the id and the
+/// worst distance).
+///
+template <typename SearchBuffer, std::integral I>
+void copy_results(
+    const SearchBuffer& search_buffer, QueryResultView<I>& result, size_t query
+) {
+    size_t num_neighbors = result.n_neighbors();
+    size_t found = std::min(search_buffer.size(), num_neighbors);
+
+    for (size_t j = 0; j < found; ++j) {
+        result.set(search_buffer[j], query, j);
+    }
+
+    constexpr auto marker =
+        type_traits::sentinel_v<Neighbor<I>, typename SearchBuffer::compare_type>;
+    for (size_t j = found; j < num_neighbors; ++j) {
+        result.set(marker, query, j);
     }
 }
 
@@ -520,8 +544,7 @@ struct VamanaPerThreadBatchSearchType {
         typename Scratch,
         data::ImmutableMemoryDataset Queries,
         std::integral I,
-        typename Search,
-        typename Index>
+        typename Search>
     SVS_FORCE_INLINE void operator()(
         const Data& data,
         SearchBuffer& search_buffer,
@@ -529,21 +552,10 @@ struct VamanaPerThreadBatchSearchType {
         const Queries& queries,
         QueryResultView<I>& result,
         threads::UnitRange<size_t> thread_indices,
-        const Search& search,
-        const Index& index,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Search& search
     ) const {
         svs::svs_invoke(
-            *this,
-            data,
-            search_buffer,
-            scratch,
-            queries,
-            result,
-            thread_indices,
-            search,
-            index,
-            cancel
+            *this, data, search_buffer, scratch, queries, result, thread_indices, search
         );
     }
 };
@@ -558,8 +570,7 @@ template <
     typename Distance,
     typename Queries,
     std::integral I,
-    typename Search,
-    typename Index>
+    typename Search>
 void svs_invoke(
     svs::tag_t<per_thread_batch_search>,
     const Data& dataset,
@@ -568,26 +579,93 @@ void svs_invoke(
     const Queries& queries,
     QueryResultView<I>& result,
     threads::UnitRange<size_t> thread_indices,
-    const Search& search,
-    const Index& index,
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Search& search
 ) {
     // Fallback implementation
-    size_t num_neighbors = result.n_neighbors();
     for (auto i : thread_indices) {
-        // Check if request to cancel the search
-        if (cancel()) {
-            return;
-        }
         // Perform search - results will be queued in the search buffer.
-        single_search(
-            dataset, search_buffer, distance, queries.get_datum(i), search, index, cancel
-        );
+        single_search(dataset, search_buffer, distance, queries.get_datum(i), search);
 
         // Copy back results.
-        for (size_t j = 0; j < num_neighbors; ++j) {
-            result.set(search_buffer[j], i, j);
-        }
+        copy_results(search_buffer, result, i);
+    }
+}
+
+///
+/// @brief Customization point for the range search of a batch of queries on one thread.
+///
+/// Extend it for datasets whose search works on approximate distances that are corrected
+/// afterwards: such a dataset may let the search follow a radius of its own with
+/// ``RangeBuffer::set_search_radius()``.
+///
+struct VamanaPerThreadRangeSearchType {
+    ///
+    /// @brief Dispatch to the implementation for the range search of a batch of queries.
+    ///
+    /// @param data The dataset being queried.
+    /// @param search_buffer The ``RangeBuffer`` to pass to the ``search`` functor.
+    /// @param scratch The scratch space returned by
+    ///        ``svs::index::vamana::extensions::per_thread_batch_search_setup()``.
+    /// @param queries The global batch of queries.
+    /// @param thread_indices The entries in ``queries`` that this function is responsible
+    ///        for handling.
+    /// @param search A functor for processing a single query and storing the results in
+    ///        the ``search_buffer`` argument. See the documentation for
+    ///        ``svs::index::vamana::extensions::VamanaSingleSearchType`` for details on
+    ///        the signature of ``search``.
+    /// @param collect A functor taking no arguments that reads the results of a query
+    ///        from ``search_buffer``.
+    ///
+    /// This function is expected to search for the queries of ``thread_indices`` in
+    /// their order and to call ``collect()`` after each of them, when ``search_buffer``
+    /// holds the candidates of the query with their final distances, sorted.
+    ///
+    template <
+        data::ImmutableMemoryDataset Data,
+        typename SearchBuffer,
+        typename Scratch,
+        data::ImmutableMemoryDataset Queries,
+        typename Search,
+        typename Collect>
+    SVS_FORCE_INLINE void operator()(
+        const Data& data,
+        SearchBuffer& search_buffer,
+        Scratch& scratch,
+        const Queries& queries,
+        threads::UnitRange<size_t> thread_indices,
+        const Search& search,
+        const Collect& collect
+    ) const {
+        svs::svs_invoke(
+            *this, data, search_buffer, scratch, queries, thread_indices, search, collect
+        );
+    }
+};
+
+/// @brief Customization point object for range search.
+inline constexpr VamanaPerThreadRangeSearchType per_thread_range_search{};
+
+// Default Implementation
+template <
+    typename Data,
+    typename SearchBuffer,
+    typename Distance,
+    typename Queries,
+    typename Search,
+    typename Collect>
+void svs_invoke(
+    svs::tag_t<per_thread_range_search>,
+    const Data& dataset,
+    SearchBuffer& search_buffer,
+    Distance& distance,
+    const Queries& queries,
+    threads::UnitRange<size_t> thread_indices,
+    const Search& search,
+    const Collect& collect
+) {
+    for (auto i : thread_indices) {
+        single_search(dataset, search_buffer, distance, queries.get_datum(i), search);
+        collect();
     }
 }
 

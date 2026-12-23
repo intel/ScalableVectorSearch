@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -33,12 +34,16 @@
 #include "svs/core/recall.h"
 #include "svs/lib/spinlock.h"
 #include "svs/lib/timing.h"
+#include "svs/orchestrators/concurrent_dynamic_vamana.h"
 
 // catch2
+#include "catch2/catch_template_test_macros.hpp"
 #include "catch2/catch_test_macros.hpp"
+#include "catch2/matchers/catch_matchers_string.hpp"
 #include <catch2/catch_approx.hpp>
 
 // tests
+#include "tests/utils/filtered_search.h"
 #include "tests/utils/test_dataset.h"
 #include "tests/utils/utils.h"
 
@@ -565,6 +570,127 @@ CATCH_TEST_CASE(
             }
         }
     }
+
+    CATCH_SECTION("Save keeps deleted and empty slots") {
+        // Ids [0, 100) are consolidated (Empty slots) but the index is not compacted;
+        // ids [200, 300) are soft-deleted (Deleted slots).
+        std::vector<size_t> consolidated(100);
+        std::iota(consolidated.begin(), consolidated.end(), 0);
+        index.delete_entries(consolidated);
+        index.consolidate();
+        std::vector<size_t> soft_deleted(100);
+        std::iota(soft_deleted.begin(), soft_deleted.end(), 200);
+        index.delete_entries(soft_deleted);
+
+        const auto status_before = index.status_snapshot();
+        const auto num_slots = index.view_data().size();
+        const auto size_before = index.size();
+        CATCH_REQUIRE(
+            std::count(
+                status_before.begin(), status_before.end(), cc::SlotMetadata::Empty
+            ) > 0
+        );
+        CATCH_REQUIRE(
+            std::count(
+                status_before.begin(), status_before.end(), cc::SlotMetadata::Deleted
+            ) > 0
+        );
+
+        std::stringstream stream;
+        index.save(stream);
+
+        // Saving does not compact the source.
+        CATCH_REQUIRE(index.view_data().size() == num_slots);
+        CATCH_REQUIRE(index.size() == size_before);
+        CATCH_REQUIRE(index.status_snapshot() == status_before);
+
+        auto deserializer = svs::lib::detail::Deserializer::build(stream);
+        CATCH_REQUIRE(deserializer.is_native());
+        auto loaded = cc::auto_dynamic_assemble(
+            stream,
+            [&]() -> ConcurrentGraph { return ConcurrentGraph::load(stream); },
+            [&]() -> ConcurrentData {
+                return svs::lib::load_from_stream<ConcurrentData>(stream);
+            },
+            Distance(),
+            num_threads
+        );
+
+        CATCH_REQUIRE(loaded.view_data().size() == num_slots);
+        CATCH_REQUIRE(loaded.size() == size_before);
+        CATCH_REQUIRE(loaded.status_snapshot() == status_before);
+        for (size_t i = 0; i < 400; ++i) {
+            const bool removed = (i < 100) || (i >= 200 && i < 300);
+            CATCH_REQUIRE(loaded.has_id(i) == !removed);
+        }
+
+        auto expected = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+        index.search(expected.view(), queries.cview(), search_params);
+        auto actual = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+        loaded.search(actual.view(), queries.cview(), search_params);
+        for (size_t q = 0; q < queries.size(); ++q) {
+            for (size_t i = 0; i < num_neighbors; ++i) {
+                CATCH_REQUIRE(actual.index(q, i) == expected.index(q, i));
+            }
+        }
+
+        // The same save must also load into the dynamic index: same size, same
+        // visible ids, same search results.
+        auto check_loaded = [&](auto& dynamic) {
+            CATCH_REQUIRE(dynamic.size() == size_before);
+            for (size_t i = 0; i < 400; ++i) {
+                const bool removed = (i < 100) || (i >= 200 && i < 300);
+                CATCH_REQUIRE(dynamic.has_id(i) == !removed);
+            }
+            auto got = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            dynamic.search(got.view(), queries.cview(), search_params);
+            for (size_t q = 0; q < queries.size(); ++q) {
+                for (size_t i = 0; i < num_neighbors; ++i) {
+                    CATCH_REQUIRE(got.index(q, i) == expected.index(q, i));
+                }
+            }
+        };
+
+        stream.clear();
+        stream.seekg(0);
+        auto stream_deserializer = svs::lib::detail::Deserializer::build(stream);
+        CATCH_REQUIRE(stream_deserializer.is_native());
+        std::istream& is = stream; // select the `std::istream&` overload
+        auto from_stream = svs::index::vamana::auto_dynamic_assemble(
+            is,
+            svs::lib::Lazy([&]() {
+                return svs::graphs::SimpleBlockedGraph<uint32_t>::load(stream);
+            }),
+            svs::lib::Lazy([&]() {
+                return svs::lib::load_from_stream<svs::data::BlockedData<float>>(stream);
+            }),
+            Distance(),
+            num_threads
+        );
+        check_loaded(from_stream);
+
+        svs::lib::UniqueTempDirectory tempdir{"svs_concurrent_save_to_dynamic"};
+        std::filesystem::create_directories(tempdir.get() / "config");
+        std::filesystem::create_directories(tempdir.get() / "graph");
+        std::filesystem::create_directories(tempdir.get() / "data");
+        index.save(
+            tempdir.get() / "config", tempdir.get() / "graph", tempdir.get() / "data"
+        );
+        auto from_directory = svs::index::vamana::auto_dynamic_assemble(
+            tempdir.get() / "config",
+            svs::lib::Lazy([&]() {
+                return svs::graphs::SimpleBlockedGraph<uint32_t>::load(
+                    tempdir.get() / "graph"
+                );
+            }),
+            svs::lib::Lazy([&]() {
+                return svs::data::BlockedData<float>::load(tempdir.get() / "data");
+            }),
+            Distance(),
+            num_threads
+        );
+        check_loaded(from_directory);
+    }
 }
 
 CATCH_TEST_CASE(
@@ -596,11 +722,16 @@ CATCH_TEST_CASE(
     const size_t segmented_capacity =
         svs::lib::SegmentedVector<cc::SlotMetadata>(data_size).capacity();
     const size_t expected_status_bytes = segmented_capacity * sizeof(cc::SlotMetadata);
-    const size_t expected_metadata_bytes = expected_status_bytes +
-                                           sizeof(typename Index::internal_id_type) +
-                                           2 * indices.size() *
-                                               (sizeof(typename Index::external_id_type) +
-                                                sizeof(typename Index::internal_id_type));
+    // The translator holds one id pair per translation plus an internal-to-external table,
+    // another `SegmentedVector` with one external id per slot.
+    using ExternalId = typename Index::external_id_type;
+    using InternalId = typename Index::internal_id_type;
+    const size_t expected_translator_bytes =
+        indices.size() * (sizeof(ExternalId) + sizeof(InternalId)) +
+        svs::lib::SegmentedVector<ExternalId>(indices.size()).capacity() *
+            sizeof(ExternalId);
+    const size_t expected_metadata_bytes =
+        expected_status_bytes + sizeof(InternalId) + expected_translator_bytes;
 
     // The reverse-edge index holds one in-neighbor list plus one lock per slot, so its
     // directory overhead is deterministic. The payload is not: the index only records
@@ -626,4 +757,258 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(breakdown.total() == expected_total_bytes);
     const size_t usage = index.get_memory_breakdown().total();
     CATCH_REQUIRE(usage == expected_total_bytes);
+}
+
+CATCH_TEMPLATE_TEST_CASE(
+    "Concurrent MutableVamana Index Filtered Search",
+    "[concurrent][graph_index][dynamic_index][filtered]",
+    svs::distance::DistanceL2,
+    svs::distance::DistanceIP
+) {
+    using Distance = TestType;
+    const size_t num_threads = 2;
+    const size_t num_neighbors = 10;
+
+    // Labels differ from internal ids, so a filter applied to the wrong kind of id fails.
+    // Enough queries for each search thread to get a batch of its own.
+    auto reference = svs_test::FilteredSearchReference<Distance>(64, 1'000'003);
+    const auto& queries = reference.queries();
+    const auto& ids = reference.ids();
+    const auto parameters = reference.build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+    search_parameters.buffer_config_ = svs::index::vamana::SearchBufferConfig{100};
+    auto unfiltered = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+
+    CATCH_SECTION("Index") {
+        auto index = cc::MutableVamanaIndex(
+            parameters, data_segmented_f32(), ids, Distance(), num_threads
+        );
+        auto search = [&](const auto& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            index.search(
+                results.view(),
+                queries.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                filter
+            );
+            return results;
+        };
+        index.search(unfiltered.view(), queries.cview(), search_parameters);
+        svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const auto& cancel, const auto& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
+
+        // The filter sees the current label of a relabeled entry.
+        const size_t old_id = ids[43];
+        const size_t new_id = 7;
+        CATCH_REQUIRE(
+            index.replace_external_id(old_id, new_id) == cc::ReplaceExternalIdResult::Ok
+        );
+        reference.relabel(old_id, new_id);
+        const auto only_new = [=](size_t id) { return id == new_id; };
+        CATCH_REQUIRE(reference.check(search(only_new), only_new) == 1.0);
+        const auto only_old = [=](size_t id) { return id == old_id; };
+        CATCH_REQUIRE(reference.check(search(only_old), only_old) == 1.0);
+
+        // Deleted entries are never returned, before or after consolidation.
+        auto deleted = std::vector<size_t>{};
+        for (size_t i = 0; i < ids.size(); i += 3) {
+            deleted.push_back(ids[i]);
+        }
+        index.delete_entries(deleted);
+        reference.erase(deleted);
+        const auto every_tenth = [](size_t id) { return id % 10 == 0; };
+        CATCH_REQUIRE(
+            reference.check(search(every_tenth), every_tenth) >
+            reference.min_selective_recall
+        );
+        // Consolidating a quick build costs recall, so only require well-formed rows.
+        index.consolidate();
+        reference.check(search(every_tenth), every_tenth);
+    }
+
+    CATCH_SECTION("Orchestrator") {
+        auto index = svs::ConcurrentDynamicVamana::build<float>(
+            parameters, data_segmented_f32(), ids, Distance(), num_threads
+        );
+        auto search = [&](const std::function<bool(size_t)>& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            index.filtered_search(
+                results.view(),
+                queries.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                filter
+            );
+            return results;
+        };
+        index.search(unfiltered.view(), queries.cview(), search_parameters);
+        svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const svs::lib::DefaultPredicate& cancel,
+                                    const std::function<bool(size_t)>& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.filtered_search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
+    }
+}
+
+CATCH_TEMPLATE_TEST_CASE(
+    "Concurrent MutableVamana Index Range Search",
+    "[concurrent][graph_index][dynamic_index][range]",
+    svs::distance::DistanceL2,
+    svs::distance::DistanceIP
+) {
+    using Distance = TestType;
+    using RangeResults = svs::RangeQueryResult<size_t>;
+    using svs::index::vamana::SearchBufferConfig;
+    const size_t num_threads = 2;
+
+    // Labels differ from internal ids, so a result left untranslated fails.
+    // Enough queries for each search thread to get a batch of its own.
+    auto reference = svs_test::FilteredSearchReference<Distance>(64, 1'000'003);
+    const auto& queries = reference.queries();
+    const auto& ids = reference.ids();
+    const auto parameters = reference.range_build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+
+    CATCH_SECTION("Index") {
+        auto index = cc::MutableVamanaIndex(
+            parameters, data_segmented_f32(), ids, Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const auto& cancel,
+                          const auto& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+
+        const auto never = svs::lib::ReturnsFalseType{};
+        const auto unfiltered = svs::index::vamana::AcceptAll{};
+        const auto window_only = SearchBufferConfig{100};
+        const size_t unlimited = svs::index::vamana::no_result_limit;
+
+        // A relabeled entry is returned with its current label.
+        const size_t old_id = ids[43];
+        const size_t new_id = 7;
+        CATCH_REQUIRE(
+            index.replace_external_id(old_id, new_id) == cc::ReplaceExternalIdResult::Ok
+        );
+        reference.relabel(old_id, new_id);
+        const float full_radius = reference.full_radius();
+        const auto either = [=](size_t id) { return id == new_id || id == old_id; };
+        auto results = search(full_radius, window_only, unlimited, never, either).first;
+        CATCH_REQUIRE(reference.check_range(results, full_radius, either) == 1.0);
+
+        // Deleted entries are never returned, before or after consolidation.
+        auto deleted = std::vector<size_t>{};
+        for (size_t i = 0; i < ids.size(); i += 3) {
+            deleted.push_back(ids[i]);
+        }
+        index.delete_entries(deleted);
+        reference.erase(deleted);
+        const float radius = reference.radius_for(200);
+        results = search(radius, window_only, unlimited, never, unfiltered).first;
+        CATCH_REQUIRE(
+            reference.check_range(results, radius, unfiltered) > reference.min_range_recall
+        );
+        // Consolidation costs recall, so only require well-formed rows.
+        index.consolidate();
+        results = search(radius, window_only, unlimited, never, unfiltered).first;
+        reference.check_range(results, radius, unfiltered);
+    }
+
+    CATCH_SECTION("Orchestrator") {
+        auto index = svs::ConcurrentDynamicVamana::build<float>(
+            parameters, data_segmented_f32(), ids, Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const svs::lib::DefaultPredicate& cancel,
+                          const std::function<bool(size_t)>& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+    }
+}
+
+CATCH_TEST_CASE(
+    "Concurrent MutableVamana Index Filter Reentrancy",
+    "[concurrent][graph_index][dynamic_index][filtered]"
+) {
+    using Distance = svs::distance::DistanceL2;
+    const size_t num_threads = 2;
+    const size_t num_neighbors = 10;
+
+    auto reference = svs_test::FilteredSearchReference<Distance>(64);
+    const auto& queries = reference.queries();
+    const auto& ids = reference.ids();
+    const auto parameters = reference.build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+    search_parameters.buffer_config_ = svs::index::vamana::SearchBufferConfig{100};
+
+    auto index = cc::MutableVamanaIndex(
+        parameters, data_segmented_f32(), ids, Distance(), num_threads
+    );
+    auto search = [&](const auto& filter) {
+        auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+        index.search(
+            results.view(),
+            queries.cview(),
+            search_parameters,
+            svs::lib::ReturnsFalseType{},
+            filter
+        );
+        return results;
+    };
+
+    const auto reentrant = [&](size_t id) { return index.get_datum(id).size() != 0; };
+    CATCH_REQUIRE_THROWS_WITH(
+        search(reentrant),
+        Catch::Matchers::ContainsSubstring("filter must not call into the same index")
+    );
+
+    // Only the index being filtered is off limits, and only while its filter runs.
+    auto other = cc::MutableVamanaIndex(
+        parameters, data_segmented_f32(), ids, Distance(), num_threads
+    );
+    const auto calls_other = [&](size_t id) { return other.get_datum(id).size() != 0; };
+    reference.check(search(calls_other), calls_other);
 }

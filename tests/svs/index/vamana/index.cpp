@@ -30,10 +30,12 @@
 #include "svs/quantization/scalar/scalar.h"
 
 // catch2
+#include "catch2/catch_template_test_macros.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include <catch2/catch_approx.hpp>
 
 // tests
+#include "tests/utils/filtered_search.h"
 #include "tests/utils/generators.h"
 #include "tests/utils/test_dataset.h"
 #include "tests/utils/utils.h"
@@ -43,6 +45,7 @@
 #include "svs-benchmark/benchmark.h"
 // stl
 #include <algorithm>
+#include <functional>
 #include <sstream>
 #include <string_view>
 
@@ -854,5 +857,184 @@ CATCH_TEST_CASE("Vamana Index Bugcheck and Regression", "[vamana][index][regress
         CATCH_CHECK(build_and_search(32, 1536));
         CATCH_CHECK(build_and_search(64, 1536));
         CATCH_CHECK(build_and_search(64, 3072));
+    }
+}
+
+CATCH_TEMPLATE_TEST_CASE(
+    "Static VamanaIndex Range Search",
+    "[vamana][index][range]",
+    svs::distance::DistanceL2,
+    svs::distance::DistanceIP
+) {
+    using Distance = TestType;
+    using RangeResults = svs::RangeQueryResult<size_t>;
+    const size_t num_threads = 2;
+
+    // Enough queries for each search thread to get a batch of its own.
+    auto reference = svs_test::FilteredSearchReference<Distance>(64);
+    const auto& queries = reference.queries();
+    const auto parameters = reference.range_build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+
+    CATCH_SECTION("Index") {
+        auto index = svs::index::vamana::auto_build(
+            parameters, test_dataset::data_f32(), Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          svs::index::vamana::SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const auto& cancel,
+                          const auto& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+    }
+
+    CATCH_SECTION("Orchestrator") {
+        auto index = svs::Vamana::build<float>(
+            parameters, test_dataset::data_f32(), Distance(), num_threads
+        );
+        auto search = [&](float radius,
+                          svs::index::vamana::SearchBufferConfig buffer_config,
+                          size_t max_results,
+                          const svs::lib::DefaultPredicate& cancel,
+                          const std::function<bool(size_t)>& filter) {
+            search_parameters.buffer_config_ = buffer_config;
+            auto results = RangeResults{};
+            const bool completed = index.range_search(
+                results,
+                queries.cview(),
+                radius,
+                max_results,
+                search_parameters,
+                cancel,
+                filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_range_search(reference, search);
+
+        // Without a filter and a cancel predicate.
+        search_parameters.buffer_config_ = svs::index::vamana::SearchBufferConfig{100};
+        const size_t unlimited = svs::index::vamana::no_result_limit;
+        const float radius = reference.radius_for(200);
+        const auto unfiltered = svs::index::vamana::AcceptAll{};
+        auto results = RangeResults{};
+        CATCH_REQUIRE(index.range_search(
+            results, queries.cview(), radius, unlimited, search_parameters
+        ));
+        CATCH_REQUIRE(
+            reference.check_range(results, radius, unfiltered) > reference.min_range_recall
+        );
+
+        // The index was built for float queries only.
+        auto bytes = svs::data::SimpleData<uint8_t>(queries.size(), queries.dimensions());
+        CATCH_REQUIRE_THROWS_AS(
+            index.range_search(
+                results, bytes.cview(), radius, unlimited, search_parameters
+            ),
+            svs::ANNException
+        );
+    }
+}
+
+CATCH_TEMPLATE_TEST_CASE(
+    "Static VamanaIndex Filtered Search",
+    "[vamana][index][filtered]",
+    svs::distance::DistanceL2,
+    svs::distance::DistanceIP
+) {
+    using Distance = TestType;
+    const size_t num_threads = 2;
+    const size_t num_neighbors = 10;
+
+    // Enough queries for each search thread to get a batch of its own.
+    auto reference = svs_test::FilteredSearchReference<Distance>(64);
+    const auto& queries = reference.queries();
+    const auto parameters = reference.build_parameters();
+    auto search_parameters = svs::index::vamana::VamanaSearchParameters{};
+    search_parameters.buffer_config_ = svs::index::vamana::SearchBufferConfig{100};
+    auto unfiltered = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+
+    CATCH_SECTION("Index") {
+        auto index = svs::index::vamana::auto_build(
+            parameters, test_dataset::data_f32(), Distance(), num_threads
+        );
+        auto search = [&](const auto& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            index.search(
+                results.view(),
+                queries.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                filter
+            );
+            return results;
+        };
+        index.search(unfiltered.view(), queries.cview(), search_parameters);
+        svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const auto& cancel, const auto& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
+    }
+
+    CATCH_SECTION("Orchestrator") {
+        auto index = svs::Vamana::build<float>(
+            parameters, test_dataset::data_f32(), Distance(), num_threads
+        );
+        auto search = [&](const std::function<bool(size_t)>& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            index.filtered_search(
+                results.view(),
+                queries.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                filter
+            );
+            return results;
+        };
+        index.search(unfiltered.view(), queries.cview(), search_parameters);
+        svs_test::check_filtered_search(reference, search, unfiltered);
+
+        auto cancelled_search = [&](const svs::lib::DefaultPredicate& cancel,
+                                    const std::function<bool(size_t)>& filter) {
+            auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+            const bool completed = index.filtered_search(
+                results.view(), queries.cview(), search_parameters, cancel, filter
+            );
+            return std::make_pair(std::move(results), completed);
+        };
+        svs_test::check_cancelled_search(reference, cancelled_search);
+
+        // The index was built for float queries only.
+        auto results = svs::QueryResult<size_t>(queries.size(), num_neighbors);
+        auto bytes = svs::data::SimpleData<uint8_t>(queries.size(), queries.dimensions());
+        CATCH_REQUIRE_THROWS_AS(
+            index.filtered_search(
+                results.view(),
+                bytes.cview(),
+                search_parameters,
+                svs::lib::ReturnsFalseType{},
+                [](size_t) { return true; }
+            ),
+            svs::ANNException
+        );
     }
 }

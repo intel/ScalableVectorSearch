@@ -21,6 +21,8 @@
 #include "data_builder/sq.hpp"
 #include "storage.hpp"
 
+#include <svs/index/vamana/extensions.h>
+
 namespace svs::c_runtime {
 
 template <BlockKind Kind, typename F> void for_all_specializations(F&& f) {
@@ -37,4 +39,15 @@ size_t estimate_data_size_blocked(
     size_t dimension,
     const svs::data::BlockingParameters& block_params
 );
+
+// Conversion keeps the source's prefetch settings, which may have been calibrated,
+// unless the estimate for the destination data differs from the source's: then the
+// settings were chosen for a different layout and must be re-estimated.
+template <typename SrcData, typename DstData>
+bool prefetch_estimate_differs(const SrcData& src, const DstData& dst) {
+    auto src_prefetch = svs::index::vamana::extensions::estimate_prefetch_parameters(src);
+    auto dst_prefetch = svs::index::vamana::extensions::estimate_prefetch_parameters(dst);
+    return src_prefetch.lookahead != dst_prefetch.lookahead ||
+           src_prefetch.step != dst_prefetch.step;
+}
 } // namespace svs::c_runtime

@@ -387,3 +387,54 @@ CATCH_TEST_CASE("Vamana Iterator", "[index][vamana][iterator]") {
         }
     }
 }
+
+// The entry point links to every other point and those link back only: every point is one
+// hop away and none is deleted, but a point dropped from the buffer is never found again.
+CATCH_TEST_CASE("Vamana Iterator Buffer Top-up", "[index][vamana][iterator]") {
+    const size_t num_points = 64;
+    const size_t batch_size = 10;
+    const size_t extra_capacity = 10;
+
+    auto data = svs::data::BlockedData<float>(num_points, 2);
+    auto graph = svs::graphs::SimpleBlockedGraph<uint32_t>(num_points, num_points);
+    for (uint32_t i = 0; i < num_points; ++i) {
+        data.set_datum(i, std::vector<float>{svs::lib::narrow<float>(i), 0.0f});
+        if (i != 0) {
+            graph.add_edge(0, i);
+            graph.add_edge(i, 0);
+        }
+    }
+    auto index = svs::index::vamana::MutableVamanaIndex{
+        std::move(graph),
+        std::move(data),
+        uint32_t{0},
+        svs::distance::DistanceL2(),
+        svs::threads::UnitRange<size_t>(0, num_points),
+        1};
+    const auto query = std::vector<float>{0.0f, 0.0f};
+
+    // A single search with a large enough window finds the nearest neighbors exactly.
+    const size_t num_neighbors = 3 * batch_size;
+    auto scratch = index.scratchspace(svs::index::vamana::VamanaSearchParameters{
+        {num_neighbors, num_neighbors}, false, 0, 0});
+    index.search(svs::lib::as_const_span(query), scratch);
+    CATCH_REQUIRE(scratch.buffer.size() == num_neighbors);
+    for (size_t i = 0; i < num_neighbors; ++i) {
+        CATCH_REQUIRE(index.translate_internal_id(scratch.buffer[i].id()) == i);
+    }
+
+    // The graph search provides the first two batches, the buffer top-up the others.
+    auto iterator =
+        index.make_batch_iterator(svs::lib::as_const_span(query), extra_capacity);
+    auto yielded = std::unordered_set<size_t>();
+    while (!iterator.done()) {
+        const size_t expected = std::min(batch_size, num_points - yielded.size());
+        iterator.next(batch_size);
+        CATCH_REQUIRE(iterator.size() == expected);
+        for (const auto& neighbor : iterator) {
+            CATCH_REQUIRE(yielded.insert(neighbor.id()).second);
+        }
+    }
+    CATCH_REQUIRE(index.size() == num_points);
+    CATCH_REQUIRE(yielded.size() == num_points);
+}

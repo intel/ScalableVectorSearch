@@ -114,6 +114,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/distances/distance_euclidean.cpp
     ${TEST_DIR}/svs/core/distances/inner_product.cpp
     ${TEST_DIR}/svs/core/distances/cosine.cpp
+    ${TEST_DIR}/svs/core/filter.cpp
     ${TEST_DIR}/svs/core/graph.cpp
     ${TEST_DIR}/svs/core/io/vecs.cpp
     ${TEST_DIR}/svs/core/io/binary.cpp
@@ -124,6 +125,7 @@ set(TEST_SOURCES
     ${TEST_DIR}/svs/core/logging.cpp
     ${TEST_DIR}/svs/core/kmeans.cpp
     ${TEST_DIR}/svs/core/medioid.cpp
+    ${TEST_DIR}/svs/core/query_result.cpp
     ${TEST_DIR}/svs/core/recall.cpp
     ${TEST_DIR}/svs/core/translation.cpp
     # Index Specific Functionality
@@ -286,6 +288,7 @@ if (SVS_EXPERIMENTAL_ENABLE_CONCURRENT_TSAN)
     set(CONCURRENT_TSAN_SOURCES
         ${TEST_DIR}/svs/concurrent/graph.cpp
         ${TEST_DIR}/svs/concurrent/concurrency.cpp
+        ${TEST_DIR}/svs/concurrent/translation.cpp
     )
 
     add_executable(concurrent_tsan ${CONCURRENT_TSAN_SOURCES})

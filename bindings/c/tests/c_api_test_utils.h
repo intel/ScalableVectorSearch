@@ -17,12 +17,16 @@
 // C API
 #include "svs/c/svs_c.h"
 
+// Catch2
+#include "catch2/catch_test_macros.hpp"
+
 // Standard library
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -85,6 +89,30 @@ generate_test_data(std::vector<float>& data, size_t num_vectors, size_t dimensio
     data.resize(num_vectors * dimension);
     for (size_t i = 0; i < data.size(); ++i) {
         data[i] = static_cast<float>((i * 7) % 100) / 100.0f;
+    }
+}
+
+// Read an index's prefetch settings as {lookahead, step}.
+inline std::pair<size_t, size_t> get_prefetch(svs_index_h index, svs_error_h error) {
+    svs_search_params_h params = svs_index_get_search_params(index, error);
+    CATCH_REQUIRE(params != nullptr);
+    std::pair<size_t, size_t> result{};
+    CATCH_REQUIRE(svs_search_params_get_prefetch_lookahead(params, &result.first, error));
+    CATCH_REQUIRE(svs_search_params_get_prefetch_step(params, &result.second, error));
+    CATCH_REQUIRE(svs_error_ok(error));
+    svs_search_params_free(params);
+    return result;
+}
+
+// generate_test_data() repeats the same few vectors; these are all distinct.
+inline void generate_random_test_data(
+    std::vector<float>& data, size_t num_vectors, size_t dimension, unsigned seed
+) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    data.resize(num_vectors * dimension);
+    for (auto& x : data) {
+        x = dist(rng);
     }
 }
 
