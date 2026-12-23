@@ -247,7 +247,7 @@ CATCH_TEST_CASE(
     run_benchmark<int8_t, int8_t, 0>(num_elements, -128, 127, 100);
 }
 
-CATCH_TEST_CASE("AVX512 dispatch warning", "[core][distance][dispatch]") {
+CATCH_TEST_CASE("Dispatch surface warning", "[core][distance][dispatch]") {
     namespace detail = svs::distance::detail;
     int count = 0;
     auto sink = [&]() { ++count; };
@@ -275,14 +275,31 @@ CATCH_TEST_CASE("AVX512 dispatch warning", "[core][distance][dispatch]") {
         CATCH_REQUIRE(count == 0);
     }
 
-#if defined(SVS_NO_DISPATCH_WARNING) || defined(SVS_ISA_LEVEL_AVX512)
-    CATCH_SECTION("macro compiles to nothing") {
+    CATCH_SECTION("macro compiles to nothing for levels in the surface") {
         // Would call the warning function; compiles only as a no-op expression.
-        static_assert(std::is_void_v<decltype(SVS_WARN_IF_AVX512_NOT_IN_SURFACE())>);
-        SVS_WARN_IF_AVX512_NOT_IN_SURFACE();
+#if defined(SVS_NO_DISPATCH_WARNING) || defined(SVS_ISA_LEVEL_AVX512)
+        static_assert(std::is_void_v<decltype(SVS_WARN_IF_NOT_IN_SURFACE(AVX512))>);
+        SVS_WARN_IF_NOT_IN_SURFACE(AVX512);
+#endif
+#if defined(SVS_NO_DISPATCH_WARNING) || defined(SVS_ISA_LEVEL_AVX2)
+        static_assert(std::is_void_v<decltype(SVS_WARN_IF_NOT_IN_SURFACE(AVX2))>);
+        SVS_WARN_IF_NOT_IN_SURFACE(AVX2);
+#endif
         CATCH_REQUIRE(count == 0);
     }
+
+    CATCH_SECTION("level detection follows the surface macros") {
+#if defined(SVS_ISA_LEVEL_AVX512)
+        static_assert(SVS_LEVEL_IN_SURFACE(AVX512) == 1);
+#else
+        static_assert(SVS_LEVEL_IN_SURFACE(AVX512) == 0);
 #endif
+#if defined(SVS_ISA_LEVEL_AVX2)
+        static_assert(SVS_LEVEL_IN_SURFACE(AVX2) == 1);
+#else
+        static_assert(SVS_LEVEL_IN_SURFACE(AVX2) == 0);
+#endif
+    }
 
     CATCH_SECTION("environment variable parsing") {
         CATCH_REQUIRE(!detail::suppression_requested(nullptr));
