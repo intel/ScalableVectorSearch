@@ -43,7 +43,7 @@ class IP {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, size_t N) {
-        SVS_DISPATCH_AFTER_AVX_DETECTION(compute, a, b, N);
+        SVS_ENSURE_CPU_DETECTED(compute, a, b, N);
         if (__builtin_expect(svs::detail::detected_avx_flags().is_avx512f_supported(), 1)) {
             return IPImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                 a, b, lib::MaybeStatic(N)
@@ -61,7 +61,7 @@ class IP {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b) {
-        SVS_DISPATCH_AFTER_AVX_DETECTION(compute<N>, a, b);
+        SVS_ENSURE_CPU_DETECTED(compute<N>, a, b);
         if (__builtin_expect(svs::detail::detected_avx_flags().is_avx512f_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return IPImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(

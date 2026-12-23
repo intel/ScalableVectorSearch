@@ -45,7 +45,7 @@ class CosineSimilarity {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm, size_t N) {
-        SVS_DISPATCH_AFTER_AVX_DETECTION(compute, a, b, a_norm, N);
+        SVS_ENSURE_CPU_DETECTED(compute, a, b, a_norm, N);
         if (__builtin_expect(svs::detail::detected_avx_flags().is_avx512f_supported(), 1)) {
             return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                 a, b, a_norm, lib::MaybeStatic(N)
@@ -64,7 +64,7 @@ class CosineSimilarity {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm) {
-        SVS_DISPATCH_AFTER_AVX_DETECTION(compute<N>, a, b, a_norm);
+        SVS_ENSURE_CPU_DETECTED(compute<N>, a, b, a_norm);
         if (__builtin_expect(svs::detail::detected_avx_flags().is_avx512f_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(

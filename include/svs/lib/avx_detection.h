@@ -126,9 +126,10 @@ template <typename F, typename... Args>
     return f(args...);
 }
 
-// First line of a dispatcher f(args...), before detected_avx_flags(). Hot path: one load,
-// test and branch; on the first call it detects, then tail-calls f(args...).
-#define SVS_DISPATCH_AFTER_AVX_DETECTION(f, ...)                       \
+// First call in a process: runs CPU detection, then returns f(args...) from the calling
+// function. Every later call: 3 extra instructions (read one byte, test it, branch not
+// taken), nothing else.
+#define SVS_ENSURE_CPU_DETECTED(f, ...)                                \
     do {                                                               \
         if (__builtin_expect(!svs::detail::avx_detected(), 0)) {       \
             return svs::detail::call_after_avx_detection(              \
