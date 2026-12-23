@@ -22,6 +22,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/generate-dispatch-surface.cmake")
 svs_generate_dispatch_surface(SVS_DISPATCH_TU_SPECS SVS_GENERATED_DISPATCH_HEADER)
 
 set(SVS_X86_OBJECT_FILES)
+# The per-ISA object libraries, for tests/multi-arch.
+set(SVS_X86_OBJECT_TARGETS)
 foreach(tu_spec IN LISTS SVS_DISPATCH_TU_SPECS)
     svs_parse_tu_spec("${tu_spec}" src level arch infix)
 
@@ -37,6 +39,7 @@ foreach(tu_spec IN LISTS SVS_DISPATCH_TU_SPECS)
         ${obj_name} PRIVATE ${SVS_LIB} svs::compile_options fmt::fmt ${lib_name}
     )
     list(APPEND SVS_X86_OBJECT_FILES $<TARGET_OBJECTS:${obj_name}>)
+    list(APPEND SVS_X86_OBJECT_TARGETS ${obj_name})
 endforeach()
 
 add_library(svs_x86_objects STATIC ${SVS_X86_OBJECT_FILES})

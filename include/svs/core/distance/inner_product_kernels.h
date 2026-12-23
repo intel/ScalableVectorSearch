@@ -117,8 +117,8 @@ template <> struct IPVNNIOp<int16_t, 32> : public svs::simd::ConvertForVNNI<int1
 };
 
 // VNNI Dispatching
-// The VNNI check reads its own AVXRuntimeFlags, not avx_runtime_flags(): per-ISA objects
-// must not emit that shared accessor. Patching avx_runtime_flags() does not reach it.
+// Stopgap until VNNI is its own ISA level (planned follow-up): the kernel checks VNNI
+// itself, so tests that override the shared avx_runtime_flags() do not reach this choice.
 template <size_t N> struct IPImpl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
     SVS_NOINLINE static float
     compute(const int8_t* a, const int8_t* b, lib::MaybeStatic<N> length) {
