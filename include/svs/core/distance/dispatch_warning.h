@@ -23,7 +23,6 @@
 
 // stl
 #include <atomic>
-#include <cstdlib>
 #include <string_view>
 
 namespace svs::distance::detail {
@@ -32,25 +31,13 @@ namespace svs::distance::detail {
 inline constexpr std::string_view dispatch_warning_message =
     "SVS: this CPU supports {0}, but {0} is not in the SVS dispatch surface, so "
     "distance kernels run slower code of a lower ISA level. Add {0} to "
-    "cmake/dispatch-surface.cmake. Set SVS_SUPPRESS_DISPATCH_WARNING=1 to silence.";
-
-inline constexpr const char* dispatch_warning_env_name() {
-    return "SVS_SUPPRESS_DISPATCH_WARNING";
-}
-
-// Treat unset, empty and "0" as not suppressed.
-inline bool suppression_requested(const char* value) {
-    return value != nullptr && value[0] != '\0' && std::string_view(value) != "0";
-}
+    "cmake/dispatch-surface.cmake. To silence this warning, raise the SVS log level above "
+    "warning with svs::logging::set_level or SVS_LOG_LEVEL.";
 
 // Decision logic, separated from the global state so it can be tested directly.
 // Returns true if `sink` was invoked. `warned` makes the sink fire at most once.
-template <typename Sink>
-bool warn_once_if_needed(bool suppressed, std::atomic<bool>& warned, Sink&& sink) {
+template <typename Sink> bool warn_once_if_needed(std::atomic<bool>& warned, Sink&& sink) {
     if (warned.load(std::memory_order_relaxed) || warned.exchange(true)) {
-        return false;
-    }
-    if (suppressed) {
         return false;
     }
     sink();
@@ -63,13 +50,9 @@ template <AVX_AVAILABILITY Level> inline std::atomic<bool> dispatch_warned{false
 // Cold and out of line so a dispatcher branch gains only the inline flag check.
 template <AVX_AVAILABILITY Level>
 [[gnu::cold, gnu::noinline]] void warn_not_in_surface(const char* level_name) {
-    warn_once_if_needed(
-        suppression_requested(std::getenv(dispatch_warning_env_name())),
-        dispatch_warned<Level>,
-        [level_name]() {
-            svs::logging::warn(fmt::runtime(dispatch_warning_message), level_name);
-        }
-    );
+    warn_once_if_needed(dispatch_warned<Level>, [level_name]() {
+        svs::logging::warn(fmt::runtime(dispatch_warning_message), level_name);
+    });
 }
 
 template <AVX_AVAILABILITY Level>
@@ -95,11 +78,7 @@ inline void check_warned_not_in_surface(const char* name) {
         ::svs::distance::AVX_AVAILABILITY::level>(#level)
 #define SVS_WARN_WHEN_1(level) ((void)0)
 
-// Hot-path cost: level in the surface compiles to nothing (0 instructions); not in it, one
-// load, test and branch per call, and the warning itself once per process.
-#if defined(SVS_NO_DISPATCH_WARNING)
-#define SVS_WARN_IF_NOT_IN_SURFACE(level) ((void)0)
-#else
+// Cost: 0 instructions in the surface; else one load, test, branch per call, warning once.
+// Silence it by raising the SVS log level (svs::logging::set_level or SVS_LOG_LEVEL).
 #define SVS_WARN_IF_NOT_IN_SURFACE(level) \
     SVS_PP_CAT(SVS_WARN_WHEN_, SVS_LEVEL_IN_SURFACE(level))(level)
-#endif

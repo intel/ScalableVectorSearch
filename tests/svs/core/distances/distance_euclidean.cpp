@@ -252,36 +252,22 @@ CATCH_TEST_CASE("Dispatch surface warning", "[core][distance][dispatch]") {
     int count = 0;
     auto sink = [&]() { ++count; };
 
-    CATCH_SECTION("message") {
-        CATCH_REQUIRE(
-            detail::dispatch_warning_message.find(detail::dispatch_warning_env_name()) !=
-            std::string_view::npos
-        );
-    }
-
     CATCH_SECTION("exactly one warning per process flag") {
         std::atomic<bool> warned{false};
-        CATCH_REQUIRE(detail::warn_once_if_needed(false, warned, sink));
+        CATCH_REQUIRE(detail::warn_once_if_needed(warned, sink));
         for (size_t i = 0; i < 5; ++i) {
-            CATCH_REQUIRE(!detail::warn_once_if_needed(false, warned, sink));
+            CATCH_REQUIRE(!detail::warn_once_if_needed(warned, sink));
         }
         CATCH_REQUIRE(count == 1);
     }
 
-    CATCH_SECTION("suppressed: no warning") {
-        std::atomic<bool> warned{false};
-        CATCH_REQUIRE(!detail::warn_once_if_needed(true, warned, sink));
-        CATCH_REQUIRE(!detail::warn_once_if_needed(false, warned, sink));
-        CATCH_REQUIRE(count == 0);
-    }
-
     CATCH_SECTION("macro compiles to nothing for levels in the surface") {
         // Would call the warning function; compiles only as a no-op expression.
-#if defined(SVS_NO_DISPATCH_WARNING) || defined(SVS_ISA_LEVEL_AVX512)
+#if defined(SVS_ISA_LEVEL_AVX512)
         static_assert(std::is_void_v<decltype(SVS_WARN_IF_NOT_IN_SURFACE(AVX512))>);
         SVS_WARN_IF_NOT_IN_SURFACE(AVX512);
 #endif
-#if defined(SVS_NO_DISPATCH_WARNING) || defined(SVS_ISA_LEVEL_AVX2)
+#if defined(SVS_ISA_LEVEL_AVX2)
         static_assert(std::is_void_v<decltype(SVS_WARN_IF_NOT_IN_SURFACE(AVX2))>);
         SVS_WARN_IF_NOT_IN_SURFACE(AVX2);
 #endif
@@ -299,26 +285,5 @@ CATCH_TEST_CASE("Dispatch surface warning", "[core][distance][dispatch]") {
 #else
         static_assert(SVS_LEVEL_IN_SURFACE(AVX2) == 0);
 #endif
-    }
-
-    CATCH_SECTION("environment variable parsing") {
-        CATCH_REQUIRE(!detail::suppression_requested(nullptr));
-        CATCH_REQUIRE(!detail::suppression_requested(""));
-        CATCH_REQUIRE(!detail::suppression_requested("0"));
-        CATCH_REQUIRE(detail::suppression_requested("1"));
-
-        const char* name = detail::dispatch_warning_env_name();
-        const char* previous = std::getenv(name);
-        std::optional<std::string> saved;
-        if (previous != nullptr) {
-            saved = previous;
-        }
-        setenv(name, "1", 1);
-        CATCH_REQUIRE(detail::suppression_requested(std::getenv(name)));
-        unsetenv(name);
-        CATCH_REQUIRE(!detail::suppression_requested(std::getenv(name)));
-        if (saved) {
-            setenv(name, saved->c_str(), 1);
-        }
     }
 }
