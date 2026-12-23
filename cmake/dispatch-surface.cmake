@@ -54,6 +54,11 @@
 #####   include/svs/multi-arch/x86/preprocessor.h. Not configured here: a type
 #####   pair exists because an implementation exists for it.
 #####
+##### To remove an ISA level:
+#####   Delete its row. The dispatcher still branches to AVX2 and AVX512, so configure
+#####   warns for either one that is missing: its kernels then compile at the consumer's
+#####   own -march and hosts of that level run slower code.
+#####
 ##### To change a level's instruction budget:
 #####   Edit the middle field of its row in `SVS_ISA_LEVELS`, observing the
 #####   constraint recorded there.

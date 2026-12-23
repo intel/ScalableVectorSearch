@@ -153,4 +153,17 @@ foreach(level_spec IN LISTS SVS_ISA_LEVELS)
     list(APPEND svs_seen_archs ${arch})
 endforeach()
 
+# The levels euclidean.h, inner_product.h and cosine.h branch to; keep in sync with them.
+foreach(dispatched_level AVX2 AVX512)
+    if(NOT dispatched_level IN_LIST svs_seen_levels)
+        message(WARNING
+            "${dispatched_level} is not in the SVS dispatch surface, but SVS still "
+            "dispatches to it. Its kernels are compiled at the consumer's own -march, so "
+            "${dispatched_level} machines run slower non-${dispatched_level} code. Add "
+            "${dispatched_level} to the surface (cmake/dispatch-surface.cmake) unless "
+            "this is intended."
+        )
+    endif()
+endforeach()
+
 cmake_policy(POP)
