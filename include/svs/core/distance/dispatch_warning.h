@@ -27,11 +27,6 @@
 
 namespace svs::distance::detail {
 
-// True if the AVX512 kernels of this translation unit were compiled with AVX512F. The
-// AVX512 kernel specializations are defined exactly when this holds; otherwise the
-// dispatcher falls back to the generic kernel under the AVX512 tag.
-inline constexpr bool avx512_kernels_compiled = SVS_AVX512_F != 0;
-
 inline constexpr std::string_view dispatch_warning_message =
     "SVS: AVX512 host, but this distance kernel was compiled without AVX512; it runs "
     "slower non-AVX512 code. Add AVX512 to the SVS dispatch surface or build with "
@@ -69,13 +64,9 @@ bool warn_once_if_needed(
     return true;
 }
 
-// Called from the AVX512 branch of the dispatchers, so the host is known to have AVX512.
-// After the first call the cost is one relaxed load and a predictable branch.
+// Called at most once per process via `check_avx512_kernel`; the host has AVX512.
 inline void warn_avx512_dispatch_without_avx512_kernel() {
     static std::atomic<bool> warned{false};
-    if (__builtin_expect(warned.load(std::memory_order_relaxed), 1)) {
-        return;
-    }
     warn_once_if_needed(
         true,
         false,
@@ -85,17 +76,40 @@ inline void warn_avx512_dispatch_without_avx512_kernel() {
     );
 }
 
+// One gate per kernel, since each kernel may come from a different object. After the
+// first call the cost is one relaxed load and a predictable branch.
+template <typename Kernel> void check_avx512_kernel() {
+    static std::atomic<bool> checked{false};
+    if (__builtin_expect(checked.load(std::memory_order_relaxed), 1)) {
+        return;
+    }
+    checked.store(true, std::memory_order_relaxed);
+    if (!Kernel::compiled_with_avx512()) {
+        warn_avx512_dispatch_without_avx512_kernel();
+    }
+}
+
 } // namespace svs::distance::detail
 
-// Call in the AVX512 branch of a dispatcher. Opt out with SVS_SUPPRESS_DISPATCH_WARNING=1
-// in the environment, or compile with SVS_NO_DISPATCH_WARNING to remove the check.
-#if defined(SVS_NO_DISPATCH_WARNING)
-#define SVS_CHECK_AVX512_DISPATCH() ((void)0)
+// Must not be inlined or constant-propagated into the caller: the answer has to come from
+// the object holding the kernel's explicit instantiation (see dispatch_surface.h).
+#if defined(__clang__)
+#define SVS_DISPATCH_PROBE_ATTRIBUTES [[gnu::noinline]]
 #else
-#define SVS_CHECK_AVX512_DISPATCH()                                                \
-    do {                                                                           \
-        if constexpr (!::svs::distance::detail::avx512_kernels_compiled) {         \
-            ::svs::distance::detail::warn_avx512_dispatch_without_avx512_kernel(); \
-        }                                                                          \
-    } while (0)
+#define SVS_DISPATCH_PROBE_ATTRIBUTES [[gnu::noinline, gnu::noipa]]
+#endif
+
+// Member of every kernel the AVX512 branch can call, instantiated along with `compute`.
+#define SVS_DISPATCH_ISA_PROBE()                                       \
+    SVS_DISPATCH_PROBE_ATTRIBUTES static bool compiled_with_avx512() { \
+        return SVS_AVX512_F != 0;                                      \
+    }
+
+// Call in the AVX512 branch of a dispatcher with the kernel it is about to call. Opt out
+// with SVS_SUPPRESS_DISPATCH_WARNING=1, or compile with SVS_NO_DISPATCH_WARNING.
+#if defined(SVS_NO_DISPATCH_WARNING)
+#define SVS_CHECK_AVX512_DISPATCH(Kernel) ((void)0)
+#else
+#define SVS_CHECK_AVX512_DISPATCH(Kernel) \
+    ::svs::distance::detail::check_avx512_kernel<Kernel>()
 #endif

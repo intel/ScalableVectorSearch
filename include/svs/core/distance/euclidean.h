@@ -88,10 +88,9 @@ class L2 {
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, size_t N) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            SVS_CHECK_AVX512_DISPATCH();
-            return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                a, b, lib::MaybeStatic(N)
-            );
+            using Kernel = L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>;
+            SVS_CHECK_AVX512_DISPATCH(Kernel);
+            return Kernel::compute(a, b, lib::MaybeStatic(N));
         }
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
             return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
@@ -106,15 +105,14 @@ class L2 {
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            SVS_CHECK_AVX512_DISPATCH();
             if constexpr (is_dim_supported<N>()) {
-                return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                    a, b, lib::MaybeStatic<N>()
-                );
+                using Kernel = L2Impl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>;
+                SVS_CHECK_AVX512_DISPATCH(Kernel);
+                return Kernel::compute(a, b, lib::MaybeStatic<N>());
             } else {
-                return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                    a, b, lib::MaybeStatic(N)
-                );
+                using Kernel = L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>;
+                SVS_CHECK_AVX512_DISPATCH(Kernel);
+                return Kernel::compute(a, b, lib::MaybeStatic(N));
             }
         }
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
@@ -219,6 +217,7 @@ float generic_l2(
 }
 
 template <size_t N, typename Ea, typename Eb, AVX_AVAILABILITY Avx> struct L2Impl {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const Ea* a, const Eb* b, lib::MaybeStatic<N> length = lib::MaybeStatic<N>()) {
         return generic_l2(a, b, length);
@@ -294,6 +293,7 @@ template <> struct L2VNNIOp<int16_t, 32> : public svs::simd::ConvertForVNNI<int1
 
 // VNNI Dispatching
 template <size_t N> struct L2Impl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const int8_t* a, const int8_t* b, lib::MaybeStatic<N> length) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512vnni_supported(), 1)) {
@@ -305,6 +305,7 @@ template <size_t N> struct L2Impl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
 };
 
 template <size_t N> struct L2Impl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const uint8_t* a, const uint8_t* b, lib::MaybeStatic<N> length) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512vnni_supported(), 1)) {
@@ -319,6 +320,7 @@ template <size_t N> struct L2Impl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX512>
 
 // Floating and Mixed Types
 template <size_t N> struct L2Impl<N, float, float, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const float* b, lib::MaybeStatic<N> length) {
         return simd::generic_simd_op(L2FloatOp<16>{}, a, b, length);
@@ -326,6 +328,7 @@ template <size_t N> struct L2Impl<N, float, float, AVX_AVAILABILITY::AVX512> {
 };
 
 template <size_t N> struct L2Impl<N, float, uint8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const uint8_t* b, lib::MaybeStatic<N> length) {
         return simd::generic_simd_op(L2FloatOp<16>{}, a, b, length);
@@ -333,6 +336,7 @@ template <size_t N> struct L2Impl<N, float, uint8_t, AVX_AVAILABILITY::AVX512> {
 };
 
 template <size_t N> struct L2Impl<N, float, int8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const int8_t* b, lib::MaybeStatic<N> length) {
         return simd::generic_simd_op(L2FloatOp<16>{}, a, b, length);
@@ -340,6 +344,7 @@ template <size_t N> struct L2Impl<N, float, int8_t, AVX_AVAILABILITY::AVX512> {
 };
 
 template <size_t N> struct L2Impl<N, float, Float16, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const Float16* b, lib::MaybeStatic<N> length) {
         return simd::generic_simd_op(L2FloatOp<16>{}, a, b, length);
@@ -347,6 +352,7 @@ template <size_t N> struct L2Impl<N, float, Float16, AVX_AVAILABILITY::AVX512> {
 };
 
 template <size_t N> struct L2Impl<N, Float16, float, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const Float16* a, const float* b, lib::MaybeStatic<N> length) {
         return simd::generic_simd_op(L2FloatOp<16>{}, a, b, length);
@@ -354,6 +360,7 @@ template <size_t N> struct L2Impl<N, Float16, float, AVX_AVAILABILITY::AVX512> {
 };
 
 template <size_t N> struct L2Impl<N, Float16, Float16, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const Float16* a, const Float16* b, lib::MaybeStatic<N> length) {
         return simd::generic_simd_op(L2FloatOp<16>{}, a, b, length);

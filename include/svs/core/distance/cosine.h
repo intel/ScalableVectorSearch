@@ -49,10 +49,9 @@ class CosineSimilarity {
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm, size_t N) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            SVS_CHECK_AVX512_DISPATCH();
-            return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                a, b, a_norm, lib::MaybeStatic(N)
-            );
+            using Kernel = CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>;
+            SVS_CHECK_AVX512_DISPATCH(Kernel);
+            return Kernel::compute(a, b, a_norm, lib::MaybeStatic(N));
         }
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
             // We do not support AVX2 on CS yet, but it will fallback to generic anyway
@@ -68,14 +67,15 @@ class CosineSimilarity {
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            SVS_CHECK_AVX512_DISPATCH();
             if constexpr (is_dim_supported<N>()) {
-                return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                    a, b, a_norm, lib::MaybeStatic<N>()
-                );
+                using Kernel = CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>;
+                SVS_CHECK_AVX512_DISPATCH(Kernel);
+                return Kernel::compute(a, b, a_norm, lib::MaybeStatic<N>());
             } else {
-                return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::
-                    compute(a, b, a_norm, lib::MaybeStatic(N));
+                using Kernel =
+                    CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>;
+                SVS_CHECK_AVX512_DISPATCH(Kernel);
+                return Kernel::compute(a, b, a_norm, lib::MaybeStatic(N));
             }
         }
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
@@ -204,6 +204,7 @@ float generic_cosine_similarity(
 
 template <size_t N, typename Ea, typename Eb, AVX_AVAILABILITY Avx>
 struct CosineSimilarityImpl {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float compute(
         const Ea* a,
         const Eb* b,
@@ -263,6 +264,7 @@ SVS_VALIDATE_BOOL_ENV(SVS_AVX512_VNNI)
 #if SVS_AVX512_VNNI
 template <size_t N>
 struct CosineSimilarityImpl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const int8_t* a, const int8_t* b, float a_norm, lib::MaybeStatic<N> length) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512vnni_supported(), 1)) {
@@ -297,6 +299,7 @@ struct CosineSimilarityImpl<N, int8_t, int8_t, AVX_AVAILABILITY::AVX512> {
 
 template <size_t N>
 struct CosineSimilarityImpl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const uint8_t* a, const uint8_t* b, float a_norm, lib::MaybeStatic<N> length) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512vnni_supported(), 1)) {
@@ -332,6 +335,7 @@ struct CosineSimilarityImpl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX512> {
 
 // Floating and Mixed Types
 template <size_t N> struct CosineSimilarityImpl<N, float, float, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const float* b, float a_norm, lib::MaybeStatic<N> length) {
         auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<16>(), a, b, length);
@@ -341,6 +345,7 @@ template <size_t N> struct CosineSimilarityImpl<N, float, float, AVX_AVAILABILIT
 
 template <size_t N>
 struct CosineSimilarityImpl<N, float, uint8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const uint8_t* b, float a_norm, lib::MaybeStatic<N> length) {
         auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<16>(), a, b, length);
@@ -350,6 +355,7 @@ struct CosineSimilarityImpl<N, float, uint8_t, AVX_AVAILABILITY::AVX512> {
 
 template <size_t N>
 struct CosineSimilarityImpl<N, float, int8_t, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const int8_t* b, float a_norm, lib::MaybeStatic<N> length) {
         auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<16>(), a, b, length);
@@ -359,6 +365,7 @@ struct CosineSimilarityImpl<N, float, int8_t, AVX_AVAILABILITY::AVX512> {
 
 template <size_t N>
 struct CosineSimilarityImpl<N, float, Float16, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const float* a, const Float16* b, float a_norm, lib::MaybeStatic<N> length) {
         auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<16>{}, a, b, length);
@@ -368,6 +375,7 @@ struct CosineSimilarityImpl<N, float, Float16, AVX_AVAILABILITY::AVX512> {
 
 template <size_t N>
 struct CosineSimilarityImpl<N, Float16, float, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const Float16* a, const float* b, float a_norm, lib::MaybeStatic<N> length) {
         auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<16>{}, a, b, length);
@@ -377,6 +385,7 @@ struct CosineSimilarityImpl<N, Float16, float, AVX_AVAILABILITY::AVX512> {
 
 template <size_t N>
 struct CosineSimilarityImpl<N, Float16, Float16, AVX_AVAILABILITY::AVX512> {
+    SVS_DISPATCH_ISA_PROBE()
     SVS_NOINLINE static float
     compute(const Float16* a, const Float16* b, float a_norm, lib::MaybeStatic<N> length) {
         auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<16>{}, a, b, length);
