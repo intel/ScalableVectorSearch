@@ -26,11 +26,16 @@
 #include <svs/lib/type_traits.h>
 
 #include <cassert>
+#include <filesystem>
 #include <functional>
+#include <istream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
+#include <variant>
 
 namespace svs {
 namespace c_runtime {
@@ -52,6 +57,23 @@ make_blocking_parameters(size_t blocksize_bytes, size_t blocksize_elements = 0) 
     }
     return block_params;
 }
+
+// What an index is created from: data to build, a saved directory or a saved stream.
+// The dispatchers match the alternative against their targets' second argument.
+using IndexSource = std::variant<
+    svs::data::ConstSimpleDataView<float>,
+    std::filesystem::path,
+    std::unique_ptr<std::istream>>;
+
+using DynamicIndexSource = std::variant<
+    std::pair<svs::data::ConstSimpleDataView<float>, std::span<const size_t>>,
+    std::filesystem::path,
+    std::unique_ptr<std::istream>>;
+
+struct DynamicIndexParams {
+    svs::data::BlockingParameters block_params;
+    svs_sync_kind_t sync_kind = SVS_SYNC_KIND_NONE;
+};
 
 inline svs::DistanceType to_distance_type(svs_distance_metric_t distance_metric) {
     switch (distance_metric) {

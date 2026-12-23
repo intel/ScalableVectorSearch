@@ -150,17 +150,10 @@ void register_dynamic_vamana_index_specializations(Dispatcher& dispatcher) {
     for_all_specializations<kind>(load_stream_closure);
 }
 
-// Stream load alternative, matched via generic variant DispatchConverter like the
-// existing build and directory-load alternatives.
-using DynamicVamanaSource = std::variant<
-    std::pair<svs::data::ConstSimpleDataView<float>, std::span<const size_t>>,
-    std::filesystem::path,
-    std::unique_ptr<std::istream>>;
-
 using BuildDynamicIndexDispatcher = svs::lib::Dispatcher<
     svs::DynamicVamana,
     const svs::index::vamana::VamanaBuildParameters&,
-    DynamicVamanaSource,
+    DynamicIndexSource,
     const Storage*,
     svs::DistanceType,
     svs::threads::ThreadPoolHandle,
@@ -179,10 +172,9 @@ const BuildDynamicIndexDispatcher& build_dynamic_vamana_index_dispatcher() {
 
 } // namespace
 
-svs::DynamicVamana dispatch_dynamic_vamana_index_build(
+svs::DynamicVamana dispatch_dynamic_vamana_index_create(
     const svs::index::vamana::VamanaBuildParameters& build_params,
-    svs::data::ConstSimpleDataView<float> data,
-    std::span<const size_t> ids,
+    DynamicIndexSource source,
     const Storage* storage,
     svs::DistanceType distance_type,
     svs::threads::ThreadPoolHandle pool,
@@ -192,51 +184,7 @@ svs::DynamicVamana dispatch_dynamic_vamana_index_build(
 ) {
     return build_dynamic_vamana_index_dispatcher().invoke(
         build_params,
-        DynamicVamanaSource{std::make_pair(data, ids)},
-        storage,
-        distance_type,
-        std::move(pool),
-        allocator_builder,
-        block_params,
-        std::move(logger)
-    );
-}
-
-svs::DynamicVamana dispatch_dynamic_vamana_index_load(
-    const svs::index::vamana::VamanaBuildParameters& build_params,
-    const std::filesystem::path& directory,
-    const Storage* storage,
-    svs::DistanceType distance_type,
-    svs::threads::ThreadPoolHandle pool,
-    const AllocatorBuilder& allocator_builder,
-    const svs::data::BlockingParameters& block_params,
-    svs::logging::logger_ptr logger
-) {
-    return build_dynamic_vamana_index_dispatcher().invoke(
-        build_params,
-        DynamicVamanaSource{directory},
-        storage,
-        distance_type,
-        std::move(pool),
-        allocator_builder,
-        block_params,
-        std::move(logger)
-    );
-}
-
-svs::DynamicVamana dispatch_dynamic_vamana_index_load_stream(
-    const svs::index::vamana::VamanaBuildParameters& build_params,
-    std::unique_ptr<std::istream> stream,
-    const Storage* storage,
-    svs::DistanceType distance_type,
-    svs::threads::ThreadPoolHandle pool,
-    const AllocatorBuilder& allocator_builder,
-    const svs::data::BlockingParameters& block_params,
-    svs::logging::logger_ptr logger
-) {
-    return build_dynamic_vamana_index_dispatcher().invoke(
-        build_params,
-        DynamicVamanaSource{std::move(stream)},
+        std::move(source),
         storage,
         distance_type,
         std::move(pool),
