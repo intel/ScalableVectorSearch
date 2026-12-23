@@ -82,11 +82,13 @@ inline constinit AVXRuntimeFlagsStorage avx_runtime_flags_storage{};
     return avx_runtime_flags_storage.flags;
 }
 
-// Null until the first detection.
-SVS_FORCE_INLINE const AVXRuntimeFlags* detected_avx_runtime_flags() {
-    return avx_runtime_flags_storage.ready.load(std::memory_order_acquire)
-               ? &avx_runtime_flags_storage.flags
-               : nullptr;
+SVS_FORCE_INLINE bool avx_detected() {
+    return avx_runtime_flags_storage.ready.load(std::memory_order_acquire);
+}
+
+// Valid once avx_detected() is true.
+SVS_FORCE_INLINE const AVXRuntimeFlags& detected_avx_flags() {
+    return avx_runtime_flags_storage.flags;
 }
 #else
 inline const AVXRuntimeFlags& init_avx_runtime_flags() {
@@ -94,8 +96,10 @@ inline const AVXRuntimeFlags& init_avx_runtime_flags() {
     return flags;
 }
 
-SVS_FORCE_INLINE const AVXRuntimeFlags* detected_avx_runtime_flags() {
-    return &init_avx_runtime_flags();
+SVS_FORCE_INLINE bool avx_detected() { return true; }
+
+SVS_FORCE_INLINE const AVXRuntimeFlags& detected_avx_flags() {
+    return init_avx_runtime_flags();
 }
 #endif
 
@@ -109,19 +113,28 @@ SVS_FORCE_INLINE const AVXRuntimeFlags* detected_avx_runtime_flags() {
 
 // Detected on first use.
 SVS_FORCE_INLINE const AVXRuntimeFlags& avx_runtime_flags() {
-    const auto* flags = detected_avx_runtime_flags();
-    if (__builtin_expect(flags != nullptr, 1)) {
-        return *flags;
+    if (__builtin_expect(avx_detected(), 1)) {
+        return detected_avx_flags();
     }
     return init_avx_runtime_flags();
 }
 
-// For hot callers: tail-calling this when detected_avx_runtime_flags() is null keeps the
-// detection call, and the register frame around it, out of the caller.
+// Out of line, so the detection call and its register frame stay out of the caller.
 template <typename F, typename... Args>
 [[gnu::cold, gnu::noinline]] auto call_after_avx_detection(F f, Args... args) {
     init_avx_runtime_flags();
     return f(args...);
 }
+
+// First line of a dispatcher f(args...), before detected_avx_flags(). Hot path: one load,
+// test and branch; on the first call it detects, then tail-calls f(args...).
+#define SVS_DISPATCH_AFTER_AVX_DETECTION(f, ...)                       \
+    do {                                                               \
+        if (__builtin_expect(!svs::detail::avx_detected(), 0)) {       \
+            return svs::detail::call_after_avx_detection(              \
+                [](auto... args_) { return f(args_...); }, __VA_ARGS__ \
+            );                                                         \
+        }                                                              \
+    } while (0)
 
 } // namespace svs::detail

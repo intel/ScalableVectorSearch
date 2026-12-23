@@ -43,21 +43,13 @@ class IP {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, size_t N) {
-        const auto* avx = svs::detail::detected_avx_runtime_flags();
-        if (__builtin_expect(avx == nullptr, 0)) {
-            return svs::detail::call_after_avx_detection(
-                [](const Ea* a_, const Eb* b_, size_t N_) { return compute(a_, b_, N_); },
-                a,
-                b,
-                N
-            );
-        }
-        if (__builtin_expect(avx->is_avx512f_supported(), 1)) {
+        SVS_DISPATCH_AFTER_AVX_DETECTION(compute, a, b, N);
+        if (__builtin_expect(svs::detail::detected_avx_flags().is_avx512f_supported(), 1)) {
             return IPImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                 a, b, lib::MaybeStatic(N)
             );
         }
-        if (__builtin_expect(avx->is_avx2_supported(), 1)) {
+        if (__builtin_expect(svs::detail::detected_avx_flags().is_avx2_supported(), 1)) {
             return IPImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                 a, b, lib::MaybeStatic(N)
             );
@@ -69,13 +61,8 @@ class IP {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b) {
-        const auto* avx = svs::detail::detected_avx_runtime_flags();
-        if (__builtin_expect(avx == nullptr, 0)) {
-            return svs::detail::call_after_avx_detection(
-                [](const Ea* a_, const Eb* b_) { return compute<N, Ea, Eb>(a_, b_); }, a, b
-            );
-        }
-        if (__builtin_expect(avx->is_avx512f_supported(), 1)) {
+        SVS_DISPATCH_AFTER_AVX_DETECTION(compute<N>, a, b);
+        if (__builtin_expect(svs::detail::detected_avx_flags().is_avx512f_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return IPImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                     a, b, lib::MaybeStatic<N>()
@@ -86,7 +73,7 @@ class IP {
                 );
             }
         }
-        if (__builtin_expect(avx->is_avx2_supported(), 1)) {
+        if (__builtin_expect(svs::detail::detected_avx_flags().is_avx2_supported(), 1)) {
             if constexpr (is_dim_supported<N>()) {
                 return IPImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                     a, b, lib::MaybeStatic<N>()
