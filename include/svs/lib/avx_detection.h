@@ -72,7 +72,6 @@ struct AVXRuntimeFlagsStorage {
 };
 inline constinit AVXRuntimeFlagsStorage avx_runtime_flags_storage{};
 
-// Cold and out of line, so the inlined accessor costs callers a load, test and branch.
 [[gnu::cold, gnu::noinline]] inline const AVXRuntimeFlags& init_avx_runtime_flags() {
     static const bool done = [] {
         avx_runtime_flags_storage.flags = AVXRuntimeFlags{};
@@ -83,20 +82,38 @@ inline constinit AVXRuntimeFlagsStorage avx_runtime_flags_storage{};
     return avx_runtime_flags_storage.flags;
 }
 
-// Detected on first use.
-SVS_FORCE_INLINE const AVXRuntimeFlags& avx_runtime_flags() {
-    if (__builtin_expect(
-            avx_runtime_flags_storage.ready.load(std::memory_order_acquire), 1
-        )) {
-        return avx_runtime_flags_storage.flags;
-    }
-    return init_avx_runtime_flags();
+// Null until the first detection.
+SVS_FORCE_INLINE const AVXRuntimeFlags* detected_avx_runtime_flags() {
+    return avx_runtime_flags_storage.ready.load(std::memory_order_acquire)
+               ? &avx_runtime_flags_storage.flags
+               : nullptr;
 }
 #else
-inline const AVXRuntimeFlags& avx_runtime_flags() {
+inline const AVXRuntimeFlags& init_avx_runtime_flags() {
     static constexpr AVXRuntimeFlags flags{};
     return flags;
 }
+
+SVS_FORCE_INLINE const AVXRuntimeFlags* detected_avx_runtime_flags() {
+    return &init_avx_runtime_flags();
+}
 #endif
+
+// Detected on first use.
+SVS_FORCE_INLINE const AVXRuntimeFlags& avx_runtime_flags() {
+    const auto* flags = detected_avx_runtime_flags();
+    if (__builtin_expect(flags != nullptr, 1)) {
+        return *flags;
+    }
+    return init_avx_runtime_flags();
+}
+
+// For hot callers: tail-calling this when detected_avx_runtime_flags() is null keeps the
+// detection call, and the register frame around it, out of the caller.
+template <typename F, typename... Args>
+[[gnu::cold, gnu::noinline]] auto call_after_avx_detection(F f, Args... args) {
+    init_avx_runtime_flags();
+    return f(args...);
+}
 
 } // namespace svs::detail
