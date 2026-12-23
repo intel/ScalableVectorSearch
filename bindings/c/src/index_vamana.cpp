@@ -17,6 +17,7 @@
 #include "index_vamana.hpp"
 
 #include "algorithm.hpp"
+#include "algorithm_vamana.hpp"
 #include "filtered_search.hpp"
 #include "index.hpp"
 #include "index_builder.hpp"
@@ -112,6 +113,10 @@ std::vector<size_t> IndexVamana::get_all_ids() const {
 void IndexVamana::set_num_threads(size_t num_threads) {
     builder->pool_builder.resize(num_threads);
     index.set_threadpool(builder->pool_builder.build());
+}
+
+std::shared_ptr<Algorithm::SearchParams> IndexVamana::get_search_params() const {
+    return std::make_shared<AlgorithmVamana::SearchParams>(index.get_search_parameters());
 }
 
 /////////////////////////////////////
@@ -261,6 +266,11 @@ void DynamicIndexVamana::set_num_threads(size_t num_threads) {
     auto lock = write_lock();
     this->builder->pool_builder.resize(num_threads);
     index.set_threadpool(this->builder->pool_builder.build(sync_kind));
+}
+
+std::shared_ptr<Algorithm::SearchParams> DynamicIndexVamana::get_search_params() const {
+    auto lock = read_lock();
+    return std::make_shared<AlgorithmVamana::SearchParams>(index.get_search_parameters());
 }
 
 /////////////////////////////////////////

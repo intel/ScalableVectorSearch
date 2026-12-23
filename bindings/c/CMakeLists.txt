@@ -33,6 +33,7 @@ set(SVS_C_API_HEADERS
 
 set(SVS_C_API_SOURCES
     src/algorithm.hpp
+    src/algorithm_vamana.hpp
     src/dispatcher_concurrent_vamana.hpp
     src/dispatcher_dynamic_vamana_copy.hpp
     src/error.hpp
@@ -48,6 +49,8 @@ set(SVS_C_API_SOURCES
     src/threadpool.hpp
     src/types_support.hpp
 
+    src/algorithm.cpp
+    src/algorithm_vamana.cpp
     src/error.cpp
     src/svs_c.cpp
     src/dispatcher_vamana.cpp
