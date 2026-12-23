@@ -16,6 +16,7 @@
 
 // stdlib
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -24,6 +25,7 @@
 
 // svs
 #include "svs/concepts/distance.h"
+#include "svs/core/distance/dispatch_warning.h"
 #include "svs/core/distance/euclidean.h"
 #include "svs/lib/array.h"
 #include "svs/lib/float16.h"
@@ -238,4 +240,16 @@ CATCH_TEST_CASE(
     run_benchmark<int8_t, int8_t, 0>(num_elements, -128, 127, 128);
     run_benchmark<int8_t, int8_t, 100>(num_elements, -128, 127);
     run_benchmark<int8_t, int8_t, 0>(num_elements, -128, 127, 100);
+}
+
+CATCH_TEST_CASE("Dispatch surface warning", "[core][distance][dispatch]") {
+    namespace detail = svs::distance::detail;
+    int count = 0;
+    auto sink = [&]() { ++count; };
+    std::atomic<bool> warned{false};
+    CATCH_REQUIRE(detail::warn_once_if_needed(warned, sink));
+    for (size_t i = 0; i < 5; ++i) {
+        CATCH_REQUIRE(!detail::warn_once_if_needed(warned, sink));
+    }
+    CATCH_REQUIRE(count == 1);
 }
