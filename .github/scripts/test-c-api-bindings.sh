@@ -90,7 +90,7 @@ cmake -B"${EXAMPLES_BUILD}" -S"${WORKSPACE}/examples/c" \
     -DCMAKE_PREFIX_PATH="${INSTALL_DIR}"
 cmake --build "${EXAMPLES_BUILD}"
 
-for example in c_api_simple c_api_save_load c_api_dynamic; do
+for example in c_api_simple c_api_save_load c_api_dynamic c_api_flat; do
     echo "::group::${example}"
     # Run from the build directory: save_load creates its index in the working
     # directory, which must be writable.
