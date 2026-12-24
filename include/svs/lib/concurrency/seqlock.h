@@ -29,7 +29,7 @@ namespace svs {
 ///
 /// @brief Per-element sequence lock counter for reader-writer synchronization.
 ///
-/// Uses a uint8_t counter: odd values indicate a write in progress, even values indicate
+/// Uses a uint64_t counter: odd values indicate a write in progress, even values indicate
 /// a stable state.
 ///
 /// **Writer-writer serialization is the caller's responsibility.** Only one writer
@@ -37,7 +37,8 @@ namespace svs {
 /// lock (e.g., per-node ``SpinLock``) to serialize concurrent writers to the same element.
 ///
 class SeqLockCounter {
-    using counter_type = uint8_t;
+    // Validation assumes fewer than 2^63 writes to one node during one read.
+    using counter_type = uint64_t;
 
   public:
     SeqLockCounter() = default;
