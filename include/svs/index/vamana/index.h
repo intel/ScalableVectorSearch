@@ -548,7 +548,9 @@ class VamanaIndex {
                 query,
                 distance,
                 buffer,
-                vamana::EntryPointInitializer<Idx>{lib::as_const_span(entry_point_)},
+                extensions::search_initializer(
+                    data_, distance, lib::as_const_span(entry_point_)
+                ),
                 builder,
                 prefetch_parameters,
                 EarlyStop{done, early}

@@ -43,6 +43,9 @@
 // Alias macro for each ISA level to support targeted combinations per ISA
 #define SVS_TYPE_PAIRS_AVX2 SVS_FOR_EACH_TYPE_PAIR
 #define SVS_TYPE_PAIRS_AVX512 SVS_FOR_EACH_TYPE_PAIR
+// AMX has no per-dimension L2/IP/cosine kernels; listing pairs here would declare
+// extern templates that no translation unit defines.
+#define SVS_TYPE_PAIRS_AMX(M, ...)
 
 // Unpack LEVEL from macro arguments
 #define SVS_TYPE_PAIRS_FOR_(LEVEL) SVS_TYPE_PAIRS_##LEVEL

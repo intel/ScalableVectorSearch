@@ -170,6 +170,16 @@ inline constexpr bool have_avx512_avx2 = true;
 inline constexpr bool have_avx512_avx2 = true;
 #endif
 
+// True only in amx.cpp, compiled at the AMX row's -march (cmake/dispatch-surface.cmake),
+// which enables AMX-TILE and AMX-BF16 together.
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__)
+#define SVS_AMX_TILE_BF16 1
+inline constexpr bool have_amx_tile_bf16 = true;
+#else
+#define SVS_AMX_TILE_BF16 0
+inline constexpr bool have_amx_tile_bf16 = false;
+#endif
+
 } // namespace svs::arch
 
 namespace svs {
