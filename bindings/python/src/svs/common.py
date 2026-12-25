@@ -74,13 +74,14 @@ def read_npy(filename: str):
 
 def read_vecs(filename: str):
     """
-    Read a file in the `bvecs/fvecs/ivecs` format and return a NumPy array with the results.
+    Read a file in the `bvecs/fvecs/hvecs/ivecs` format and return a NumPy array with the results.
 
     The data type of the returned array is determined by the file extension with the
     following mapping:
 
     * `bvecs`: 8-bit unsigned integers.
     * `fvecs`: 32-bit floating point numbers.
+    * `hvecs`: 16-bit floating point numbers.
     * `ivecs`: 32-bit unsigned integers.
 
     *Note*: The format differs from the IRISA format.
@@ -102,12 +103,16 @@ def read_vecs(filename: str):
         dtype = np.float32
         n_bytes = 4
         padding = 1
+    elif file_type == 'hvecs':
+        dtype = np.float16
+        n_bytes = 2
+        padding = 2
     elif file_type == 'ivecs':
         dtype = np.uint32
         n_bytes = 4
         padding = 1
     else:
-        raise ValueError('Can only open bvecs, fvecs, and ivecs.')
+        raise ValueError('Can only open bvecs, fvecs, hvecs, and ivecs.')
 
     with open(filename, 'rb') as fin:
         vec_size = struct.unpack('I', fin.read(4))[0]
