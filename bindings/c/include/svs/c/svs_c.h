@@ -802,8 +802,8 @@ SVS_API svs_error_h svs_error_create();
 /// @param err The error handle to set
 /// @param code The error code to set
 /// @param message A string describing the error
-/// @return true if the error was set successfully, false if failed (e.g., if the error
-/// handle is NULL)
+/// @return true on success, false if the handle is NULL or the message could not be
+/// copied. A valid handle retains the supplied code even if the copy fails.
 SVS_API bool svs_error_set(svs_error_h err, svs_error_code_t code, const char* message);
 
 /// @brief Check if the error handle indicates success
@@ -818,7 +818,8 @@ SVS_API svs_error_code_t svs_error_get_code(svs_error_h err);
 
 /// @brief Get the error message from the error handle
 /// @param err The error handle
-/// @return A string describing the error
+/// @return The stored message. If it is empty, return "Success" for SVS_OK or a
+/// diagnostic about the failed message allocation for any other code.
 /// @remarks The returned string is valid until the error handle is freed or modified.
 SVS_API const char* svs_error_get_message(svs_error_h err);
 

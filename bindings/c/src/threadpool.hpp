@@ -77,7 +77,8 @@ class ThreadPoolBuilder {
                 )) {
                 throw std::runtime_error(
                     "Custom threadpool parallel_for failed: (" +
-                    std::to_string(impl_error.code) + ") " + impl_error.message
+                    std::to_string(impl_error.code) + ") " +
+                    svs_error_get_message(&impl_error)
                 );
             }
             auto it = std::find_if(

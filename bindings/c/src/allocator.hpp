@@ -107,7 +107,7 @@ class AllocatorBuilder {
             if (result == nullptr) {
                 throw svs::c_runtime::out_of_memory(
                     "Custom allocator failed to allocate memory: (" +
-                    std::to_string(err.code) + ") " + err.message
+                    std::to_string(err.code) + ") " + svs_error_get_message(&err)
                 );
             }
             return static_cast<value_type*>(result);

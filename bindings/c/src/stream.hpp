@@ -112,7 +112,7 @@ class StreamBuf : public std::streambuf {
             throw coded_error(
                 impl_error.code,
                 "Stream read callback failed: (" + std::to_string(impl_error.code) + ") " +
-                    impl_error.message
+                    svs_error_get_message(&impl_error)
             );
         }
         if (n == 0) {
@@ -149,7 +149,7 @@ class StreamBuf : public std::streambuf {
                 throw coded_error(
                     impl_error.code,
                     "Stream write callback failed: (" + std::to_string(impl_error.code) +
-                        ") " + impl_error.message
+                        ") " + svs_error_get_message(&impl_error)
                 );
             }
             written_ += n;
