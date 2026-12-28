@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <concepts>
 #include <memory>
 #include <mutex>
@@ -101,6 +102,23 @@ class ReverseEdges {
                 out.insert(m);
             }
         }
+    }
+
+    /// Save an existing parent -> child edge for allocation-free backtracking.
+    /// The caller serializes rollbacks and keeps the parent row frozen until
+    /// rollback_parent(child). Removing other edges leaves the first entry intact.
+    void set_rollback_parent(Idx child, Idx parent) noexcept {
+        std::lock_guard lock{locks_[child]};
+        auto& list = lists_[child];
+        auto it = std::find(list.begin(), list.end(), parent);
+        assert(it != list.end());
+        std::iter_swap(list.begin(), it);
+    }
+
+    /// Return the parent saved by set_rollback_parent while its edge is protected.
+    Idx rollback_parent(Idx child) const noexcept {
+        std::lock_guard lock{locks_[child]};
+        return lists_[child].front();
     }
 
     // Used by compaction while `recording` is off: they change R directly.

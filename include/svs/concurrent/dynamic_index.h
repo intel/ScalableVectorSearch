@@ -116,6 +116,8 @@ enum class SlotMetadata : uint8_t {
     Pending = 0x04,
     // A repair has claimed the slot and is removing its incoming edges.
     Consolidating = 0x05,
+    // Keep the row intact until its owner has restored its outgoing route.
+    RollingBack = 0x06,
 };
 
 template <SlotMetadata Metadata> inline constexpr std::string_view name();
@@ -134,6 +136,9 @@ template <> inline constexpr std::string_view name<SlotMetadata::Pending>() {
 template <> inline constexpr std::string_view name<SlotMetadata::Consolidating>() {
     return "Consolidating";
 }
+template <> inline constexpr std::string_view name<SlotMetadata::RollingBack>() {
+    return "RollingBack";
+}
 
 // clang-format off
 inline constexpr std::string_view name(SlotMetadata metadata) {
@@ -144,6 +149,7 @@ inline constexpr std::string_view name(SlotMetadata metadata) {
         SVS_SWITCH_RETURN(SlotMetadata::Deleted)
         SVS_SWITCH_RETURN(SlotMetadata::Pending)
         SVS_SWITCH_RETURN(SlotMetadata::Consolidating)
+        SVS_SWITCH_RETURN(SlotMetadata::RollingBack)
     }
     #undef SVS_SWITCH_RETURN
     throw ANNEXCEPTION("Unreachable!");
@@ -309,6 +315,8 @@ class MutableVamanaIndex {
     size_t reserved_ids_ = 0;
     // Leaf lock for the logs and reserved_ids_.
     std::unique_ptr<std::mutex> changed_ids_mutex_{std::make_unique<std::mutex>()};
+    // A rollback needs a stable set of reclaimed rows while it follows reverse edges.
+    std::unique_ptr<std::mutex> rollback_mutex_{std::make_unique<std::mutex>()};
     // Protects translator access: exclusive for writes (add/consolidate/compact), shared
     // for external->internal reads and traversals. Internal->external reads take no lock.
     // Wrapped in unique_ptr for movability.
@@ -330,6 +338,7 @@ class MutableVamanaIndex {
     //   (never reversed)
     //   compact_mutex_ -> slot_alloc_mutex_   (never reversed)
     //   compact_mutex_ -> translator_mutex_   (never reversed)
+    //   compact_mutex_ -> rollback_mutex_ -> translator_mutex_ (commit only)
     // slot_alloc_mutex_ and translator_mutex_ are never held simultaneously
     // (add_points takes them sequentially), so they have no relative order.
     std::unique_ptr<std::shared_mutex> compact_mutex_{
@@ -530,7 +539,7 @@ class MutableVamanaIndex {
     /// Preconditions
     ///
     /// * data.size() == graph.n_nodes() == status.size().
-    /// * ``status`` contains no ``Pending`` or ``Consolidating`` slots.
+    /// * ``status`` contains only ``Valid``, ``Deleted`` and ``Empty`` slots.
     /// * ``translator`` maps every ``Valid`` slot and no ``Empty`` slot of ``status``.
     template <threads::ThreadPool Pool>
     MutableVamanaIndex(
@@ -591,13 +600,14 @@ class MutableVamanaIndex {
                     empty_ids_.push_back(id);
                     break;
                 }
+                case SlotMetadata::Pending:
+                case SlotMetadata::RollingBack:
                 case SlotMetadata::Consolidating: {
                     throw ANNEXCEPTION(
-                        "Cannot assemble an index with consolidating slot {}", i
+                        "Cannot assemble an index with slot {} in a transient state {}",
+                        i,
+                        concurrent::name(s)
                     );
-                }
-                case SlotMetadata::Pending: {
-                    throw ANNEXCEPTION("Cannot assemble an index with pending slot {}", i);
                 }
                 default: {
                     throw ANNEXCEPTION(
@@ -1725,11 +1735,11 @@ class MutableVamanaIndex {
     }
 
     bool is_deleted(size_t i) const {
-        // A slot remains logically deleted while Consolidating. Graph repair
-        // uses should_remove in consolidate_locked() to decide which edges to drop.
+        // Both transient states still belong to the deletion that claimed the slot.
         auto state = std::atomic_ref<SlotMetadata>(const_cast<SlotMetadata&>(status_[i]))
                          .load(std::memory_order_acquire);
-        return state == SlotMetadata::Deleted || state == SlotMetadata::Consolidating;
+        return state == SlotMetadata::Deleted || state == SlotMetadata::Consolidating ||
+               state == SlotMetadata::RollingBack;
     }
 
     Idx entry_point() const {
@@ -2195,6 +2205,55 @@ class MutableVamanaIndex {
     }
 
   private:
+    void rollback_consolidation(Idx root) noexcept {
+        // No other worker can commit a new Empty slot or start a second
+        // rollback while the reverse edges hold the path back to root.
+        std::lock_guard lock{*rollback_mutex_};
+        auto& reverse = *graph_.reverse_edges();
+        std::atomic_ref(status_[root])
+            .store(SlotMetadata::RollingBack, std::memory_order_release);
+        Idx src = root;
+        for (;;) {
+            auto src_lock = graph_.lock_node(src);
+            const auto neighbors = graph_.get_node(src);
+            // Descend only into rows whose owners have finished. Marking each
+            // row breaks cycles and freezes the edge used to get back here.
+            const auto child =
+                std::find_if(neighbors.begin(), neighbors.end(), [&](Idx dst) {
+                    return std::atomic_ref(status_[dst]).load(std::memory_order_acquire) ==
+                           SlotMetadata::Empty;
+                });
+            if (child != neighbors.end()) {
+                const Idx dst = *child;
+                reverse.set_rollback_parent(dst, src);
+                std::atomic_ref(status_[dst])
+                    .store(SlotMetadata::RollingBack, std::memory_order_release);
+                src = dst;
+                continue;
+            }
+
+            // A new claim must see src as Deleted or be cancelled here. Hold
+            // src's lock until all its edges are safe from earlier claims.
+            std::atomic_ref(status_[src])
+                .store(SlotMetadata::Deleted, std::memory_order_release);
+            for (Idx dst : neighbors) {
+                if (dst == src) {
+                    continue;
+                }
+                auto dst_lock = graph_.lock_node(dst);
+                auto state = std::atomic_ref(status_[dst]);
+                if (state.load(std::memory_order_acquire) == SlotMetadata::Consolidating) {
+                    // Only the active worker can release its claim.
+                    state.store(SlotMetadata::RollingBack, std::memory_order_release);
+                }
+            }
+            if (src == root) {
+                return;
+            }
+            src = reverse.rollback_parent(src);
+        }
+    }
+
     // Body of consolidate()/consolidate(ids) with no compact_mutex_ locking. The caller
     // holds compact_mutex_. `deleted` holds the internal slots to prune out of the graph
     // and reclaim; those slots must currently be SlotMetadata::Deleted. Consolidation and
@@ -2209,8 +2268,7 @@ class MutableVamanaIndex {
         auto rollback = lib::make_dismissable_scope_guard([&]() noexcept {
             for (auto i : claimed) {
                 if (i != anchor) {
-                    std::atomic_ref<SlotMetadata>(status_[i])
-                        .store(SlotMetadata::Deleted, std::memory_order_release);
+                    rollback_consolidation(i);
                 }
             }
         });
@@ -2234,6 +2292,11 @@ class MutableVamanaIndex {
         auto should_remove = [&](size_t i) {
             const auto state =
                 std::atomic_ref<SlotMetadata>(status_[i]).load(std::memory_order_acquire);
+            if (state == SlotMetadata::RollingBack) {
+                // Skip our cancelled claims. Other workers' rollback paths must
+                // stay frozen so each child retains its edge from its parent.
+                return std::ranges::find(claimed, i) == claimed.end();
+            }
             return state == SlotMetadata::Empty || state == SlotMetadata::Consolidating;
         };
 
@@ -2256,12 +2319,19 @@ class MutableVamanaIndex {
 
         // After consolidation - clean up the removed slots under lock. O(|deleted|).
         {
+            std::lock_guard commit_lock{*rollback_mutex_};
             std::lock_guard lock{*translator_mutex_};
             // Erase translator entries for removed slots (deferred from delete_entries).
             // Skip entries already absent — add_points with replace_stale_and_insert
             // may have reassigned the external ID and erased the stale reverse entry.
             std::vector<size_t> deleted_internal_ids;
             for (auto i : claimed) {
+                if (std::atomic_ref(status_[i]).load(std::memory_order_acquire) ==
+                    SlotMetadata::RollingBack) {
+                    // Leave every mapping intact. The guard restores the claims
+                    // after both locks are released.
+                    return 0;
+                }
                 if (translator_.has_internal(i)) {
                     deleted_internal_ids.push_back(i);
                 }
@@ -2572,6 +2642,7 @@ class MutableVamanaIndex {
                     return true;
                 }
                 case SlotMetadata::Consolidating:
+                case SlotMetadata::RollingBack:
                 case SlotMetadata::Deleted: {
                     return allow_deleted || i == anchor;
                 }
@@ -2812,6 +2883,10 @@ void validate_loaded_graph(const Graph& graph, std::span<const SlotMetadata> sta
         for (auto dst : row.subspan(1, degree)) {
             if (dst >= n) {
                 throw ANNEXCEPTION("Node {} has neighbor {} outside [0, {})", src, dst, n);
+            }
+            // Compaction can drop or reuse a hole without repairing its incoming edges.
+            if (status[src] == SlotMetadata::Valid && status[dst] == SlotMetadata::Empty) {
+                throw ANNEXCEPTION("Node {} points to Empty slot {}", src, dst);
             }
         }
     }

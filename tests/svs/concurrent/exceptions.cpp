@@ -50,6 +50,7 @@
 #include <span>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 /////
@@ -475,6 +476,9 @@ void check_consolidation(
         CATCH_REQUIRE_FALSE(index.has_id(id));
     }
     const auto status = index.status_snapshot();
+    CATCH_REQUIRE(
+        std::count(status.begin(), status.end(), cc::SlotMetadata::RollingBack) == 0
+    );
     CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
     CATCH_REQUIRE(
         std::count(status.begin(), status.end(), cc::SlotMetadata::Consolidating) == 0
@@ -590,6 +594,154 @@ CATCH_TEST_CASE("Concurrent index consolidate heap failures", "[concurrent][exce
             }
         );
     }
+}
+
+namespace {
+
+// Pause after the claim and before gathering predecessors. Run the other
+// worker's repair inline so neither ordering depends on thread scheduling.
+struct HookedGraph : Graph {
+    using Graph::Graph;
+    using Graph::reverse_edges;
+    mutable std::function<void()> after_claim;
+
+    auto* reverse_edges() {
+        if (after_claim) {
+            std::exchange(after_claim, {})();
+        }
+        return Graph::reverse_edges();
+    }
+};
+
+} // namespace
+
+CATCH_TEST_CASE(
+    "Failed consolidation restores a chain of overlapping deletions",
+    "[concurrent][exceptions]"
+) {
+    // 1 has two branches, and 4 -> 1 closes a cycle. Row 2 is reclaimed
+    // first, so R(4) starts with 2 even though rollback reaches 4 through 3.
+    auto graph = HookedGraph(7, 2, Graph::allocator_type{kBlocking});
+    graph.add_edge(0, 1);
+    graph.add_edge(1, 3);
+    graph.add_edge(1, 6);
+    graph.add_edge(2, 4);
+    graph.add_edge(3, 4);
+    graph.add_edge(4, 1);
+    graph.add_edge(4, 5);
+    graph.add_edge(6, 5);
+    auto data = Data(7, 1, Data::allocator_type{kBlocking});
+    for (Idx i = 0; i < 7; ++i) {
+        data.get_datum(i)[0] = static_cast<float>(i);
+    }
+    auto index = cc::MutableVamanaIndex<HookedGraph, Data, Distance>{
+        std::move(graph),
+        std::move(data),
+        0,
+        Distance{},
+        std::vector<size_t>{0, 1, 2, 3, 4, 5, 6},
+        CallingThreadPool{1}};
+    index.set_max_candidates(7);
+    index.set_prune_to(2);
+    index.delete_entries(std::vector<size_t>{1, 2, 3, 4, 6});
+    CATCH_REQUIRE(index.consolidate(std::vector<size_t>{2}) == 1);
+
+    auto& after_claim = index.view_graph().after_claim;
+    CATCH_SECTION("Both branches have finished when compaction fails") {
+        after_claim = [&] {
+            CATCH_REQUIRE(index.consolidate_locked(std::vector<Idx>{3, 4, 6}) == 3);
+            const auto status = index.status_snapshot();
+            for (Idx i : {3, 4, 6}) {
+                CATCH_REQUIRE(status[i] == cc::SlotMetadata::Empty);
+            }
+            throw std::bad_alloc{};
+        };
+        CATCH_REQUIRE_THROWS_AS(index.compact(), std::bad_alloc);
+    }
+    CATCH_SECTION("The second worker still owns its claim") {
+        const auto second = std::vector<Idx>{3};
+        after_claim = [&] {
+            index.consolidate_locked(std::vector<Idx>{4});
+            after_claim = [] { throw std::bad_alloc{}; };
+            CATCH_REQUIRE_THROWS_AS(
+                index.consolidate_locked(std::vector<Idx>{1}), std::bad_alloc
+            );
+            const auto status = index.status_snapshot();
+            CATCH_REQUIRE(status[3] == cc::SlotMetadata::RollingBack);
+            CATCH_REQUIRE(index.consolidate_locked(second) == 0);
+        };
+        CATCH_REQUIRE(index.consolidate(second) == 0);
+    }
+    const auto status = index.status_snapshot();
+    CATCH_REQUIRE(status[2] == cc::SlotMetadata::Empty);
+    for (Idx i : {1, 3, 4, 6}) {
+        CATCH_REQUIRE(status[i] == cc::SlotMetadata::Deleted);
+    }
+    CATCH_REQUIRE(index.view_graph().has_edge(1, 3));
+    CATCH_REQUIRE(index.view_graph().has_edge(3, 4));
+    CATCH_REQUIRE(index.view_graph().has_edge(1, 6));
+    CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(true));
+    svs_test::check_exact_reverse_edges(index.view_graph());
+
+    index.compact();
+    CATCH_REQUIRE(index.view_graph().has_edge(0, 1));
+    CATCH_REQUIRE_NOTHROW(index.debug_check_invariants(false));
+    svs_test::check_exact_reverse_edges(index.view_graph());
+}
+
+CATCH_TEST_CASE(
+    "Compaction retry uses the live centroid after consolidation rollback",
+    "[concurrent][exceptions]"
+) {
+    constexpr size_t n = 6;
+    auto status = std::vector<cc::SlotMetadata>(n, cc::SlotMetadata::Valid);
+    auto deleted = std::vector<size_t>{1};
+    CATCH_SECTION("The restored successor still contributes to the running sum") {
+        deleted.push_back(2);
+    }
+    CATCH_SECTION("The loaded successor was excluded from the running sum") {
+        status[2] = cc::SlotMetadata::Deleted;
+    }
+
+    // The anchor reaches all survivors directly. ID 4 is at their mean (10).
+    // Skipping or repeating a subtraction would select ID 3 or 5 instead.
+    constexpr float values[n] = {40, 80, 160, 9, 10, 11};
+    auto data = Data(n, 1, Data::allocator_type{kBlocking});
+    for (Idx i = 0; i < n; ++i) {
+        data.get_datum(i)[0] = values[i];
+    }
+    auto graph = HookedGraph(n, 4, Graph::allocator_type{kBlocking});
+    for (Idx i : {1, 3, 4, 5}) {
+        graph.add_edge(0, i);
+    }
+    graph.add_edge(1, 2);
+    graph.add_edge(2, 3);
+    const auto config = svs::index::vamana::VamanaIndexParameters{
+        0,
+        svs::index::vamana::VamanaBuildParameters{1.2f, 4, n, n, 4, true},
+        svs::index::vamana::VamanaSearchParameters{}.buffer_config({n})};
+    auto index = cc::MutableVamanaIndex<HookedGraph, Data, Distance>{
+        config,
+        std::move(data),
+        std::move(graph),
+        Distance{},
+        status,
+        svs::IDTranslator::Identity(n),
+        CallingThreadPool{1}};
+    CATCH_REQUIRE(index.delete_entries(deleted) == deleted.size());
+    index.view_graph().after_claim = [&] {
+        CATCH_REQUIRE(index.consolidate_locked(std::vector<Idx>{2}) == 1);
+        CATCH_REQUIRE(index.status_snapshot()[2] == cc::SlotMetadata::Empty);
+        throw std::bad_alloc{};
+    };
+    CATCH_REQUIRE_THROWS_AS(index.compact(), std::bad_alloc);
+    CATCH_REQUIRE(index.status_snapshot()[2] == cc::SlotMetadata::Deleted);
+
+    // Retire the anchor only on retry so election uses the sum after rollback.
+    CATCH_REQUIRE(index.delete_entries(std::vector<size_t>{0}) == 1);
+    index.compact();
+    CATCH_REQUIRE(index.view_data().size() == 3);
+    CATCH_REQUIRE(index.translate_internal_id(index.entry_point()) == 4);
 }
 
 CATCH_TEST_CASE(
@@ -802,17 +954,23 @@ CATCH_TEST_CASE(
             ContainsSubstring("Internal ID")
         );
         auto graph = Graph::load(dir.get() / "graph", Graph::allocator_type{kBlocking});
-        graph.get_data().get_datum(index->entry_point())[0] = kMaxDegree + 1;
-        CATCH_REQUIRE_THROWS_WITH(
-            cc::auto_dynamic_assemble(
+        auto load = [&] {
+            return cc::auto_dynamic_assemble(
                 config,
                 std::move(graph),
                 Data::load(dir.get() / "data", Data::allocator_type{kBlocking}),
                 Distance{},
                 CallingThreadPool{kPoolSize}
-            ),
-            ContainsSubstring("above the maximum")
-        );
+            );
+        };
+        CATCH_SECTION("Degree above the maximum") {
+            graph.get_data().get_datum(index->entry_point())[0] = kMaxDegree + 1;
+            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("above the maximum"));
+        }
+        CATCH_SECTION("Valid slot with an Empty neighbor") {
+            graph.replace_node(index->entry_point(), std::vector<Idx>{hole});
+            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("points to Empty slot"));
+        }
     }
 
     CATCH_SECTION("Native stream") {
@@ -879,6 +1037,15 @@ CATCH_TEST_CASE(
                 row[1] = slots;
                 svs::lib::save_to_stream(graph, stream);
                 CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("neighbor"));
+            }
+            CATCH_SECTION("Valid slot with an Empty neighbor") {
+                const auto valid = std::ranges::find(status, cc::SlotMetadata::Valid);
+                CATCH_REQUIRE(valid != status.end());
+                graph.add_edge(svs::lib::narrow<Idx>(valid - status.begin()), hole);
+                svs::lib::save_to_stream(graph, stream);
+                CATCH_REQUIRE_THROWS_WITH(
+                    load(), ContainsSubstring("points to Empty slot")
+                );
             }
             CATCH_SECTION("Empty rows may retain stale edges") {
                 graph.get_data().get_datum(hole)[0] = kMaxDegree + 1;
