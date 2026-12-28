@@ -48,6 +48,7 @@ using svs::index::vamana::EntryPointInitializer;
 ///// Greedy Search
 /////
 
+using svs::index::vamana::DefaultStop;
 using svs::index::vamana::NeighborBuilder;
 
 template <
@@ -59,7 +60,8 @@ template <
     typename Buffer,
     typename Initializer,
     typename Builder,
-    GreedySearchTracker<typename Graph::index_type> Tracker>
+    GreedySearchTracker<typename Graph::index_type> Tracker,
+    typename Stop = DefaultStop>
 void greedy_search(
     const Graph& graph,
     const Dataset& dataset,
@@ -71,7 +73,7 @@ void greedy_search(
     const Builder& builder,
     Tracker& search_tracker,
     GreedySearchPrefetchParameters prefetch_parameters = {},
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Stop& stop = Stop{}
 ) {
     using I = typename Graph::index_type;
 
@@ -89,11 +91,7 @@ void greedy_search(
     }
 
     // Main search routine.
-    while (!search_buffer.done()) {
-        // Check if request to cancel the search
-        if (cancel()) {
-            return;
-        }
+    while (!stop(search_buffer)) {
         // Get the next unvisited vertex. Copy rather than bind a reference: the
         // SeqLock retry loop below can re-enter after `search_buffer.insert()` has
         // reallocated the candidates buffer, which would dangle a reference here.
@@ -146,7 +144,9 @@ void greedy_search(
                 // Compute distance and update search buffer.
                 auto dist =
                     distance::compute(distance_function, query, accessor(dataset, id));
-                search_buffer.insert(builder(id, dist));
+                if (!search_buffer.can_skip(dist)) {
+                    search_buffer.insert(builder(id, dist));
+                }
             }
 
             // Validate that no concurrent write occurred during the read.
@@ -170,7 +170,8 @@ template <
     distance::Distance<QueryType, typename Dataset::const_value_type> Dist,
     typename Buffer,
     typename Initializer,
-    typename Builder = NeighborBuilder>
+    typename Builder = NeighborBuilder,
+    typename Stop = DefaultStop>
 void greedy_search(
     const Graph& graph,
     const Dataset& dataset,
@@ -181,7 +182,7 @@ void greedy_search(
     const Initializer& initializer,
     const Builder& builder = NeighborBuilder(),
     GreedySearchPrefetchParameters prefetch_parameters = {},
-    const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    const Stop& stop = Stop{}
 ) {
     auto null_tracker = NullTracker{};
     concurrent::greedy_search(
@@ -195,7 +196,7 @@ void greedy_search(
         builder,
         null_tracker,
         prefetch_parameters,
-        cancel
+        stop
     );
 }
 } // namespace svs::index::vamana::concurrent

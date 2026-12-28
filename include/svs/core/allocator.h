@@ -162,19 +162,20 @@ class GenericHugepageAllocator {
         auto [ptr, sz] = hugepage_mmap(bytes, SVS_FWD(args)...);
         {
             std::lock_guard lock{mutex_};
-            ptr_to_size_.insert({ptr, sz});
+            ptr_to_size().insert({ptr, sz});
         }
         return ptr;
     }
 
     static void deallocate(void* ptr) {
         std::lock_guard lock{mutex_};
-        auto itr = ptr_to_size_.find(ptr);
-        if (itr == ptr_to_size_.end()) {
+        auto& registry = ptr_to_size();
+        auto itr = registry.find(ptr);
+        if (itr == registry.end()) {
             throw ANNEXCEPTION("Could not find a corresponding size of unmap pointer!");
         }
         size_t sz = itr->second;
-        ptr_to_size_.erase(itr);
+        registry.erase(itr);
         if (!hugepage_unmap(ptr, sz)) {
             throw ANNEXCEPTION("Unmap failed!");
         }
@@ -182,12 +183,17 @@ class GenericHugepageAllocator {
 
     static tsl::robin_map<void*, size_t> get_allocations() {
         std::lock_guard lock{mutex_};
-        return ptr_to_size_;
+        return ptr_to_size();
     }
 
   private:
+    // Lazy: as an `inline` variable, AVX-compiled TUs would initialize it at startup.
+    static tsl::robin_map<void*, size_t>& ptr_to_size() {
+        static tsl::robin_map<void*, size_t> registry{};
+        return registry;
+    }
+
     inline static std::mutex mutex_{};
-    inline static tsl::robin_map<void*, size_t> ptr_to_size_{};
 };
 } // namespace detail
 

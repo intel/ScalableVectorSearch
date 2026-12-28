@@ -17,6 +17,7 @@
 #include "svs/runtime/dynamic_vamana_index.h"
 
 #include "dynamic_vamana_index_impl.h"
+#include "grouped_search.h"
 #include "svs_runtime_utils.h"
 
 #ifdef SVS_RUNTIME_HAVE_LVQ_LEANVEC
@@ -41,7 +42,7 @@ namespace runtime {
 
 namespace {
 template <typename Impl = DynamicVamanaIndexImpl>
-struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex {
+struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex, public GroupedSearch {
     std::unique_ptr<Impl> impl_;
 
     DynamicVamanaIndexManagerBase(std::unique_ptr<Impl> impl)
@@ -99,10 +100,10 @@ struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex {
         const SearchParams* params = nullptr,
         IDFilter* filter = nullptr
     ) const noexcept override {
-        return search(n, x, k, distances, labels, params, filter, nullptr);
+        return grouped_search(n, x, k, distances, labels, params, filter, nullptr);
     }
 
-    Status search(
+    Status grouped_search(
         size_t n,
         const float* x,
         size_t k,
@@ -129,10 +130,10 @@ struct DynamicVamanaIndexManagerBase : public DynamicVamanaIndex {
         const SearchParams* params = nullptr,
         IDFilter* filter = nullptr
     ) const noexcept override {
-        return range_search(n, x, radius, results, params, filter, nullptr);
+        return grouped_range_search(n, x, radius, results, params, filter, nullptr);
     }
 
-    Status range_search(
+    Status grouped_range_search(
         size_t n,
         const float* x,
         float radius,
