@@ -26,11 +26,15 @@
 // Standard library
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -730,6 +734,171 @@ CATCH_TEST_CASE("C API Stream Save and Load", "[c_api][index][stream]") {
         CATCH_REQUIRE(kind == SVS_SYNC_KIND_NONE);
         svs_index_free(loaded);
         svs_index_free(index);
+    }
+
+    CATCH_SECTION("Fine-grained load rejects inconsistent index data") {
+        TrackingAllocator tracker;
+        svs_allocator_ops_t ops = SVS_INIT_ALLOCATOR_OPS(
+            tracking_allocator_allocate, tracking_allocator_deallocate
+        );
+        svs_allocator_t allocator = SVS_MAKE_INTERFACE(&tracker, ops);
+        CATCH_REQUIRE(svs_index_builder_set_allocator_custom(builder, &allocator, error));
+
+        // A single-digit slot count lets us change the TOML entry point in place.
+        constexpr size_t live = 6;
+        constexpr size_t slots = live + 1;
+        svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+        params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
+        params.blocksize_bytes = 1 << 20;
+        using Index = std::unique_ptr<svs_index, decltype(&svs_index_free)>;
+        Index index{
+            svs_index_build_dynamic_ex(builder, data.data(), nullptr, live, &params, error),
+            svs_index_free};
+        CATCH_REQUIRE(index != nullptr);
+        // A new point cannot be the entry point. Leave an unmapped Empty slot so
+        // an unknown state cannot be rejected by the translator checks alone.
+        CATCH_REQUIRE(svs_index_dynamic_add_points(
+            index.get(), data.data() + live * DIMENSION, &live, 1, nullptr, error
+        ));
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(index.get(), &live, 1, nullptr, error)
+        );
+        CATCH_REQUIRE(svs_index_dynamic_consolidate(index.get(), error));
+
+        MemoryStream saved;
+        svs_stream_interface_ops write_ops =
+            SVS_INIT_STREAM_OPS(nullptr, memory_stream_write);
+        svs_stream_interface output = SVS_MAKE_INTERFACE(&saved, write_ops);
+        CATCH_REQUIRE(svs_index_save_stream(index.get(), &output, error));
+        index.reset();
+        CATCH_REQUIRE(tracker.live_bytes.load() == 0);
+
+        auto damaged = saved;
+        auto& bytes = damaged.bytes;
+        // Native streams start with a uint64_t magic. Each metadata table is
+        // prefixed by its padded byte count. Translation pairs have no padding.
+        auto table_end = [&](size_t offset) {
+            uint64_t length;
+            CATCH_REQUIRE(offset + sizeof(length) <= bytes.size());
+            std::memcpy(&length, bytes.data() + offset, sizeof(length));
+            offset += sizeof(length);
+            CATCH_REQUIRE(length <= bytes.size() - offset);
+            return offset + static_cast<size_t>(length);
+        };
+        const auto translations = table_end(sizeof(uint64_t));
+        constexpr size_t pair_size = sizeof(uint64_t) + sizeof(uint32_t);
+        const auto status = translations + live * pair_size;
+        const auto vectors = table_end(status + slots);
+        const auto graph = table_end(vectors + slots * DIMENSION * sizeof(float));
+        CATCH_REQUIRE(bytes[status + live] == 0);
+        CATCH_REQUIRE(graph + 2 * sizeof(uint32_t) <= bytes.size());
+        auto write_id = [&](size_t offset, uint32_t value) {
+            std::memcpy(bytes.data() + offset, &value, sizeof(value));
+        };
+        auto set_number = [&](std::string_view key, char digit) {
+            std::string_view view{bytes.data(), bytes.size()};
+            auto start = view.find(key);
+            CATCH_REQUIRE(start != std::string_view::npos);
+            start += key.size();
+            const auto end = view.find_first_not_of("0123456789", start);
+            CATCH_REQUIRE(end > start);
+            CATCH_REQUIRE(end < bytes.size());
+            std::fill_n(bytes.data() + start, end - start, ' ');
+            bytes[start] = digit;
+        };
+
+        bool reject_before_data = false;
+        auto load_params = params;
+        using Builder =
+            std::unique_ptr<svs_index_builder, decltype(&svs_index_builder_free)>;
+        Builder other{nullptr, svs_index_builder_free};
+        CATCH_SECTION("Neighbor outside the graph") {
+            write_id(graph, 1);
+            write_id(graph + sizeof(uint32_t), slots);
+        }
+        CATCH_SECTION("Degree exceeds the row capacity") {
+            write_id(graph, std::numeric_limits<uint32_t>::max());
+        }
+        CATCH_SECTION("Unknown slot state") { bytes[status + live] = 3; }
+        CATCH_SECTION("Pending slot") { bytes[status + live] = 4; }
+        CATCH_SECTION("Consolidating slot") { bytes[status + live] = 5; }
+        CATCH_SECTION("Duplicate external ID") {
+            reject_before_data = true;
+            std::memcpy(
+                bytes.data() + translations + pair_size,
+                bytes.data() + translations,
+                sizeof(uint64_t)
+            );
+        }
+        CATCH_SECTION("Duplicate internal ID") {
+            reject_before_data = true;
+            const auto first = translations + sizeof(uint64_t);
+            std::memcpy(
+                bytes.data() + first + pair_size, bytes.data() + first, sizeof(uint32_t)
+            );
+        }
+        CATCH_SECTION("Internal ID outside the slot table") {
+            reject_before_data = true;
+            write_id(translations + sizeof(uint64_t), slots);
+        }
+        CATCH_SECTION("More translations than slots") {
+            reject_before_data = true;
+            set_number("num_status = ", '5');
+        }
+        CATCH_SECTION("Entry point outside the graph") {
+            set_number("entry_point = ", '9');
+        }
+        CATCH_SECTION("Zero dimensions") {
+            reject_before_data = true;
+            set_number("dims = ", '0');
+        }
+        CATCH_SECTION("Builder dimension mismatch") {
+            other.reset(svs_index_builder_create(
+                SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION - 1, algorithm, error
+            ));
+            CATCH_REQUIRE(other != nullptr);
+            CATCH_REQUIRE(svs_index_builder_set_threadpool(
+                other.get(), SVS_THREADPOOL_KIND_SINGLE_THREAD, 1, error
+            ));
+            CATCH_REQUIRE(
+                svs_index_builder_set_allocator_custom(other.get(), &allocator, error)
+            );
+        }
+        CATCH_SECTION("Block byte count overflows") {
+            reject_before_data = true;
+            load_params.blocksize_bytes = 0;
+            load_params.blocksize_elements =
+                2 * std::bit_floor(
+                        std::numeric_limits<size_t>::max() / (DIMENSION * sizeof(float))
+                    );
+        }
+
+        svs_stream_interface_ops read_ops =
+            SVS_INIT_STREAM_OPS(memory_stream_read, nullptr);
+        auto load = [&](svs_index_builder_h target,
+                        MemoryStream& stream,
+                        const svs_dynamic_index_params_t& layout) {
+            svs_stream_interface input = SVS_MAKE_INTERFACE(&stream, read_ops);
+            index.reset(svs_index_load_stream_dynamic_ex(target, &input, &layout, error));
+        };
+        const auto allocations = tracker.alloc_count.load();
+        load(other ? other.get() : builder, damaged, load_params);
+        CATCH_REQUIRE(index == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(error) != SVS_OK);
+        CATCH_REQUIRE(tracker.live_bytes.load() == 0);
+        // A later missing-ID check can also reject a duplicate translation.
+        // The loader must catch it before allocating the data and graph.
+        if (reject_before_data) {
+            CATCH_REQUIRE(tracker.alloc_count.load() == allocations);
+        }
+
+        load(builder, saved, params);
+        CATCH_REQUIRE(index != nullptr);
+        CATCH_REQUIRE(svs_error_ok(error));
+        size_t size = 0;
+        CATCH_REQUIRE(svs_index_get_size(index.get(), &size, error));
+        CATCH_REQUIRE(size == live);
+        index.reset();
+        CATCH_REQUIRE(tracker.live_bytes.load() == 0);
     }
 
     CATCH_SECTION("Dynamic Stream Load Uses Custom Allocator For Graph") {
