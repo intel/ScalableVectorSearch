@@ -528,3 +528,92 @@ CATCH_TEST_CASE(
     }
     CATCH_FAIL("add allocation sweep did not finish");
 }
+
+CATCH_TEST_CASE(
+    "C API fine-grained failed delete leaves the ID fully present or fully deleted",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    const bool with_task = GENERATE(false, true);
+    CATCH_CAPTURE(with_task);
+    constexpr size_t id = full_block - 1;
+    bool saw_present = false;
+    bool saw_deleted = false;
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        // A fresh index forces the first deletion to grow the deletion log.
+        AddFixture test{Failure::CallerHeap, full_block};
+        auto& fx = test.fx;
+        auto index = test.owner.get();
+        std::unique_ptr<svs_task, decltype(&svs_task_drop)> task{nullptr, svs_task_drop};
+        size_t deleted = 0;
+        auto erase = [&] {
+            if (!with_task) {
+                return svs_index_dynamic_delete_points(index, &id, 1, &deleted, fx.error);
+            }
+            task.reset(svs_task_create_points_deletion(index, &id, 1, &deleted, fx.error));
+            return task != nullptr;
+        };
+
+        bool ok, injected;
+        {
+            FailNthAllocation failure(n);
+            ok = erase();
+            injected = failure.failed();
+        }
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(deleted == 1);
+            CATCH_REQUIRE(saw_present);
+            // Only the task response can allocate after the deletion commits.
+            CATCH_REQUIRE(saw_deleted == with_task);
+            return;
+        }
+        CATCH_REQUIRE_FALSE(ok);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+
+        bool present = false;
+        CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &present, fx.error));
+        const size_t live = present ? full_block : full_block - 1;
+        size_t size = 0;
+        CATCH_REQUIRE(svs_index_get_size(index, &size, fx.error));
+        CATCH_REQUIRE(size == live);
+        std::vector<float> data(live * svs_test::DIMENSION);
+        CATCH_REQUIRE(svs_index_reconstruct(
+            index, fx.ids.data(), live, data.data(), svs_test::DIMENSION, fx.error
+        ));
+        CATCH_REQUIRE(std::equal(data.begin(), data.end(), fx.data.begin()));
+
+        bool retry_delete = true;
+        if (present) {
+            saw_present = true;
+            CATCH_REQUIRE_THAT(test.search(test.point(id)), Catch::Matchers::Contains(id));
+        } else {
+            saw_deleted = true;
+            CATCH_REQUIRE_THAT(test.search(test.point(id)), !Catch::Matchers::Contains(id));
+            CATCH_REQUIRE_FALSE(svs_index_reconstruct(
+                index, &id, 1, data.data(), svs_test::DIMENSION, fx.error
+            ));
+            // Retrying deletion first could hide a stale mapping from the next add.
+            retry_delete = GENERATE(false, true);
+        }
+        if (retry_delete) {
+            deleted = full_block;
+            CATCH_REQUIRE(erase());
+            CATCH_REQUIRE(deleted == (present ? 1 : 0));
+        }
+
+        const auto* replacement = test.point(full_block);
+        size_t added = 0;
+        CATCH_REQUIRE(
+            svs_index_dynamic_add_points(index, replacement, &id, 1, &added, fx.error)
+        );
+        CATCH_REQUIRE(added == 1);
+        CATCH_REQUIRE(svs_index_get_size(index, &size, fx.error));
+        CATCH_REQUIRE(size == full_block);
+        float distance = 0;
+        CATCH_REQUIRE(svs_index_get_distance(index, id, replacement, &distance, fx.error));
+        CATCH_REQUIRE(distance == 0);
+        CATCH_REQUIRE_THAT(test.search(replacement), Catch::Matchers::Contains(id));
+    }
+    CATCH_FAIL("delete allocation sweep did not finish");
+}
