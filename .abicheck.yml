@@ -39,19 +39,6 @@ compile:
 scope:
   public: true
   collapse_versioned_symbols: true
-  # These umbrellas reject direct inclusion. IVF also needs unshipped MKL headers.
-  # Vendored headers are reached through the includes in the public headers.
-  exclude_headers:
-    - svs/core/core.h
-    - svs/lib/lib.h
-    - svs/index/ivf/*
-    - svs/extensions/ivf/*
-    - svs/orchestrators/*ivf*
-    - eve-*/*
-    - fmt/*
-    - spdlog/*
-    - tsl/*
-    - toml++/*
 
 suppression:
   require_justification: true

@@ -35,6 +35,7 @@ concurrency:
 
 jobs:
   build-c-api-bindings:
+    # Renaming this job, its upload step or its matrix breaks the abi-check publisher-* inputs.
     name: Build and unit tests for C API (${{ matrix.name }})
     runs-on: ubuntu-22.04
     strategy:
@@ -147,5 +148,7 @@ jobs:
         with:
           workflow: build-c-api-bindings.yml
           artifact: svs-c-api
+          # Must match the producer job and step names, or PRs find no base build.
           publisher-job: Build and unit tests for C API (with static library)
           publisher-step: Upload C API bindings artifacts
+          suppressions: .github/abi-suppressions.yml

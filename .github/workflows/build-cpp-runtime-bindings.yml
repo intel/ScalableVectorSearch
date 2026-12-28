@@ -35,6 +35,7 @@ concurrency:
 
 jobs:
   build-cpp-runtime-bindings:
+    # Renaming this job, its upload step or its matrix breaks the abi-check publisher-* inputs.
     name: Build and unit tests for C++ runtime bindings
     runs-on: ubuntu-22.04
     strategy:
@@ -159,6 +160,7 @@ jobs:
         with:
           workflow: build-cpp-runtime-bindings.yml
           artifact: svs-cpp-runtime-bindings
+          # Must match the producer job and step names, or PRs find no base build.
           publisher-job: Build and unit tests for C++ runtime bindings (with static library, ON, ON)
           publisher-step: Upload cpp runtime bindings artifacts
           suppressions: .github/abi-suppressions.yml
