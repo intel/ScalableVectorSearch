@@ -48,6 +48,8 @@ enum class Failure {
     BucketReinsert,
     JobHeap,
     Growth,
+    ReadError,
+    Truncated,
     Worker,
     Rejected,
     NoCode,
@@ -153,7 +155,7 @@ struct AddFixture {
     SyncFixture fx;
     std::unique_ptr<svs_index, decltype(&svs_index_free)> owner{nullptr, svs_index_free};
 
-    AddFixture(Failure scenario, size_t base)
+    explicit AddFixture(Failure scenario)
         : failures{scenario} {
         svs_threadpool_ops_t ops =
             SVS_INIT_THREADPOOL_OPS(AddFailures::size, AddFailures::parallel_for);
@@ -165,7 +167,10 @@ struct AddFixture {
         CATCH_REQUIRE(
             svs_index_builder_set_allocator_custom(fx.builder, &allocator, fx.error)
         );
+    }
 
+    AddFixture(Failure scenario, size_t base)
+        : AddFixture{scenario} {
         svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
         params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
         params.blocksize_elements = std::bit_ceil(base);
@@ -1037,4 +1042,119 @@ CATCH_TEST_CASE(
         test.check_reinsert(soft_deleted);
     }
     CATCH_FAIL("stream save failure sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API failed fine-grained stream load releases resources and permits retry",
+    "[c_api][index][dynamic][sync][stream][exceptions]"
+) {
+    const auto scenario = GENERATE(
+        Failure::CallerHeap,
+        Failure::JobHeap,
+        Failure::Growth,
+        Failure::ReadError,
+        Failure::Truncated
+    );
+    CATCH_CAPTURE(scenario);
+    const bool short_read =
+        scenario == Failure::ReadError || scenario == Failure::Truncated;
+    svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+    params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
+    params.blocksize_elements = full_block;
+
+    auto write = [](void* self, const void* data, size_t n, svs_error_h) {
+        static_cast<std::string*>(self)->append(static_cast<const char*>(data), n);
+        return true;
+    };
+    AddFixture original{scenario, full_block};
+    original.add_deleted_slots(full_block);
+    const auto live_query = original.search_with_distances(original.point(0));
+    const auto deleted_query =
+        original.search_with_distances(original.point(full_block + 1));
+    std::string bytes;
+    svs_stream_interface_ops write_ops = SVS_INIT_STREAM_OPS(nullptr, write);
+    svs_stream_interface output = SVS_MAKE_INTERFACE(&bytes, write_ops);
+    CATCH_REQUIRE(svs_index_save_stream(original.owner.get(), &output, original.fx.error));
+    CATCH_REQUIRE_FALSE(bytes.empty());
+    original.owner.reset();
+
+    struct Source {
+        std::string_view bytes;
+        bool report_error;
+
+        static size_t read(void* self, void* data, size_t n, svs_error_h error) {
+            auto& source = *static_cast<Source*>(self);
+            if (source.bytes.empty() && source.report_error) {
+                svs_error_set(error, SVS_ERROR_INVALID_OPERATION, "read rejected");
+                return 0;
+            }
+            const size_t count = source.bytes.copy(static_cast<char*>(data), n);
+            source.bytes.remove_prefix(count);
+            return count;
+        }
+    };
+    svs_stream_interface_ops read_ops = SVS_INIT_STREAM_OPS(Source::read, nullptr);
+
+    // A fresh pool keeps queue allocations at the same position in each sweep.
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario};
+        auto& fx = test.fx;
+        fx.data = original.fx.data;
+        auto load = [&](std::string_view payload, bool report_error = false) {
+            Source source{payload, report_error};
+            svs_stream_interface input = SVS_MAKE_INTERFACE(&source, read_ops);
+            test.owner.reset(
+                svs_index_load_stream_dynamic_ex(fx.builder, &input, &params, fx.error)
+            );
+        };
+        bool injected;
+        if (short_read) {
+            // Withhold the last graph byte after both data and graph blocks are owned.
+            auto prefix = std::string_view{bytes};
+            prefix.remove_suffix(1);
+            load(prefix, scenario == Failure::ReadError);
+            injected = true;
+        } else if (scenario == Failure::CallerHeap) {
+            FailNthAllocation failure(n);
+            load(bytes);
+            injected = failure.failed();
+        } else {
+            test.failures.remaining = n;
+            load(bytes);
+            injected = test.failures.remaining == 0;
+            test.failures.remaining = 0;
+        }
+        if (!injected) {
+            CATCH_REQUIRE(test.owner != nullptr);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE(test.owner == nullptr);
+        const auto code = svs_error_get_code(fx.error);
+        if (scenario == Failure::ReadError) {
+            CATCH_REQUIRE(code == SVS_ERROR_INVALID_OPERATION);
+        } else if (scenario == Failure::Truncated) {
+            CATCH_REQUIRE(code != SVS_OK);
+        } else {
+            CATCH_REQUIRE(code == SVS_ERROR_OUT_OF_MEMORY);
+        }
+        CATCH_REQUIRE(test.failures.pool.outstanding() == 0);
+        CATCH_REQUIRE(test.failures.memory.live_bytes.load() == 0);
+
+        load(bytes);
+        CATCH_REQUIRE(test.owner != nullptr);
+        CATCH_REQUIRE(svs_error_ok(fx.error));
+        test.check_live_points(full_block);
+        CATCH_REQUIRE(test.search_with_distances(test.point(0)) == live_query);
+        CATCH_REQUIRE(
+            test.search_with_distances(test.point(full_block + 1)) == deleted_query
+        );
+        test.owner.reset();
+        CATCH_REQUIRE(test.failures.memory.live_bytes.load() == 0);
+        if (short_read) {
+            return;
+        }
+    }
+    CATCH_FAIL("stream load failure sweep did not finish");
 }
