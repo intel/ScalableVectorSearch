@@ -721,3 +721,97 @@ CATCH_TEST_CASE(
     }
     CATCH_FAIL("consolidation allocation sweep did not finish");
 }
+
+CATCH_TEST_CASE(
+    "C API fine-grained failed compaction preserves live vectors and permits retry",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    const auto scenario = GENERATE(Failure::CallerHeap, Failure::JobHeap, Failure::Worker);
+    CATCH_CAPTURE(scenario);
+
+    // The last three points must fill these holes before compaction can free
+    // the second block.
+    constexpr size_t total = full_block + 2;
+    constexpr std::array<size_t, 3> deleted{1, 5, 9};
+    std::vector<size_t> live;
+    for (size_t id = 0; id < total; ++id) {
+        if (std::ranges::find(deleted, id) == deleted.end()) {
+            live.push_back(id);
+        }
+    }
+
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario, full_block};
+        auto& fx = test.fx;
+        auto index = test.owner.get();
+        for (size_t id = full_block; id < total; ++id) {
+            CATCH_REQUIRE(svs_index_dynamic_add_points(
+                index, test.point(id), &id, 1, nullptr, fx.error
+            ));
+        }
+        for (auto id : deleted) {
+            size_t count = 0;
+            CATCH_REQUIRE(svs_index_dynamic_delete_points(index, &id, 1, &count, fx.error));
+            CATCH_REQUIRE(count == 1);
+        }
+
+        const size_t bytes_before = test.failures.memory.live_bytes.load();
+        auto compact = [&] { return svs_index_dynamic_compact(index, 0, fx.error); };
+        bool ok, injected;
+        if (scenario == Failure::CallerHeap) {
+            FailNthAllocation failure(n);
+            ok = compact();
+            injected = failure.failed();
+        } else {
+            // Worker can fail after the final reverse-edge remap. JobHeap cannot
+            // interrupt that step because it allocates nothing.
+            test.failures.remaining = n;
+            ok = compact();
+            injected = test.failures.remaining == 0;
+            test.failures.remaining = 0;
+        }
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE_FALSE(ok);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+
+        auto check_index = [&] {
+            size_t size = 0;
+            CATCH_REQUIRE(svs_index_get_size(index, &size, fx.error));
+            CATCH_REQUIRE(size == live.size());
+            std::vector<float> data(size * svs_test::DIMENSION);
+            CATCH_REQUIRE(svs_index_reconstruct(
+                index, live.data(), size, data.data(), svs_test::DIMENSION, fx.error
+            ));
+            for (size_t i = 0; i < size; ++i) {
+                const auto* row = data.data() + i * svs_test::DIMENSION;
+                CATCH_REQUIRE(
+                    std::equal(row, row + svs_test::DIMENSION, test.point(live[i]))
+                );
+            }
+            for (auto id : deleted) {
+                bool present = true;
+                CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &present, fx.error));
+                CATCH_REQUIRE_FALSE(present);
+                for (auto found : test.search(test.point(id))) {
+                    CATCH_REQUIRE(std::binary_search(live.begin(), live.end(), found));
+                }
+            }
+            for (size_t id = live.size(); id < total; ++id) {
+                CATCH_REQUIRE_THAT(
+                    test.search(test.point(id)), Catch::Matchers::Contains(id)
+                );
+            }
+        };
+
+        check_index();
+        CATCH_REQUIRE(compact());
+        CATCH_REQUIRE(test.failures.memory.live_bytes.load() < bytes_before);
+        check_index();
+    }
+    CATCH_FAIL("compaction allocation sweep did not finish");
+}
