@@ -28,6 +28,7 @@
 
 // catch2
 #include "catch2/catch_test_macros.hpp"
+#include "catch2/matchers/catch_matchers_string.hpp"
 
 // tests
 #include "tests/utils/concurrent_index.h"
@@ -848,6 +849,120 @@ class LimitedBuffer : public std::streambuf {
 };
 
 } // namespace
+
+CATCH_TEST_CASE(
+    "Concurrent index rejects inconsistent saved state",
+    "[concurrent][exceptions][saveload]"
+) {
+    using Catch::Matchers::ContainsSubstring;
+    constexpr Idx slots = 32;
+    auto index = build(random_points(slots, 1));
+    // Leave an unmapped slot so an unknown state cannot fail a translation check.
+    const Idx hole = index->entry_point() == 0 ? 1 : 0;
+    index->delete_entries(std::vector<size_t>{hole});
+    index->consolidate();
+    auto status = index->status_snapshot();
+    CATCH_REQUIRE(status[hole] == cc::SlotMetadata::Empty);
+
+    CATCH_SECTION("Directory") {
+        svs::lib::UniqueTempDirectory dir{"svs_inconsistent_index"};
+        const auto config = dir.get() / "config";
+        index->save(config, dir.get() / "graph", dir.get() / "data");
+        // The number of mappings still fits, but the last internal ID no longer does.
+        CATCH_REQUIRE_THROWS_WITH(
+            svs::index::vamana::detail::auto_load_state<cc::SlotMetadata>(
+                config, false, slots - 1
+            ),
+            ContainsSubstring("Internal ID")
+        );
+        auto graph = Graph::load(dir.get() / "graph", Graph::allocator_type{kBlocking});
+        graph.get_data().get_datum(index->entry_point())[0] = kMaxDegree + 1;
+        CATCH_REQUIRE_THROWS_WITH(
+            cc::auto_dynamic_assemble(
+                config,
+                std::move(graph),
+                Data::load(dir.get() / "data", Data::allocator_type{kBlocking}),
+                Distance{},
+                CallingThreadPool{kPoolSize}
+            ),
+            ContainsSubstring("above the maximum")
+        );
+    }
+
+    CATCH_SECTION("Native stream") {
+        std::stringstream stream;
+        index->save(stream);
+        svs::lib::detail::Deserializer::build(stream);
+        auto metadata = svs::lib::StreamArchiver::read_table(stream);
+        // Use the actual end of the padded metadata to locate the translation pairs.
+        stream.seekp(stream.tellg());
+        auto load = [&]() {
+            stream.seekg(0);
+            return load_index(stream);
+        };
+
+        CATCH_SECTION("More translations than slots") {
+            auto* state = metadata.at(svs::lib::config_object_key).as_table();
+            CATCH_REQUIRE(state != nullptr);
+            const auto count = svs::lib::narrow<int64_t>(index->view_translator().size());
+            state->insert_or_assign("num_status", count - 1);
+            stream.seekp(0);
+            svs::lib::begin_serialization(stream);
+            svs::lib::StreamArchiver::write_table(stream, metadata);
+            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("Cannot map"));
+        }
+        CATCH_SECTION("Invalid translation pairs") {
+            auto write_pair = [&](uint64_t external, Idx internal) {
+                svs::lib::write_binary(stream, external);
+                svs::lib::write_binary(stream, internal);
+            };
+            write_pair(2, 2);
+            CATCH_SECTION("Duplicate external ID") {
+                write_pair(2, 3);
+                CATCH_REQUIRE_THROWS_WITH(
+                    load(), ContainsSubstring("Duplicate external ID")
+                );
+            }
+            CATCH_SECTION("Duplicate internal ID") {
+                write_pair(3, 2);
+                CATCH_REQUIRE_THROWS_WITH(
+                    load(), ContainsSubstring("Duplicate internal ID")
+                );
+            }
+            CATCH_SECTION("Internal ID outside the slot table") {
+                write_pair(3, slots);
+                CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("Internal ID"));
+            }
+        }
+        CATCH_SECTION("Unknown slot state") {
+            index->view_translator().save(stream);
+            status[hole] = static_cast<cc::SlotMetadata>(0xff);
+            svs::lib::write_binary(stream, status);
+            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("Unknown state"));
+        }
+        CATCH_SECTION("Graph rows") {
+            // Deleted slots still route searches, so their edges must be checked.
+            status[index->entry_point()] = cc::SlotMetadata::Deleted;
+            index->view_translator().save(stream);
+            svs::lib::write_binary(stream, status);
+            svs::lib::save_to_stream(index->view_data(), stream);
+            Graph graph(slots, kMaxDegree, Graph::allocator_type{kBlocking});
+            CATCH_SECTION("Deleted slot with a neighbor outside the graph") {
+                auto row = graph.get_data().get_datum(index->entry_point());
+                row[0] = 1;
+                row[1] = slots;
+                svs::lib::save_to_stream(graph, stream);
+                CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("neighbor"));
+            }
+            CATCH_SECTION("Empty rows may retain stale edges") {
+                graph.get_data().get_datum(hole)[0] = kMaxDegree + 1;
+                svs::lib::save_to_stream(graph, stream);
+                auto loaded = load();
+                CATCH_REQUIRE(loaded.view_graph().raw_row(hole).front() == 0);
+            }
+        }
+    }
+}
 
 // Allocation failures propagate as `std::bad_alloc` except when libc++'s stringbuf
 // reports a failed write (see ThrowingStreamScope). Accept that stream error only

@@ -27,6 +27,8 @@
 #include "catch2/catch_test_macros.hpp"
 
 // stdlib
+#include <limits>
+#include <memory>
 #include <span>
 
 namespace {
@@ -231,6 +233,22 @@ CATCH_TEST_CASE("Testing Blocked Data", "[core][data][blocked]") {
     CATCH_SECTION("Basic Functionality") {
         test_blocked();
         test_blocked<5>();
+    }
+
+    CATCH_SECTION("Invalid block dimensions") {
+        using Data = svs::data::BlockedData<float, svs::Dynamic, std::allocator<float>>;
+        constexpr auto limit = std::numeric_limits<size_t>::max();
+        CATCH_REQUIRE_THROWS_AS(Data(1, 0), svs::ANNException);
+        // Multiplying by sizeof(float) would wrap the row size to zero.
+        CATCH_REQUIRE_THROWS_AS(Data(1, limit / sizeof(float) + 1), svs::ANNException);
+
+        const auto two_rows = Data::allocator_type{
+            svs::data::BlockingParameters{.blocksize_elements = svs::lib::PowerOfTwo(1)}};
+        // The first block overflows its element count. The second only overflows in bytes.
+        CATCH_REQUIRE_THROWS_AS(Data(1, limit / 2 + 1, two_rows), svs::ANNException);
+        CATCH_REQUIRE_THROWS_AS(
+            Data(1, limit / 2 / sizeof(float) + 1, two_rows), svs::ANNException
+        );
     }
 
     CATCH_SECTION("Different Blocksizes for blocksize_bytes") {

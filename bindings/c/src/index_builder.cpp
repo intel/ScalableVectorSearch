@@ -36,6 +36,7 @@
 #include <svs/lib/float16.h>
 #include <svs/lib/neighbor.h>
 #include <svs/orchestrators/vamana.h>
+#include <svs/third-party/fmt.h>
 
 #include <algorithm>
 #include <cassert>
@@ -368,6 +369,15 @@ std::shared_ptr<DynamicIndex> IndexBuilder::load_stream_dynamic(
                                block_params,
                                get_logger()
                            );
+        // Add and search receive raw buffers sized for the builder's dimension.
+        const auto loaded_dimension = index.dimensions();
+        if (uses_concurrent_index(sync_kind) && loaded_dimension != dimension) {
+            throw std::invalid_argument(fmt::format(
+                "Loaded index dimension {} does not match builder dimension {}",
+                loaded_dimension,
+                dimension
+            ));
+        }
         return make_dynamic_index(*this, std::move(index), sync_kind);
     }
     return nullptr;

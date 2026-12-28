@@ -657,27 +657,50 @@ template <bool Concurrent> class IDTranslatorBase {
         }
     }
 
-    static IDTranslatorBase load(const lib::ContextFreeLoadTable& table, std::istream& is) {
+    /// Load unique mappings described by `table` from `is`. Reject internal IDs
+    /// outside [0, num_slots) before growing the reverse table. The default leaves
+    /// standalone sparse translators unrestricted by an index's slot count.
+    static IDTranslatorBase load(
+        const lib::ContextFreeLoadTable& table,
+        std::istream& is,
+        size_t num_slots = std::numeric_limits<size_t>::max()
+    ) {
         IDTranslatorBase::validate(table);
         auto num_points = lib::load_at<size_t>(table, "num_points");
+        if (num_points > num_slots) {
+            throw ANNEXCEPTION("Cannot map {} IDs to {} slots", num_points, num_slots);
+        }
 
         auto translator = IDTranslatorBase{};
         for (size_t i = 0; i < num_points; ++i) {
             auto external_id = lib::read_binary<external_id_type>(is);
             auto internal_id = lib::read_binary<internal_id_type>(is);
+            if (internal_id >= num_slots) {
+                throw ANNEXCEPTION(
+                    "Internal ID {} must be below {}", internal_id, num_slots
+                );
+            }
+            if (translator.has_external(external_id)) {
+                throw ANNEXCEPTION("Duplicate external ID {}", external_id);
+            }
+            if (translator.has_internal(internal_id)) {
+                throw ANNEXCEPTION("Duplicate internal ID {}", internal_id);
+            }
             translator.insert_translation(external_id, internal_id);
         }
         return translator;
     }
 
-    static IDTranslatorBase load(const lib::LoadTable& table) {
+    static IDTranslatorBase load(
+        const lib::LoadTable& table, size_t num_slots = std::numeric_limits<size_t>::max()
+    ) {
         IDTranslatorBase::validate(table);
 
         // Now that we've more-or-less validated the metadata, time to start loading
         // the points.
         auto resolved = table.resolve_at("filename");
         auto is = lib::open_read(resolved);
-        return IDTranslatorBase::load(table, is);
+        return IDTranslatorBase::load(table, is, num_slots);
     }
 
   private:
