@@ -1707,7 +1707,7 @@ template <typename Metadata> struct VamanaStateLoader {
 
         return VamanaStateLoader{
             SVS_LOAD_MEMBER_AT_(table, parameters),
-            svs::lib::load_at<IDTranslator>(table, "translation"),
+            svs::lib::load_at<IDTranslator>(table, "translation", assume_datasize),
             std::move(status),
         };
     }

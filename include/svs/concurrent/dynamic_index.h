@@ -599,6 +599,13 @@ class MutableVamanaIndex {
                 case SlotMetadata::Pending: {
                     throw ANNEXCEPTION("Cannot assemble an index with pending slot {}", i);
                 }
+                default: {
+                    throw ANNEXCEPTION(
+                        "Unknown state {} for slot {}. Expected Empty, Valid or Deleted",
+                        static_cast<unsigned>(s),
+                        i
+                    );
+                }
             }
             status_[i] = s;
         }
@@ -2781,6 +2788,36 @@ auto auto_dynamic_build(
 }
 
 // Assembly
+namespace detail {
+template <typename Graph>
+void validate_loaded_graph(const Graph& graph, std::span<const SlotMetadata> status) {
+    const size_t n = graph.n_nodes();
+    if (status.size() != n) {
+        throw ANNEXCEPTION("Loaded {} slot states for {} nodes", status.size(), n);
+    }
+    const auto max_degree = graph.max_degree();
+    for (size_t src = 0; src < n; ++src) {
+        // Assembly clears stale edges in Empty rows before rebuilding reverse edges.
+        if (status[src] == SlotMetadata::Empty) {
+            continue;
+        }
+        // get_node() clamps the degree for concurrent readers, hiding malformed rows.
+        const auto row = graph.raw_row(lib::narrow<typename Graph::index_type>(src));
+        const auto degree = row.front();
+        if (degree > max_degree) {
+            throw ANNEXCEPTION(
+                "Node {} has degree {} above the maximum {}", src, degree, max_degree
+            );
+        }
+        for (auto dst : row.subspan(1, degree)) {
+            if (dst >= n) {
+                throw ANNEXCEPTION("Node {} has neighbor {} outside [0, {})", src, dst, n);
+            }
+        }
+    }
+}
+} // namespace detail
+
 template <
     typename ConfigProto,
     typename GraphLoader,
@@ -2852,6 +2889,9 @@ auto auto_dynamic_assemble(
     auto [parameters, translator, status] = vamana::detail::auto_load_state<SlotMetadata>(
         std::forward<ConfigProto>(config_proto), debug_load_from_static, datasize
     );
+    if constexpr (std::is_convertible_v<ConfigProto, std::filesystem::path>) {
+        detail::validate_loaded_graph(graph, status);
+    }
 
     // Copied state may contain holes; the constructor validates status against translator.
     return MutableVamanaIndex{
@@ -2893,12 +2933,22 @@ auto auto_dynamic_assemble(
     auto translation =
         table.template cast<toml::table>().at("translation").template cast<toml::table>();
 
-    auto translator = IDTranslator::load(translation, is);
+    // Legacy streams have one translation per slot. Newer streams can have holes.
+    const bool has_status = version == lib::Version(0, 0, 1);
+    const auto num_slots =
+        has_status ? lib::load_at<size_t>(table.template cast<toml::table>(), "num_status")
+                   : lib::load_at<size_t>(translation, "num_points");
+    constexpr auto max_slots = std::numeric_limits<IDTranslator::internal_id_type>::max();
+    if (num_slots > max_slots) {
+        throw ANNEXCEPTION(
+            "Slot count {} exceeds the index limit {}", num_slots, max_slots
+        );
+    }
+    auto translator = IDTranslator::load(translation, is, num_slots);
 
     auto status = std::vector<SlotMetadata>();
-    if (version == lib::Version(0, 0, 1)) {
-        status.resize(lib::load_at<size_t>(table.template cast<toml::table>(), "num_status")
-        );
+    if (has_status) {
+        status.resize(num_slots);
         lib::read_binary(is, status);
     }
 
@@ -2913,9 +2963,10 @@ auto auto_dynamic_assemble(
         );
     }
 
-    if (version != lib::Version(0, 0, 1)) {
+    if (!has_status) {
         status.assign(datasize, SlotMetadata::Valid);
     }
+    detail::validate_loaded_graph(graph, status);
 
     auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
     return MutableVamanaIndex{
