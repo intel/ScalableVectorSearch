@@ -17,6 +17,7 @@
 #pragma once
 
 // svs
+#include "svs/core/distance/dispatch_warning.h"
 #include "svs/core/distance/distance_core.h"
 #include "svs/core/distance/simd_utils.h"
 #include "svs/lib/avx_detection.h"
@@ -47,11 +48,13 @@ class IP {
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, size_t N) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
+            svs::distance::detail::warn_if_not_in_surface<AVX_AVAILABILITY::AVX512>();
             return IPImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                 a, b, lib::MaybeStatic(N)
             );
         }
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
+            svs::distance::detail::warn_if_not_in_surface<AVX_AVAILABILITY::AVX2>();
             return IPImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                 a, b, lib::MaybeStatic(N)
             );
@@ -64,6 +67,7 @@ class IP {
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b) {
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
+            svs::distance::detail::warn_if_not_in_surface<AVX_AVAILABILITY::AVX512>();
             if constexpr (is_dim_supported<N>()) {
                 return IPImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
                     a, b, lib::MaybeStatic<N>()
@@ -75,6 +79,7 @@ class IP {
             }
         }
         if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
+            svs::distance::detail::warn_if_not_in_surface<AVX_AVAILABILITY::AVX2>();
             if constexpr (is_dim_supported<N>()) {
                 return IPImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
                     a, b, lib::MaybeStatic<N>()
