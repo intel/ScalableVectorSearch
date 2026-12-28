@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -38,10 +39,12 @@ namespace {
 using namespace svs_test;
 
 // A full block forces the next add to grow both the data and the graph.
-constexpr size_t base = 32;
+constexpr size_t full_block = 32;
 
 enum class Failure {
     CallerHeap,
+    BucketGrowth,
+    BucketReinsert,
     JobHeap,
     Growth,
     Worker,
@@ -149,7 +152,7 @@ struct AddFixture {
     SyncFixture fx;
     std::unique_ptr<svs_index, decltype(&svs_index_free)> owner{nullptr, svs_index_free};
 
-    explicit AddFixture(Failure scenario)
+    AddFixture(Failure scenario, size_t base)
         : failures{scenario} {
         svs_threadpool_ops_t ops =
             SVS_INIT_THREADPOOL_OPS(AddFailures::size, AddFailures::parallel_for);
@@ -164,7 +167,7 @@ struct AddFixture {
 
         svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
         params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
-        params.blocksize_elements = base;
+        params.blocksize_elements = std::bit_ceil(base);
         generate_random_test_data(fx.data, base + 2, DIMENSION, 42);
         owner.reset(svs_index_build_dynamic_ex(
             fx.builder, fx.data.data(), fx.ids.data(), base, &params, fx.error
@@ -331,7 +334,8 @@ CATCH_TEST_CASE(
     "C API duplicate add survives allocation failures during error reporting",
     "[c_api][index][dynamic][exceptions]"
 ) {
-    AddFixture test{Failure::CallerHeap};
+    constexpr size_t base = full_block;
+    AddFixture test{Failure::CallerHeap, base};
     auto index = test.owner.get();
     auto error = test.fx.error;
     const size_t id = base - 1;
@@ -382,6 +386,8 @@ CATCH_TEST_CASE(
 ) {
     const auto scenario = GENERATE(
         Failure::CallerHeap,
+        Failure::BucketGrowth,
+        Failure::BucketReinsert,
         Failure::JobHeap,
         Failure::Growth,
         Failure::Worker,
@@ -392,18 +398,26 @@ CATCH_TEST_CASE(
         Failure::Overlap
     );
     CATCH_CAPTURE(scenario);
-    const size_t id = scenario == Failure::Reinsert ? base - 1 : svs_test::WRITER_ID_BASE;
+    const bool grow_bucket =
+        scenario == Failure::BucketGrowth || scenario == Failure::BucketReinsert;
+    const bool caller_heap = scenario == Failure::CallerHeap || grow_bucket;
+    const bool reinsert =
+        scenario == Failure::Reinsert || scenario == Failure::BucketReinsert;
+    // At 63 slots the next add grows the SegmentedVector buckets while still fitting
+    // in the 64-element data and graph blocks. Soft deletion keeps the slot occupied.
+    const size_t base = grow_bucket ? 63 : full_block;
+    const size_t id = reinsert ? base - 1 : svs_test::WRITER_ID_BASE;
 
     // Rebuilding also resets the pool queue, whose allocations depend on past calls.
     size_t failures = 0;
     for (size_t n = 1; n < kMaxAllocations; ++n) {
         CATCH_CAPTURE(n);
-        AddFixture test{scenario};
+        AddFixture test{scenario, base};
         auto& fx = test.fx;
         auto index = test.owner.get();
         auto point = test.point(base + 1);
         size_t live = base;
-        if (scenario == Failure::Reinsert) {
+        if (reinsert) {
             size_t deleted = 0;
             CATCH_REQUIRE(svs_index_dynamic_delete_points(index, &id, 1, &deleted, fx.error)
             );
@@ -426,7 +440,7 @@ CATCH_TEST_CASE(
         }
 
         bool ok, injected;
-        if (scenario == Failure::CallerHeap) {
+        if (caller_heap) {
             FailNthAllocation failure(n);
             ok = svs_index_dynamic_add_points(index, point, &id, 1, nullptr, fx.error);
             injected = failure.failed();
@@ -450,8 +464,7 @@ CATCH_TEST_CASE(
         }
         if (ok) {
             // Some allocations can be recovered internally. Keep sweeping past them.
-            CATCH_REQUIRE((scenario == Failure::CallerHeap || scenario == Failure::JobHeap)
-            );
+            CATCH_REQUIRE((caller_heap || scenario == Failure::JobHeap));
             CATCH_REQUIRE_THAT(test.search(point), Catch::Matchers::Contains(id));
             continue;
         }
