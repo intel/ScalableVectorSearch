@@ -1028,17 +1028,23 @@ CATCH_TEST_CASE(
             ContainsSubstring("Internal ID")
         );
         auto graph = Graph::load(dir.get() / "graph", Graph::allocator_type{kBlocking});
-        graph.get_data().get_datum(index->entry_point())[0] = kMaxDegree + 1;
-        CATCH_REQUIRE_THROWS_WITH(
-            cc::auto_dynamic_assemble(
+        auto load = [&] {
+            return cc::auto_dynamic_assemble(
                 config,
                 std::move(graph),
                 Data::load(dir.get() / "data", Data::allocator_type{kBlocking}),
                 Distance{},
                 CallingThreadPool{kPoolSize}
-            ),
-            ContainsSubstring("above the maximum")
-        );
+            );
+        };
+        CATCH_SECTION("Degree above the maximum") {
+            graph.get_data().get_datum(index->entry_point())[0] = kMaxDegree + 1;
+            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("above the maximum"));
+        }
+        CATCH_SECTION("Valid slot with an Empty neighbor") {
+            graph.replace_node(index->entry_point(), std::vector<Idx>{hole});
+            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("points to Empty slot"));
+        }
     }
 
     CATCH_SECTION("Native stream") {
@@ -1105,6 +1111,15 @@ CATCH_TEST_CASE(
                 row[1] = slots;
                 svs::lib::save_to_stream(graph, stream);
                 CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("neighbor"));
+            }
+            CATCH_SECTION("Valid slot with an Empty neighbor") {
+                const auto valid = std::ranges::find(status, cc::SlotMetadata::Valid);
+                CATCH_REQUIRE(valid != status.end());
+                graph.add_edge(svs::lib::narrow<Idx>(valid - status.begin()), hole);
+                svs::lib::save_to_stream(graph, stream);
+                CATCH_REQUIRE_THROWS_WITH(
+                    load(), ContainsSubstring("points to Empty slot")
+                );
             }
             CATCH_SECTION("Empty rows may retain stale edges") {
                 graph.get_data().get_datum(hole)[0] = kMaxDegree + 1;

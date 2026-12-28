@@ -2884,6 +2884,10 @@ void validate_loaded_graph(const Graph& graph, std::span<const SlotMetadata> sta
             if (dst >= n) {
                 throw ANNEXCEPTION("Node {} has neighbor {} outside [0, {})", src, dst, n);
             }
+            // Compaction can drop or reuse a hole without repairing its incoming edges.
+            if (status[src] == SlotMetadata::Valid && status[dst] == SlotMetadata::Empty) {
+                throw ANNEXCEPTION("Node {} points to Empty slot {}", src, dst);
+            }
         }
     }
 }
