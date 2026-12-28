@@ -34,6 +34,10 @@ For the design rationale, naming conventions, and full API reference see
 #include "svs/c/svs_c.h"           // Main C API
 ```
 
+```cpp
+#include "svs/c/svs_c.hpp"         // Optional header-only C++ wrappers; includes svs_c.h
+```
+
 ## Building and Consuming
 
 The C API is built as a shared library target `svs_c_api` and installs a CMake
@@ -178,6 +182,58 @@ cleanup:
     return 0;
 }
 ```
+
+## C++ Wrappers
+
+`svs/c/svs_c.hpp` wraps the C API in header-only C++20 classes in namespace `svs::c`.
+It adds no library dependency: the wrappers call the same C ABI.
+
+- Handles are classes that free themselves; copies share one handle.
+- Failures throw `svs::c::error`, which carries the C error code and message.
+- Vectors and IDs are passed as `std::span`, results are iterable rows.
+- ID filters, cancel predicates, thread pools, allocators, log sinks and streams are
+  ordinary C++ objects (a lambda, a `std::pmr::memory_resource`, a `std::iostream`).
+
+```cpp
+#include "svs/c/svs_c.hpp"
+#include <cstdio>
+#include <vector>
+
+int main() try {
+    namespace capi = svs::c;
+    const size_t dimensions = 128;
+    std::vector<float> data(10000 * dimensions);
+    std::vector<float> queries(10 * dimensions);
+    // ... fill data and queries ...
+
+    capi::index_builder builder{
+        capi::distance_metric::euclidean, dimensions, capi::vamana_algorithm{64, 128, 128}};
+    builder.set_storage(capi::storage::simple(capi::data_type::float32))
+        .set_threadpool(capi::threadpool_kind::native, 8);
+
+    capi::index index = builder.build(data);
+
+    // Only even IDs, with a window larger than the default of the index.
+    capi::search_results results = index.search_topk(
+        queries, 5, capi::vamana_search_params{200}, [](size_t id) { return id % 2 == 0; }
+    );
+    for (auto row : results) {
+        for (auto [id, distance] : row) {
+            std::printf("  Index: %zu, Distance: %f\n", id, distance);
+        }
+    }
+
+    index.save("/tmp/my_index");
+    return 0;
+} catch (const svs::c::error& e) {
+    std::fprintf(stderr, "SVS error %d: %s\n", static_cast<int>(e.code()), e.what());
+    return 1;
+}
+```
+
+The conventions are described at the top of
+[`svs/c/svs_c.hpp`](include/svs/c/svs_c.hpp); each wrapper refers to the C function it
+calls, whose documentation in `svs_c.h` is the contract.
 
 ## Samples
 

@@ -28,6 +28,7 @@ configure_file(
 set(SVS_C_API_HEADERS
     include/svs/c/svs_c_config.h
     include/svs/c/svs_c.h
+    include/svs/c/svs_c.hpp
     ${SVS_C_API_VERSION_HEADER}
 )
 
@@ -226,7 +227,7 @@ install(TARGETS ${TARGET_NAME}
 install(DIRECTORY include/svs/c
     COMPONENT ${SVS_C_API_COMPONENT_NAME}
     DESTINATION include/svs
-    FILES_MATCHING PATTERN "*.h"
+    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
 
 install(EXPORT ${SVS_C_API_EXPORT_NAME}
