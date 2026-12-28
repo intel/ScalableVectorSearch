@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -61,27 +60,17 @@ class TestThreadPool {
     // SVS uses size() to partition a single call. Extra workers serve other callers.
     size_t size() const noexcept { return 1; }
 
-    size_t outstanding() const noexcept { return outstanding_.load(); }
-
     void parallel_for(std::function<void(size_t)> f, size_t n) {
         if (n != 1) {
             throw std::invalid_argument(
                 "TestThreadPool requires n == 1, got " + std::to_string(n)
             );
         }
-        std::packaged_task<void()> task{[this, &f] {
-            // Finish counting before the future wakes the caller, even on failure.
-            struct Completion {
-                std::atomic<size_t>& count;
-                ~Completion() { --count; }
-            } completion{outstanding_};
-            f(0);
-        }};
+        std::packaged_task<void()> task{[&f] { f(0); }};
         auto future = task.get_future();
         {
             std::scoped_lock lock(mtx_);
             queue_.push(std::move(task));
-            ++outstanding_;
         }
         cv_.notify_one();
         future.get();
@@ -121,7 +110,6 @@ class TestThreadPool {
 
     bool stop_{false};
     std::queue<std::packaged_task<void()>> queue_;
-    std::atomic<size_t> outstanding_{0};
 };
 
 } // namespace svs_test

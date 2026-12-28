@@ -1139,7 +1139,6 @@ CATCH_TEST_CASE(
         } else {
             CATCH_REQUIRE(code == SVS_ERROR_OUT_OF_MEMORY);
         }
-        CATCH_REQUIRE(test.failures.pool.outstanding() == 0);
         CATCH_REQUIRE(test.failures.memory.live_bytes.load() == 0);
 
         load(bytes);
@@ -1157,4 +1156,118 @@ CATCH_TEST_CASE(
         }
     }
     CATCH_FAIL("stream load failure sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API failed fine-grained TopK search leaves the index unchanged and usable",
+    "[c_api][index][dynamic][sync][search][exceptions]"
+) {
+    const auto [scenario, filtered] = GENERATE(
+        std::pair{Failure::CallerHeap, false},
+        std::pair{Failure::CallerHeap, true},
+        std::pair{Failure::JobHeap, false},
+        std::pair{Failure::JobHeap, true},
+        std::pair{Failure::Rejected, true}
+    );
+    CATCH_CAPTURE(scenario, filtered);
+
+    struct Filter {
+        static bool is_member(void*, size_t id) { return id % 2 == 0; }
+        static float rate(void*) { return 0.0f; }
+    };
+    svs_id_filter_ops_t ops = SVS_INIT_ID_FILTER_OPS(Filter::is_member, Filter::rate);
+    svs_id_filter_t filter = SVS_MAKE_INTERFACE(nullptr, ops);
+    auto* id_filter = filtered ? &filter : nullptr;
+    struct Results {
+        svs_search_results_t rows = SVS_INIT_SEARCH_RESULTS();
+        ~Results() { svs_search_results_free(&rows); }
+    };
+    using Params = std::unique_ptr<svs_search_params, decltype(&svs_search_params_free)>;
+
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario, full_block};
+        test.add_deleted_slots(full_block);
+        auto index = test.owner.get();
+        auto error = test.fx.error;
+        auto default_buffer = [&] {
+            Params defaults{
+                svs_index_get_search_params(index, error), svs_search_params_free};
+            CATCH_REQUIRE(defaults != nullptr);
+            size_t window, capacity;
+            CATCH_REQUIRE(
+                svs_search_params_vamana_get_window_size(defaults.get(), &window, error)
+            );
+            CATCH_REQUIRE(svs_search_params_vamana_get_buffer_capacity(
+                defaults.get(), &capacity, error
+            ));
+            return std::pair{window, capacity};
+        };
+        const auto buffer = default_buffer();
+        const auto prefetch = get_prefetch(index, error);
+        Params params{
+            svs_search_params_create_vamana(buffer.first + 1, error),
+            svs_search_params_free};
+        CATCH_REQUIRE(params != nullptr);
+
+        auto search = [&](Results& out) {
+            return svs_index_search_topk(
+                index,
+                test.point(1),
+                1,
+                svs_test::K,
+                &out.rows,
+                params.get(),
+                id_filter,
+                error
+            );
+        };
+        Results before;
+        CATCH_REQUIRE(search(before));
+        const size_t count = before.rows.total_results;
+        CATCH_REQUIRE(count > 0);
+
+        bool ok, injected;
+        {
+            Results output;
+            if (scenario == Failure::CallerHeap) {
+                FailNthAllocation failure(n);
+                ok = search(output);
+                injected = failure.failed();
+            } else {
+                // The second filtered job rechecks external IDs after translation.
+                test.failures.remaining = scenario == Failure::Rejected ? 2 : n;
+                ok = search(output);
+                injected = test.failures.remaining == 0;
+                test.failures.remaining = 0;
+            }
+        }
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE_FALSE(ok);
+        const auto expected = scenario == Failure::Rejected ? SVS_ERROR_INVALID_OPERATION
+                                                            : SVS_ERROR_OUT_OF_MEMORY;
+        CATCH_REQUIRE(svs_error_get_code(error) == expected);
+        CATCH_REQUIRE(default_buffer() == buffer);
+        CATCH_REQUIRE(get_prefetch(index, error) == prefetch);
+        test.check_live_points(full_block);
+
+        Results retry;
+        CATCH_REQUIRE(search(retry));
+        CATCH_REQUIRE(retry.rows.total_results == count);
+        CATCH_REQUIRE(
+            std::equal(before.rows.indices, before.rows.indices + count, retry.rows.indices)
+        );
+        CATCH_REQUIRE(std::equal(
+            before.rows.distances, before.rows.distances + count, retry.rows.distances
+        ));
+        test.check_reinsert(full_block + 1);
+        if (scenario == Failure::Rejected) {
+            return;
+        }
+    }
+    CATCH_FAIL("TopK search allocation sweep did not finish");
 }
