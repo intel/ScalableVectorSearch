@@ -15,26 +15,146 @@
  */
 
 #include "../../../tests/utils/fail_nth_allocation.h"
+#include "../../../tests/utils/threadpool.h"
 #include "c_api_sync_fixture.h"
 
 #include "catch2/catch_test_macros.hpp"
+#include "catch2/generators/catch_generators.hpp"
+#include "catch2/matchers/catch_matchers_contains.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <new>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
 using namespace svs_test;
 
+// A full block forces the next add to grow both the data and the graph.
 constexpr size_t base = 32;
 
+enum class Failure {
+    CallerHeap,
+    JobHeap,
+    Worker,
+    Rejected,
+    NoCode,
+    OkCode,
+    Reinsert,
+    Overlap
+};
+
+struct AddFailures {
+    struct Rejected {};
+    TestThreadPool pool{2};
+    TrackingAllocator memory;
+    Failure scenario;
+    size_t remaining = 0;
+    std::function<void()> on_failure;
+    std::string rejection;
+    bool fail_formatting = false;
+    std::optional<FailNthAllocation> formatting_failure;
+
+    explicit AddFailures(Failure scenario)
+        : scenario{scenario} {
+        if (scenario == Failure::Rejected) {
+            rejection.assign(8192, 'x');
+        }
+    }
+
+    static size_t size(void* self) noexcept {
+        return static_cast<AddFailures*>(self)->pool.size();
+    }
+
+    static bool parallel_for(
+        void* self, void (*func)(void*, size_t), void* arg, size_t n, svs_error_h error
+    ) noexcept {
+        auto& state = *static_cast<AddFailures*>(self);
+        svs_error_code_t code;
+        try {
+            state.pool.parallel_for(
+                [&](size_t i) {
+                    if (state.scenario == Failure::JobHeap && state.remaining) {
+                        // Only count allocations inside SVS. Each call waits for its
+                        // single job, so the next worker can resume the countdown.
+                        FailNthAllocation failure(state.remaining);
+                        func(arg, i);
+                        state.remaining = failure.remaining();
+                        return;
+                    }
+                    func(arg, i);
+                    // A pool can report failure after SVS has already published edges.
+                    if (!state.remaining || --state.remaining != 0) {
+                        return;
+                    }
+                    if (state.on_failure) {
+                        state.on_failure();
+                    }
+                    if (state.scenario == Failure::Rejected ||
+                        state.scenario == Failure::NoCode ||
+                        state.scenario == Failure::OkCode) {
+                        throw Rejected{};
+                    }
+                    throw std::bad_alloc{};
+                },
+                n
+            );
+            return true;
+        } catch (const std::bad_alloc&) {
+            code = SVS_ERROR_OUT_OF_MEMORY;
+        } catch (const Rejected&) {
+            if (state.scenario == Failure::NoCode) {
+                return false;
+            }
+            code = state.scenario == Failure::OkCode ? SVS_OK : SVS_ERROR_INVALID_OPERATION;
+        } catch (...) { code = SVS_ERROR_RUNTIME; }
+        svs_error_set(
+            error,
+            code,
+            state.rejection.empty() ? "worker failure" : state.rejection.c_str()
+        );
+        if (state.fail_formatting) {
+            state.formatting_failure.emplace(1);
+        }
+        return false;
+    }
+
+    static void* allocate(void* self, size_t bytes, size_t align, svs_error_h error) {
+        auto& state = *static_cast<AddFailures*>(self);
+        return tracking_allocator_allocate(&state.memory, bytes, align, error);
+    }
+
+    static void deallocate(void* self, void* ptr, size_t bytes, size_t align) {
+        auto& state = *static_cast<AddFailures*>(self);
+        tracking_allocator_deallocate(&state.memory, ptr, bytes, align);
+    }
+};
+
 struct AddFixture {
+    AddFailures failures;
     SyncFixture fx;
     std::unique_ptr<svs_index, decltype(&svs_index_free)> owner{nullptr, svs_index_free};
 
-    AddFixture() {
+    explicit AddFixture(Failure scenario)
+        : failures{scenario} {
+        svs_threadpool_ops_t ops =
+            SVS_INIT_THREADPOOL_OPS(AddFailures::size, AddFailures::parallel_for);
+        svs_threadpool_t pool = SVS_MAKE_INTERFACE(&failures, ops);
+        CATCH_REQUIRE(svs_index_builder_set_threadpool_custom(fx.builder, &pool, fx.error));
+        svs_allocator_ops_t alloc_ops =
+            SVS_INIT_ALLOCATOR_OPS(AddFailures::allocate, AddFailures::deallocate);
+        svs_allocator_t allocator = SVS_MAKE_INTERFACE(&failures, alloc_ops);
+        CATCH_REQUIRE(
+            svs_index_builder_set_allocator_custom(fx.builder, &allocator, fx.error)
+        );
+
         svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
         params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
         params.blocksize_elements = base;
@@ -46,6 +166,19 @@ struct AddFixture {
     }
 
     const float* point(size_t row) const { return fx.data.data() + row * DIMENSION; }
+
+    std::array<size_t, K> search(const float* query) {
+        size_t offsets[2];
+        std::array<size_t, K> ids;
+        float distances[K];
+        svs_search_results_t results =
+            SVS_INIT_SEARCH_RESULTS_WITH_BUFFERS(offsets, ids.data(), distances, 2, K);
+        CATCH_REQUIRE(svs_index_search_topk(
+            owner.get(), query, 1, K, &results, nullptr, nullptr, fx.error
+        ));
+        CATCH_REQUIRE(results.total_results == K);
+        return ids;
+    }
 };
 
 struct CallbackFailure {
@@ -174,7 +307,7 @@ CATCH_TEST_CASE(
     "C API duplicate add survives allocation failures during error reporting",
     "[c_api][index][dynamic][exceptions]"
 ) {
-    AddFixture test;
+    AddFixture test{Failure::CallerHeap};
     auto index = test.owner.get();
     auto error = test.fx.error;
     const size_t id = base - 1;
@@ -217,4 +350,137 @@ CATCH_TEST_CASE(
         return;
     }
     CATCH_FAIL("duplicate add allocation sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API fine-grained failed add preserves live vectors and permits retry",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    const auto scenario = GENERATE(
+        Failure::CallerHeap,
+        Failure::JobHeap,
+        Failure::Worker,
+        Failure::Rejected,
+        Failure::NoCode,
+        Failure::OkCode,
+        Failure::Reinsert,
+        Failure::Overlap
+    );
+    CATCH_CAPTURE(scenario);
+    const size_t id = scenario == Failure::Reinsert ? base - 1 : svs_test::WRITER_ID_BASE;
+
+    // Rebuilding also resets the pool queue, whose allocations depend on past calls.
+    size_t failures = 0;
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario};
+        auto& fx = test.fx;
+        auto index = test.owner.get();
+        auto point = test.point(base + 1);
+        size_t live = base;
+        if (scenario == Failure::Reinsert) {
+            size_t deleted = 0;
+            CATCH_REQUIRE(svs_index_dynamic_delete_points(index, &id, 1, &deleted, fx.error)
+            );
+            CATCH_REQUIRE(deleted == 1);
+            --live;
+        }
+
+        bool other_added = false;
+        if (scenario == Failure::Overlap) {
+            // The failing worker waits for this add. The second worker runs its jobs.
+            test.failures.on_failure = [&] {
+                auto error = svs_error_create();
+                size_t added = 0;
+                other_added = svs_index_dynamic_add_points(
+                                  index, test.point(base), &base, 1, &added, error
+                              ) &&
+                              added == 1 && svs_error_ok(error);
+                svs_error_free(error);
+            };
+        }
+
+        bool ok, injected;
+        if (scenario == Failure::CallerHeap) {
+            FailNthAllocation failure(n);
+            ok = svs_index_dynamic_add_points(index, point, &id, 1, nullptr, fx.error);
+            injected = failure.failed();
+        } else {
+            test.failures.remaining = n;
+            test.failures.fail_formatting = scenario == Failure::Rejected && n == 1;
+            ok = svs_index_dynamic_add_points(index, point, &id, 1, nullptr, fx.error);
+            injected = test.failures.remaining == 0;
+            test.failures.remaining = 0;
+            if (test.failures.fail_formatting) {
+                auto& failure = test.failures.formatting_failure;
+                const bool failed = failure && failure->failed();
+                failure.reset();
+                CATCH_REQUIRE(failed);
+            }
+        }
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(failures > 0);
+            return;
+        }
+        if (ok) {
+            // Some allocations can be recovered internally. Keep sweeping past them.
+            CATCH_REQUIRE((scenario == Failure::CallerHeap || scenario == Failure::JobHeap)
+            );
+            CATCH_REQUIRE_THAT(test.search(point), Catch::Matchers::Contains(id));
+            continue;
+        }
+        ++failures;
+        if (scenario == Failure::Rejected) {
+            CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_INVALID_OPERATION);
+            std::string_view message = svs_error_get_message(fx.error);
+            if (test.failures.fail_formatting) {
+                CATCH_CHECK(message == test.failures.rejection);
+            } else {
+                const auto expected = "Custom threadpool parallel_for failed: (" +
+                                      std::to_string(SVS_ERROR_INVALID_OPERATION) + ") " +
+                                      test.failures.rejection;
+                CATCH_CHECK(message == expected);
+            }
+        } else if (scenario == Failure::NoCode || scenario == Failure::OkCode) {
+            CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_RUNTIME);
+        } else {
+            CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+        }
+        if (scenario == Failure::Overlap) {
+            CATCH_REQUIRE(other_added);
+            ++live;
+            CATCH_REQUIRE_THAT(
+                test.search(test.point(base)), Catch::Matchers::Contains(base)
+            );
+        }
+
+        size_t size = 0;
+        CATCH_REQUIRE(svs_index_get_size(index, &size, fx.error));
+        CATCH_REQUIRE(size == live);
+        bool present = true;
+        CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &present, fx.error));
+        CATCH_REQUIRE_FALSE(present);
+        std::vector<float> data(live * svs_test::DIMENSION);
+        CATCH_REQUIRE(svs_index_reconstruct(
+            index, fx.ids.data(), live, data.data(), svs_test::DIMENSION, fx.error
+        ));
+        CATCH_REQUIRE(std::equal(data.begin(), data.end(), fx.data.begin()));
+        for (auto found : test.search(point)) {
+            CATCH_REQUIRE(found < live);
+        }
+
+        size_t count = 0;
+        CATCH_REQUIRE(svs_index_dynamic_add_points(index, point, &id, 1, &count, fx.error));
+        CATCH_REQUIRE(count == 1);
+        CATCH_REQUIRE(svs_index_get_size(index, &size, fx.error));
+        CATCH_REQUIRE(size == live + 1);
+        CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &present, fx.error));
+        CATCH_REQUIRE(present);
+        CATCH_REQUIRE_THAT(test.search(point), Catch::Matchers::Contains(id));
+        float distance = 0;
+        CATCH_REQUIRE(svs_index_get_distance(index, id, point, &distance, fx.error));
+        CATCH_REQUIRE(distance == 0);
+    }
+    CATCH_FAIL("add allocation sweep did not finish");
 }

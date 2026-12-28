@@ -221,6 +221,8 @@ struct svs_logging_interface {
 ///   @param out_err Handle to capture any error that occurs during execution. User code may
 ///   call svs_error_set() to set the error code and message if an error occurs.
 ///   @return @c true if all iterations completed successfully, @c false otherwise.
+///   On failure, SVS propagates the callback's error code. If the callback sets no
+///   error or reports SVS_OK, SVS returns SVS_ERROR_RUNTIME.
 // clang-format off
 struct svs_threadpool_interface_ops {
     uint32_t version;

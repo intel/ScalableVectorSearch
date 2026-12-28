@@ -70,6 +70,7 @@ class FailNthAllocation {
     ~FailNthAllocation() { allocations_until_failure = 0; }
 
     bool failed() const { return allocation_failed; }
+    size_t remaining() const { return allocations_until_failure; }
 };
 
 } // namespace
