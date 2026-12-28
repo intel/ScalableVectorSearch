@@ -129,7 +129,8 @@ struct AddFailures {
             state.rejection.empty() ? "worker failure" : state.rejection.c_str()
         );
         if (state.fail_formatting) {
-            state.formatting_failure.emplace(1);
+            // Keep failing on the caller through error formatting and add rollback.
+            state.formatting_failure.emplace(1, FailNthAllocation::Mode::Persistent);
         }
         return false;
     }
@@ -185,6 +186,17 @@ struct AddFixture {
     }
 
     const float* point(size_t row) const { return fx.data.data() + row * DIMENSION; }
+
+    bool inject(size_t n, auto&& operation) {
+        if (failures.scenario == Failure::CallerHeap) {
+            FailNthAllocation failure(n);
+            operation();
+            return failure.failed();
+        }
+        failures.remaining = n;
+        operation();
+        return std::exchange(failures.remaining, 0) == 0;
+    }
 
     auto search_with_distances(const float* query) {
         size_t offsets[2];
@@ -500,7 +512,9 @@ CATCH_TEST_CASE(
             injected = failure.failed();
         } else {
             test.failures.remaining = n;
-            test.failures.fail_formatting = scenario == Failure::Rejected && n == 1;
+            // The first job copies the vector after the ID has been mapped.
+            test.failures.fail_formatting =
+                n == 1 && (scenario == Failure::Worker || scenario == Failure::Rejected);
             ok = svs_index_dynamic_add_points(index, point, &id, 1, nullptr, fx.error);
             injected = test.failures.remaining == 0;
             test.failures.remaining = 0;
@@ -1270,4 +1284,183 @@ CATCH_TEST_CASE(
         }
     }
     CATCH_FAIL("TopK search allocation sweep did not finish");
+}
+
+CATCH_TEST_CASE("C API setup reports allocation failures", "[c_api][exceptions]") {
+    svs_test::SyncFixture fx;
+    auto check = [&](auto create, auto release, auto... args) {
+        for (size_t n = 1; n < kMaxAllocations; ++n) {
+            CATCH_CAPTURE(n);
+            decltype(create(args..., fx.error)) handle;
+            bool injected;
+            {
+                FailNthAllocation failure(n);
+                handle = create(args..., fx.error);
+                injected = failure.failed();
+            }
+            const bool ok = handle != nullptr;
+            release(handle);
+            if (!injected) {
+                CATCH_REQUIRE(ok);
+                CATCH_REQUIRE(n > 1);
+                return;
+            }
+            CATCH_REQUIRE_FALSE(ok);
+            CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+        }
+        CATCH_FAIL("setup allocation sweep did not finish");
+    };
+
+    CATCH_SECTION("Error handle") {
+        svs_error_h error;
+        bool injected;
+        {
+            FailNthAllocation failure(1);
+            error = svs_error_create();
+            injected = failure.failed();
+        }
+        const bool ok = error != nullptr;
+        svs_error_free(error);
+        CATCH_REQUIRE(injected);
+        CATCH_REQUIRE_FALSE(ok);
+    }
+    CATCH_SECTION("Algorithm") {
+        check(svs_algorithm_create_vamana, svs_algorithm_free, 16, 32, 50);
+    }
+    CATCH_SECTION("Storage") {
+        check(svs_storage_create_simple, svs_storage_free, SVS_DATA_TYPE_FLOAT32);
+        check(svs_storage_create_sq, svs_storage_free, SVS_DATA_TYPE_INT8);
+    }
+    CATCH_SECTION("Builder") {
+        check(
+            svs_index_builder_create,
+            svs_index_builder_free,
+            SVS_DISTANCE_METRIC_EUCLIDEAN,
+            svs_test::DIMENSION,
+            fx.algorithm
+        );
+    }
+    CATCH_SECTION("Search parameters") {
+        check(svs_search_params_create_vamana, svs_search_params_free, 50);
+    }
+}
+
+CATCH_TEST_CASE(
+    "C API fine-grained first-vector build reports OOM and permits retry",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    const auto scenario = GENERATE(Failure::CallerHeap, Failure::JobHeap, Failure::Growth);
+    CATCH_CAPTURE(scenario);
+    svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+    params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
+    params.blocksize_elements = full_block;
+    for (size_t n = 0; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario};
+        auto& fx = test.fx;
+        auto build = [&] {
+            test.owner.reset(svs_index_build_dynamic_ex(
+                fx.builder, fx.data.data(), fx.ids.data(), 1, &params, fx.error
+            ));
+        };
+        if (n == 0) {
+            // Initialize the shared dispatcher before counting allocations.
+            build();
+            CATCH_REQUIRE(test.owner != nullptr);
+            continue;
+        }
+        if (!test.inject(n, build)) {
+            CATCH_REQUIRE(test.owner != nullptr);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE(test.owner == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+        CATCH_REQUIRE(test.failures.memory.live_bytes.load() == 0);
+        build();
+        CATCH_REQUIRE(test.owner != nullptr);
+        test.check_live_points(1);
+    }
+    CATCH_FAIL("first-vector build allocation sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API fine-grained reconstruction reports OOM and permits retry",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    const auto scenario = GENERATE(Failure::CallerHeap, Failure::JobHeap);
+    CATCH_CAPTURE(scenario);
+    AddFixture test{scenario};
+    auto& fx = test.fx;
+    // SQ8 allocates a decompression buffer inside the job. FP32 copies directly.
+    std::unique_ptr<svs_storage, decltype(&svs_storage_free)> storage{
+        svs_storage_create_sq(SVS_DATA_TYPE_INT8, fx.error), svs_storage_free};
+    CATCH_REQUIRE(storage != nullptr);
+    CATCH_REQUIRE(svs_index_builder_set_storage(fx.builder, storage.get(), fx.error));
+    test.owner.reset(fx.build(SVS_SYNC_KIND_FINE_GRAIN));
+    CATCH_REQUIRE(test.owner != nullptr);
+
+    auto reconstruct = [&](auto& data) {
+        return svs_index_reconstruct(
+            test.owner.get(), fx.ids.data(), 1, data.data(), svs_test::DIMENSION, fx.error
+        );
+    };
+    std::array<float, svs_test::DIMENSION> expected, actual;
+    CATCH_REQUIRE(reconstruct(expected));
+    bool ok;
+    const bool injected = test.inject(1, [&] { ok = reconstruct(actual); });
+    CATCH_REQUIRE(injected);
+    CATCH_REQUIRE_FALSE(ok);
+    CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+    CATCH_REQUIRE(reconstruct(actual));
+    CATCH_REQUIRE(actual == expected);
+}
+
+CATCH_TEST_CASE(
+    "C API LeanVec training reports OOM and permits retry", "[c_api][leanvec][exceptions]"
+) {
+    using FreeTrainingData = decltype(&svs_leanvec_training_data_free);
+    // PCA computes the mean using a per-job accumulator.
+    const auto [scenario, with_queries] = GENERATE(
+        std::pair{Failure::CallerHeap, true},
+        std::pair{Failure::CallerHeap, false},
+        std::pair{Failure::JobHeap, false}
+    );
+    CATCH_CAPTURE(scenario, with_queries);
+    for (size_t n = 0; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario};
+        auto& fx = test.fx;
+        std::unique_ptr<svs_leanvec_training_data, FreeTrainingData> data{
+            nullptr, svs_leanvec_training_data_free};
+        auto train = [&] {
+            data.reset(svs_leanvec_training_data_build(
+                fx.builder,
+                svs_test::DIMENSION / 2,
+                svs_test::NUM_VECTORS,
+                fx.data.data(),
+                with_queries ? svs_test::NUM_QUERIES : 0,
+                with_queries ? fx.queries.data() : nullptr,
+                fx.error
+            ));
+        };
+        if (n == 0) {
+            train();
+            CATCH_REQUIRE(check_training_data_support(data.get(), fx.error));
+            if (!training_data_usable(data.get())) {
+                return;
+            }
+            continue;
+        }
+        if (!test.inject(n, train)) {
+            CATCH_REQUIRE(data != nullptr);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE(data == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+        train();
+        CATCH_REQUIRE(data != nullptr);
+    }
+    CATCH_FAIL("LeanVec training allocation sweep did not finish");
 }

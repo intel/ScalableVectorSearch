@@ -32,6 +32,7 @@ constexpr size_t kMaxAllocations = 100'000;
 // Trivial thread-locals need no dynamic initialization, so `operator new` can use them.
 thread_local size_t allocations_until_failure = 0;
 thread_local bool allocation_failed = false;
+thread_local bool repeat_failure = false;
 
 // Small blocks are filled with 0xFF, so a row that is read before it is written holds
 // out-of-range IDs, not zeros. Large blocks are left alone to stay cheap.
@@ -40,6 +41,9 @@ constexpr size_t kPatternBytes = size_t{1} << 16;
 void* counted_allocate(size_t size, size_t alignment) {
     if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
         allocation_failed = true;
+        if (repeat_failure) {
+            allocations_until_failure = 1;
+        }
         throw std::bad_alloc();
     }
     const size_t bytes = std::max<size_t>(size, 1);
@@ -58,11 +62,15 @@ void* counted_allocate(size_t size, size_t alignment) {
     return ptr;
 }
 
-// While it lives, the n-th heap allocation on this thread throws `std::bad_alloc`.
+// Fail the n-th heap allocation on this thread, optionally also failing every
+// later allocation until the guard is destroyed.
 class FailNthAllocation {
   public:
-    explicit FailNthAllocation(size_t n) {
+    enum class Mode { Once, Persistent };
+
+    explicit FailNthAllocation(size_t n, Mode mode = Mode::Once) {
         allocation_failed = false;
+        repeat_failure = mode == Mode::Persistent;
         allocations_until_failure = n;
     }
     FailNthAllocation(const FailNthAllocation&) = delete;
