@@ -31,14 +31,13 @@
 
 // tests
 #include "tests/utils/concurrent_index.h"
+#include "tests/utils/fail_nth_allocation.h"
 
 // stl
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <functional>
 #include <future>
@@ -51,80 +50,6 @@
 #include <sstream>
 #include <thread>
 #include <vector>
-
-/////
-///// Heap failure injection
-/////
-
-namespace {
-
-// Trivial thread-locals need no dynamic initialization, so `operator new` can use them.
-thread_local size_t allocations_until_failure = 0;
-thread_local bool allocation_failed = false;
-
-// Small blocks are filled with 0xFF, so a row that is read before it is written holds
-// out-of-range IDs, not zeros. Large blocks are left alone to stay cheap.
-constexpr size_t kPatternBytes = size_t{1} << 16;
-
-void* counted_allocate(size_t size, size_t alignment) {
-    if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
-        allocation_failed = true;
-        throw std::bad_alloc();
-    }
-    const size_t bytes = std::max<size_t>(size, 1);
-    void* ptr = nullptr;
-    if (alignment <= alignof(std::max_align_t)) {
-        ptr = std::malloc(bytes);
-    } else if (posix_memalign(&ptr, alignment, bytes) != 0) {
-        ptr = nullptr;
-    }
-    if (ptr == nullptr) {
-        throw std::bad_alloc();
-    }
-    if (bytes <= kPatternBytes) {
-        std::memset(ptr, 0xFF, bytes);
-    }
-    return ptr;
-}
-
-// While it lives, the n-th heap allocation on this thread throws `std::bad_alloc`.
-class FailNthAllocation {
-  public:
-    explicit FailNthAllocation(size_t n) {
-        allocation_failed = false;
-        allocations_until_failure = n;
-    }
-    FailNthAllocation(const FailNthAllocation&) = delete;
-    FailNthAllocation& operator=(const FailNthAllocation&) = delete;
-    ~FailNthAllocation() { allocations_until_failure = 0; }
-
-    bool failed() const { return allocation_failed; }
-};
-
-} // namespace
-
-void* operator new(std::size_t size) {
-    return counted_allocate(size, alignof(std::max_align_t));
-}
-void* operator new[](std::size_t size) {
-    return counted_allocate(size, alignof(std::max_align_t));
-}
-void* operator new(std::size_t size, std::align_val_t alignment) {
-    return counted_allocate(size, static_cast<size_t>(alignment));
-}
-void* operator new[](std::size_t size, std::align_val_t alignment) {
-    return counted_allocate(size, static_cast<size_t>(alignment));
-}
-void operator delete(void* ptr) noexcept { std::free(ptr); }
-void operator delete[](void* ptr) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
-void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
-void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
-void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
-    std::free(ptr);
-}
 
 /////
 ///// Thread pools
@@ -198,8 +123,6 @@ constexpr size_t kDim = 16;
 constexpr size_t kMaxDegree = 16;
 constexpr size_t kPoolSize = 2;
 constexpr size_t kNumNeighbors = 5;
-// An add allocates far fewer times. Reaching this means the sweep never ends.
-constexpr size_t kMaxAllocations = 100'000;
 
 using Idx = uint32_t;
 using Distance = svs::distance::DistanceL2;

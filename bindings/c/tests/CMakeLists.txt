@@ -104,10 +104,18 @@ endif()
 include(Catch)
 catch_discover_tests(${TARGET_NAME} PROPERTIES LABELS "c_api")
 
+# Global operator new replacement must stay isolated from the other C API tests.
+add_executable(svs_c_api_add_exceptions c_api_add_exceptions.cpp)
+target_link_libraries(svs_c_api_add_exceptions PRIVATE
+    svs_c_api Catch2::Catch2WithMain Threads::Threads
+)
+catch_discover_tests(svs_c_api_add_exceptions PROPERTIES LABELS "c_api")
+
 # Add a custom target to run tests
 add_custom_target(run_c_api_test
     COMMAND ${TARGET_NAME}
-    DEPENDS ${TARGET_NAME}
+    COMMAND svs_c_api_add_exceptions
+    DEPENDS ${TARGET_NAME} svs_c_api_add_exceptions
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMENT "Running C API tests..."
 )
