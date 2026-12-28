@@ -24,8 +24,10 @@
 #include "svs/core/query_result.h"
 #include "svs/core/recall.h"
 #include "svs/index/vamana/calibrate.h"
+#include "svs/index/vamana/dynamic_search_buffer.h"
 #include "svs/index/vamana/extensions.h"
 #include "svs/index/vamana/greedy_search.h"
+#include "svs/index/vamana/range_search.h"
 #include "svs/index/vamana/search_buffer.h"
 #include "svs/index/vamana/search_params.h"
 #include "svs/index/vamana/vamana_build.h"
@@ -36,9 +38,11 @@
 
 // stl
 #include <algorithm>
+#include <atomic>
 #include <concepts>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -49,6 +53,27 @@
 namespace svs::index::vamana {
 
 template <typename Index, typename QueryType> class BatchIterator;
+
+// The filter of an unfiltered search.
+struct AcceptAll {
+    constexpr bool operator()(size_t) const { return true; }
+};
+
+// Marks candidates failing the filter invalid.
+template <typename Filter> class FilteredNeighborBuilder {
+  public:
+    explicit FilteredNeighborBuilder(const Filter& filter)
+        : filter_{filter} {}
+
+    template <typename I>
+    constexpr PredicatedSearchNeighbor<I> operator()(I i, float distance) const {
+        bool valid = filter_(static_cast<size_t>(i));
+        return PredicatedSearchNeighbor<I>(i, distance, valid);
+    }
+
+  private:
+    const Filter& filter_;
+};
 
 struct VamanaIndexParameters {
     // Members
@@ -303,6 +328,7 @@ class VamanaIndex {
     /// Type of the distance functor.
     using distance_type = Dist;
     using search_buffer_type = SearchBuffer<Idx, distance::compare_t<Dist>>;
+    using filtered_buffer_type = MutableBuffer<Idx, distance::compare_t<Dist>>;
     /// Type of the graph.
     using graph_type = Graph;
     /// Type of the dataset.
@@ -483,15 +509,38 @@ class VamanaIndex {
 
     // Return a `greedy_search` compatible builder for this index.
     // This is an internal method, mostly used to help implement the batch iterator.
-    static NeighborBuilder internal_search_builder() { return NeighborBuilder(); }
+    static NeighborBuilder
+    internal_search_builder(const AcceptAll& SVS_UNUSED(filter) = {}) {
+        return NeighborBuilder();
+    }
 
+    template <typename Filter>
+    static FilteredNeighborBuilder<Filter> internal_search_builder(const Filter& filter) {
+        return FilteredNeighborBuilder<Filter>{filter};
+    }
+
+    // The search of a query ends when `done` is satisfied, or early when `early` asks for
+    // it: it then keeps the results it found, so a query starting after that has none.
+    // `completed` is cleared if it ended early.
+    template <
+        typename Builder,
+        typename Early = lib::ReturnsFalseType,
+        typename Done = DefaultStop>
     auto greedy_search_closure(
+        const Builder& builder,
         GreedySearchPrefetchParameters prefetch_parameters,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        bool& completed,
+        const Early& early = Early{},
+        const Done& done = Done{}
     ) const {
-        return [&, prefetch_parameters](
-                   const auto& query, auto& accessor, auto& distance, auto& buffer
-               ) {
+        return [&,
+                prefetch_parameters,
+                builder](const auto& query, auto& accessor, auto& distance, auto& buffer) {
+            if (early()) {
+                buffer.clear();
+                completed = false;
+                return;
+            }
             greedy_search(
                 graph_,
                 data_,
@@ -500,10 +549,15 @@ class VamanaIndex {
                 distance,
                 buffer,
                 vamana::EntryPointInitializer<Idx>{lib::as_const_span(entry_point_)},
-                internal_search_builder(),
+                builder,
                 prefetch_parameters,
-                cancel
+                EarlyStop{done, early}
             );
+            completed &= done(buffer);
+            if constexpr (requires { buffer.cleanup(); }) {
+                // Remove the invalid entries that remain in the buffer.
+                buffer.cleanup();
+            }
         };
     }
 
@@ -521,21 +575,24 @@ class VamanaIndex {
     /// **Note**: It is the caller's responsibility to ensure that the scratch space has
     /// been initialized properly to return the requested number of neighbors.
     ///
-    template <typename Query>
-    void search(
-        const Query& query,
-        scratchspace_type& scratch,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+    /// @returns ``false`` if the search ended early, that is on ``cancel``, and ``true``
+    ///     otherwise. The results found until then are kept.
+    ///
+    template <typename Query, typename Cancel = lib::ReturnsFalseType>
+    bool search(
+        const Query& query, scratchspace_type& scratch, const Cancel& cancel = Cancel{}
     ) const {
+        bool completed = true;
         extensions::single_search(
             data_,
             scratch.buffer,
             scratch.scratch,
             query,
-            greedy_search_closure(scratch.prefetch_parameters, cancel),
-            *this,
-            cancel
+            greedy_search_closure(
+                internal_search_builder(), scratch.prefetch_parameters, completed, cancel
+            )
         );
+        return completed;
     }
 
     ///
@@ -551,18 +608,21 @@ class VamanaIndex {
     ///     ``num_neighbors`` is computed from the number of columns in ``result``.
     /// @param queries A dense collection of queries in R^n.
     /// @param search_parameters search parameters to use for the search.
-    /// @param cancel A predicate called during the search to determine if the search should
-    /// be cancelled.
-    ///     Return ``true`` if the search should be cancelled. This functor must implement
-    ///     ``bool operator()()``. Note: This predicate should be thread-safe as it can be
-    ///     called concurrently by different threads during the search. Once it returns
-    ///     ``true`` it must keep returning ``true`` for the rest of the call.
+    /// @param cancel A predicate called before each query and before each graph hop of a
+    ///     query to determine if the search of that query should end early.
+    ///     Return ``true`` to end it. This functor must implement ``bool operator()()``.
+    ///     Note: This predicate should be thread-safe as it can be called concurrently by
+    ///     different threads during the search.
     ///     A row with fewer than ``num_neighbors`` valid neighbors (cancelled or not) holds
     ///     them first (nearest first, final distances, external IDs), padded with the
     ///     invalid-neighbor marker ``type_traits::sentinel_v<Neighbor<I>, Cmp>`` (max ID,
-    ///     worst distance). After a cancel, queries that had not started may hold only
-    ///     their entry points. Treat every slot whose ID is the marker as empty: in the
+    ///     worst distance). Treat every slot whose ID is the marker as empty: in the
     ///     concurrent index a marker can also appear mid-row.
+    /// @param filter Predicate over ids. Only the neighbors it accepts are returned.
+    ///
+    /// @returns ``false`` if ``cancel`` ended the search of any query early, and ``true``
+    ///     otherwise. Such a query keeps the results found so far, so a query starting
+    ///     while ``cancel`` holds has none.
     ///
     /// Perform a multi-threaded graph search over the index, overwriting the contents
     /// of ``result`` with the results of search.
@@ -581,13 +641,19 @@ class VamanaIndex {
     /// - The value type of ``queries`` is compatible with the value type of the index
     ///     dataset with respect to the stored distance functor.
     ///
-    template <typename I, data::ImmutableMemoryDataset Queries>
-    void search(
+    template <
+        typename I,
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool search(
         QueryResultView<I> result,
         const Queries& queries,
         const search_parameters_type& search_parameters,
-        const lib::DefaultPredicate& cancel = lib::Returns(lib::Const<false>())
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
     ) {
+        std::atomic<bool> completed{true};
         threads::parallel_for(
             threadpool_,
             threads::StaticPartition{queries.size()},
@@ -595,8 +661,13 @@ class VamanaIndex {
                 // The number of neighbors to store in the result.
                 size_t num_neighbors = result.n_neighbors();
 
+                using buffer_type = std::conditional_t<
+                    std::is_same_v<Filter, AcceptAll>,
+                    search_buffer_type,
+                    filtered_buffer_type>;
+
                 // Allocate scratchspace according to the provided search parameters.
-                auto search_buffer = search_buffer_type{
+                auto search_buffer = buffer_type{
                     // Increase the search window size if the defaults are not suitable for
                     // the requested number of neighbors.
                     search_parameters.buffer_config_.get_total_capacity() < num_neighbors
@@ -613,6 +684,7 @@ class VamanaIndex {
                 auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
 
                 // Perform a search over the batch of queries.
+                bool thread_completed = true;
                 extensions::per_thread_batch_search(
                     data_,
                     search_buffer,
@@ -620,12 +692,112 @@ class VamanaIndex {
                     queries,
                     result,
                     threads::UnitRange{is},
-                    greedy_search_closure(prefetch_parameters, cancel),
-                    *this,
-                    cancel
+                    greedy_search_closure(
+                        internal_search_builder(filter),
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    )
                 );
+                if (!thread_completed) {
+                    completed = false;
+                }
             }
         );
+        return completed;
+    }
+
+    ///
+    /// @brief Find the neighbors of each query that are within ``radius`` of it.
+    ///
+    /// @param results Row `i` receives the neighbors of the `i`th query, ordered from
+    ///     nearest to furthest. The previous contents are discarded.
+    /// @param queries A dense collection of queries in R^n.
+    /// @param radius The bound of the search. A neighbor is within the radius if it is
+    ///     strictly closer to the query than ``radius`` under the distance of the index:
+    ///     a smaller distance for L2, a larger similarity for inner product and cosine
+    ///     similarity.
+    /// @param max_results The most neighbors returned for a query, the nearest ones
+    ///     found: ``no_result_limit`` returns all of those found. It must be at least 1.
+    /// @param search_parameters search parameters to use for the search.
+    ///     The search window is the number of candidates the search visits before the
+    ///     radius may end it, as in ``search``: the search then goes on for as long as
+    ///     unvisited candidates lie within the radius. It must be at least 1.
+    ///     The total buffer capacity is not used.
+    /// @param cancel A predicate to end the search early. See ``search``.
+    /// @param filter Predicate over ids. Only the neighbors it accepts are returned.
+    ///
+    /// @returns ``false`` if ``cancel`` ended the search of any query early, and ``true``
+    ///     otherwise. Such a query keeps the neighbors found so far, so a query starting
+    ///     while ``cancel`` holds has none. Reaching ``max_results`` is not ending early.
+    ///
+    /// The results are approximate, as those of ``search``: a larger search window finds
+    /// more of the neighbors within the radius.
+    ///
+    template <
+        data::ImmutableMemoryDataset Queries,
+        typename Cancel = lib::ReturnsFalseType,
+        typename Filter = AcceptAll>
+    bool range_search(
+        RangeQueryResult<size_t>& results,
+        const Queries& queries,
+        float radius,
+        size_t max_results,
+        const search_parameters_type& search_parameters,
+        const Cancel& cancel = Cancel{},
+        const Filter& filter = AcceptAll{}
+    ) {
+        const size_t search_window_size =
+            search_parameters.buffer_config_.get_search_window_size();
+        check_range_search_config(search_window_size, max_results);
+        auto rows = std::vector<RangeQueryRow<size_t>>(queries.size());
+        std::atomic<bool> completed{true};
+        threads::parallel_for(
+            threadpool_,
+            threads::StaticPartition{queries.size()},
+            [&](const auto is, uint64_t SVS_UNUSED(tid)) {
+                auto search_buffer = RangeBuffer<Idx, distance::compare_t<Dist>>{
+                    search_window_size,
+                    max_results,
+                    radius,
+                    distance::comparator(distance_),
+                    search_parameters.search_buffer_visited_set_};
+
+                auto prefetch_parameters = GreedySearchPrefetchParameters{
+                    search_parameters.prefetch_lookahead_,
+                    search_parameters.prefetch_step_};
+
+                auto scratch = extensions::per_thread_batch_search_setup(data_, distance_);
+
+                const auto thread_indices = threads::UnitRange{is};
+                // `per_thread_range_search` collects the queries of `thread_indices` in
+                // order.
+                size_t next_query = thread_indices.start();
+
+                bool thread_completed = true;
+                extensions::per_thread_range_search(
+                    data_,
+                    search_buffer,
+                    scratch,
+                    queries,
+                    thread_indices,
+                    greedy_search_closure(
+                        FilteredNeighborBuilder<Filter>{filter},
+                        prefetch_parameters,
+                        thread_completed,
+                        cancel
+                    ),
+                    [&]() {
+                        search_buffer.append_results(rows[next_query++], std::identity{});
+                    }
+                );
+                if (!thread_completed) {
+                    completed = false;
+                }
+            }
+        );
+        results.assign(rows);
+        return completed;
     }
 
     // TODO (Mark): Make descriptions better.

@@ -236,31 +236,6 @@ function(svs_generate_dispatch_surface out_tu_specs out_header)
         message(STATUS "  level:   ${entry}")
     endforeach()
 
-    # Every enumerator without a translation unit is still reachable -- the entry
-    # points fall back to it -- so its kernels are built by each consumer instead.
-    set(enum_header "${SVS_DISPATCH_SOURCE_ROOT}/include/svs/core/distance/distance_core.h")
-    if(EXISTS "${enum_header}")
-        file(READ "${enum_header}" enum_text)
-        if(enum_text MATCHES "enum class AVX_AVAILABILITY[ \t\r\n]*{([^}]*)}")
-            string(REPLACE "," ";" enumerators "${CMAKE_MATCH_1}")
-            set(undeclared)
-            foreach(enumerator IN LISTS enumerators)
-                string(STRIP "${enumerator}" enumerator)
-                if(enumerator AND NOT enumerator STREQUAL "NONE" AND NOT enumerator IN_LIST levels)
-                    list(APPEND undeclared "${enumerator}")
-                endif()
-            endforeach()
-            if(undeclared)
-                string(REPLACE ";" ", " undeclared_display "${undeclared}")
-                message(STATUS "  not in the surface: ${undeclared_display}")
-                message(STATUS
-                    "           dispatched to, but compiled by no translation unit, so "
-                    "every consumer instantiates those kernels itself, at its own -march"
-                )
-            endif()
-        endif()
-    endif()
-
     set(${out_tu_specs} "${tu_specs}" PARENT_SCOPE)
     set(${out_header} "${header}" PARENT_SCOPE)
 endfunction()

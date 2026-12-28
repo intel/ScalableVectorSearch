@@ -105,6 +105,10 @@ enum class StorageKind {
     LeanVec4x4,
     LeanVec4x8,
     LeanVec8x8,
+    // Primary-only LeanVec variants: only the lossy primary tier is stored, no
+    // secondary (reranking) tier. Trades reranking accuracy for ~50% less memory.
+    LeanVecLVQ4PrimaryOnly,
+    LeanVecLVQ8PrimaryOnly,
 };
 
 enum class ErrorCode {
@@ -189,6 +193,20 @@ struct SVS_RUNTIME_API_INTERFACE IDFilter {
 
     // Helper method to allow using IDFilter instances as callable objects
     bool operator()(size_t id) const { return this->is_member(id); }
+};
+
+// Defined when VamanaIndex::search / range_search accept an IDGrouper.
+#define SVS_RUNTIME_HAVE_IDGROUPER 1
+
+// Maps an element id to its group id; NO_GROUP means ungrouped. Must be thread-safe.
+struct SVS_RUNTIME_API_INTERFACE IDGrouper {
+    static constexpr size_t NO_GROUP = std::numeric_limits<size_t>::max();
+
+    virtual size_t get_group(size_t id) const = 0;
+    virtual ~IDGrouper() = default;
+
+    // Helper method to allow using IDGrouper instances as callable objects
+    size_t operator()(size_t id) const { return this->get_group(id); }
 };
 
 struct SearchResultsStorage {

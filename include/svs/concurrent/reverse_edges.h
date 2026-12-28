@@ -97,8 +97,8 @@ class ReverseEdges {
             list.erase(it);
     }
 
-    template <typename Deleted>
-    void collect(Idx n, tsl::robin_set<size_t>& out, const Deleted& is_deleted) const {
+    template <typename Set, typename Deleted>
+    void collect(Idx n, Set& out, const Deleted& is_deleted) const {
         std::lock_guard lock{locks_[n]};
         for (auto m : lists_[n]) {
             if (!is_deleted(m)) {
