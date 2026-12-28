@@ -617,3 +617,107 @@ CATCH_TEST_CASE(
     }
     CATCH_FAIL("delete allocation sweep did not finish");
 }
+
+CATCH_TEST_CASE(
+    "C API fine-grained failed consolidation permits retry or direct compaction",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    const bool with_task = GENERATE(false, true);
+    const auto scenario = GENERATE(Failure::CallerHeap, Failure::JobHeap);
+    const bool compact = GENERATE(false, true);
+    CATCH_CAPTURE(with_task, scenario, compact);
+
+    // New points cannot be the retained entry point. Two deletions let a full pass
+    // finish one repair before failing on the next.
+    const size_t total = full_block + (with_task ? 1 : 2);
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario, full_block};
+        auto& fx = test.fx;
+        auto index = test.owner.get();
+        std::unique_ptr<svs_task, decltype(&svs_task_drop)> task{nullptr, svs_task_drop};
+        for (size_t id = full_block; id < total; ++id) {
+            CATCH_REQUIRE(svs_index_dynamic_add_points(
+                index, test.point(id), &id, 1, nullptr, fx.error
+            ));
+        }
+        for (size_t id = full_block; id < total; ++id) {
+            size_t deleted = 0;
+            if (with_task) {
+                task.reset(
+                    svs_task_create_points_deletion(index, &id, 1, &deleted, fx.error)
+                );
+                CATCH_REQUIRE(task != nullptr);
+            } else {
+                CATCH_REQUIRE(
+                    svs_index_dynamic_delete_points(index, &id, 1, &deleted, fx.error)
+                );
+            }
+            CATCH_REQUIRE(deleted == 1);
+        }
+
+        auto consolidate = [&] {
+            if (!with_task) {
+                return svs_index_dynamic_consolidate(index, fx.error);
+            }
+            if (!svs_task_complete(task.get(), fx.error)) {
+                return false;
+            }
+            // Only successful completion frees the handle.
+            task.release();
+            return true;
+        };
+
+        bool ok, injected;
+        if (scenario == Failure::CallerHeap) {
+            // Include the allocation of EmptyTask after the worker has committed.
+            FailNthAllocation failure(n);
+            ok = consolidate();
+            injected = failure.failed();
+        } else {
+            test.failures.remaining = n;
+            ok = consolidate();
+            injected = test.failures.remaining == 0;
+            test.failures.remaining = 0;
+        }
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE_FALSE(ok);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+
+        auto check_index = [&] {
+            size_t size = 0;
+            CATCH_REQUIRE(svs_index_get_size(index, &size, fx.error));
+            CATCH_REQUIRE(size == full_block);
+            std::array<float, full_block * svs_test::DIMENSION> data;
+            CATCH_REQUIRE(svs_index_reconstruct(
+                index, fx.ids.data(), size, data.data(), svs_test::DIMENSION, fx.error
+            ));
+            CATCH_REQUIRE(std::equal(data.begin(), data.end(), fx.data.begin()));
+            CATCH_REQUIRE_THAT(
+                test.search(test.point(0)), Catch::Matchers::Contains(size_t{0})
+            );
+            for (size_t id = full_block; id < total; ++id) {
+                bool present = true;
+                CATCH_REQUIRE(svs_index_dynamic_has_id(index, id, &present, fx.error));
+                CATCH_REQUIRE_FALSE(present);
+                for (auto found : test.search(test.point(id))) {
+                    CATCH_REQUIRE(found < full_block);
+                }
+            }
+        };
+
+        check_index();
+        if (compact) {
+            task.reset();
+            CATCH_REQUIRE(svs_index_dynamic_compact(index, 0, fx.error));
+        } else {
+            CATCH_REQUIRE(consolidate());
+        }
+        check_index();
+    }
+    CATCH_FAIL("consolidation allocation sweep did not finish");
+}

@@ -475,6 +475,9 @@ void check_consolidation(
     }
     const auto status = index.status_snapshot();
     CATCH_REQUIRE(std::count(status.begin(), status.end(), cc::SlotMetadata::Pending) == 0);
+    CATCH_REQUIRE(
+        std::count(status.begin(), status.end(), cc::SlotMetadata::Consolidating) == 0
+    );
     if (finished) {
         for (size_t i = 0; i < status.size(); ++i) {
             if (status[i] == cc::SlotMetadata::Deleted) {
