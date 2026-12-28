@@ -32,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -177,17 +178,22 @@ struct AddFixture {
 
     const float* point(size_t row) const { return fx.data.data() + row * DIMENSION; }
 
-    std::array<size_t, K> search(const float* query) {
+    auto search_with_distances(const float* query) {
         size_t offsets[2];
         std::array<size_t, K> ids;
-        float distances[K];
-        svs_search_results_t results =
-            SVS_INIT_SEARCH_RESULTS_WITH_BUFFERS(offsets, ids.data(), distances, 2, K);
+        std::array<float, K> distances;
+        svs_search_results_t results = SVS_INIT_SEARCH_RESULTS_WITH_BUFFERS(
+            offsets, ids.data(), distances.data(), 2, K
+        );
         CATCH_REQUIRE(svs_index_search_topk(
             owner.get(), query, 1, K, &results, nullptr, nullptr, fx.error
         ));
         CATCH_REQUIRE(results.total_results == K);
-        return ids;
+        return std::pair{ids, distances};
+    }
+
+    std::array<size_t, K> search(const float* query) {
+        return search_with_distances(query).first;
     }
 };
 
@@ -814,4 +820,126 @@ CATCH_TEST_CASE(
         check_index();
     }
     CATCH_FAIL("compaction allocation sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API failed fine-grained conversion leaves the source unchanged and usable",
+    "[c_api][index][dynamic][sync][convert][exceptions]"
+) {
+    const auto scenario = GENERATE(Failure::CallerHeap, Failure::JobHeap, Failure::Growth);
+    CATCH_CAPTURE(scenario);
+    std::unique_ptr<svs_error_desc, decltype(&svs_error_free)> error{
+        svs_error_create(), svs_error_free};
+    CATCH_REQUIRE(error != nullptr);
+    std::unique_ptr<svs_storage, decltype(&svs_storage_free)> storage{
+        nullptr, svs_storage_free};
+    CATCH_SECTION("SQ8") {
+        storage.reset(svs_storage_create_sq(SVS_DATA_TYPE_INT8, error.get()));
+        CATCH_REQUIRE(storage != nullptr);
+    }
+    CATCH_SECTION("LVQ8") {
+        storage.reset(
+            svs_storage_create_lvq(SVS_DATA_TYPE_INT8, SVS_DATA_TYPE_VOID, error.get())
+        );
+    }
+    CATCH_SECTION("LVQ4x8") {
+        storage.reset(
+            svs_storage_create_lvq(SVS_DATA_TYPE_INT4, SVS_DATA_TYPE_INT8, error.get())
+        );
+    }
+    CATCH_SECTION("LeanVec4x8") {
+        storage.reset(svs_storage_create_leanvec(
+            svs_test::DIMENSION / 2, SVS_DATA_TYPE_INT4, SVS_DATA_TYPE_INT8, error.get()
+        ));
+    }
+    CATCH_REQUIRE(check_storage_support(storage.get(), error.get()));
+    if (!storage_usable(storage.get())) {
+        return;
+    }
+
+    svs_dynamic_index_params_t params = SVS_INIT_DYNAMIC_INDEX_PARAMS();
+    params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
+    params.blocksize_elements = full_block;
+    constexpr size_t soft_deleted = full_block + 1;
+    for (size_t n = 0; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{scenario, full_block};
+        auto& fx = test.fx;
+        auto source = test.owner.get();
+        CATCH_REQUIRE(svs_index_builder_set_storage(fx.builder, storage.get(), fx.error));
+
+        // Neither added point is the entry point. Leave one Empty and one Deleted.
+        for (size_t id = full_block; id <= soft_deleted; ++id) {
+            CATCH_REQUIRE(svs_index_dynamic_add_points(
+                source, test.point(id), &id, 1, nullptr, fx.error
+            ));
+            CATCH_REQUIRE(svs_index_dynamic_delete_points(source, &id, 1, nullptr, fx.error)
+            );
+            if (id == full_block) {
+                CATCH_REQUIRE(svs_index_dynamic_consolidate(source, fx.error));
+            }
+        }
+        auto convert = [&] {
+            return svs_index_convert_dynamic_ex(fx.builder, source, &params, fx.error);
+        };
+        std::unique_ptr<svs_index, decltype(&svs_index_free)> converted{
+            nullptr, svs_index_free};
+        if (n == 0) {
+            // Initialize the shared conversion dispatcher before counting allocations.
+            converted.reset(convert());
+            CATCH_REQUIRE(converted != nullptr);
+            continue;
+        }
+
+        const auto live_query = test.search_with_distances(test.point(0));
+        const auto deleted_query = test.search_with_distances(test.point(soft_deleted));
+        const size_t bytes_before = test.failures.memory.live_bytes.load();
+        bool injected;
+        if (scenario == Failure::CallerHeap) {
+            FailNthAllocation failure(n);
+            converted.reset(convert());
+            injected = failure.failed();
+        } else {
+            test.failures.remaining = n;
+            converted.reset(convert());
+            injected = test.failures.remaining == 0;
+            test.failures.remaining = 0;
+        }
+        if (!injected) {
+            CATCH_REQUIRE(converted != nullptr);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE(converted == nullptr);
+        CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+        CATCH_REQUIRE(test.failures.memory.live_bytes.load() == bytes_before);
+
+        size_t size = 0;
+        CATCH_REQUIRE(svs_index_get_size(source, &size, fx.error));
+        CATCH_REQUIRE(size == full_block);
+        for (size_t id = full_block; id <= soft_deleted; ++id) {
+            bool present = true;
+            CATCH_REQUIRE(svs_index_dynamic_has_id(source, id, &present, fx.error));
+            CATCH_REQUIRE_FALSE(present);
+        }
+        std::array<float, full_block * svs_test::DIMENSION> data;
+        CATCH_REQUIRE(svs_index_reconstruct(
+            source, fx.ids.data(), size, data.data(), svs_test::DIMENSION, fx.error
+        ));
+        CATCH_REQUIRE(std::equal(data.begin(), data.end(), fx.data.begin()));
+        CATCH_REQUIRE(test.search_with_distances(test.point(0)) == live_query);
+        CATCH_REQUIRE(
+            test.search_with_distances(test.point(soft_deleted)) == deleted_query
+        );
+
+        converted.reset(convert());
+        CATCH_REQUIRE(converted != nullptr);
+        CATCH_REQUIRE(svs_index_dynamic_add_points(
+            source, test.point(soft_deleted), &soft_deleted, 1, nullptr, fx.error
+        ));
+        bool present = false;
+        CATCH_REQUIRE(svs_index_dynamic_has_id(source, soft_deleted, &present, fx.error));
+        CATCH_REQUIRE(present);
+    }
+    CATCH_FAIL("conversion allocation sweep did not finish");
 }
