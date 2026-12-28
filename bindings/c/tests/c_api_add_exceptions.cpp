@@ -43,6 +43,7 @@ constexpr size_t base = 32;
 enum class Failure {
     CallerHeap,
     JobHeap,
+    Growth,
     Worker,
     Rejected,
     NoCode,
@@ -91,7 +92,8 @@ struct AddFailures {
                     }
                     func(arg, i);
                     // A pool can report failure after SVS has already published edges.
-                    if (!state.remaining || --state.remaining != 0) {
+                    if (state.scenario == Failure::Growth || !state.remaining ||
+                        --state.remaining != 0) {
                         return;
                     }
                     if (state.on_failure) {
@@ -128,6 +130,11 @@ struct AddFailures {
 
     static void* allocate(void* self, size_t bytes, size_t align, svs_error_h error) {
         auto& state = *static_cast<AddFailures*>(self);
+        if (state.scenario == Failure::Growth && state.remaining &&
+            --state.remaining == 0) {
+            svs_error_set(error, SVS_ERROR_INVALID_OPERATION, "allocation rejected");
+            return nullptr;
+        }
         return tracking_allocator_allocate(&state.memory, bytes, align, error);
     }
 
@@ -200,6 +207,11 @@ struct CallbackFailure {
         return false;
     }
 
+    static void* allocate(void* self, size_t, size_t, svs_error_h error) {
+        report(self, error);
+        return nullptr;
+    }
+
     void check(svs_error_h error, svs_error_code_t expected) {
         const bool injected = allocation && allocation->failed();
         allocation.reset();
@@ -263,6 +275,18 @@ CATCH_TEST_CASE(
         const bool saved = svs_index_save_stream(index.get(), &stream, fx.error);
         failure.check(fx.error, SVS_ERROR_INVALID_OPERATION);
         CATCH_REQUIRE_FALSE(saved);
+    }
+
+    CATCH_SECTION("Custom allocation") {
+        svs_allocator_ops_t ops =
+            SVS_INIT_ALLOCATOR_OPS(CallbackFailure::allocate, failing_allocator_deallocate);
+        svs_allocator_t allocator = SVS_MAKE_INTERFACE(&failure, ops);
+        CATCH_REQUIRE(
+            svs_index_builder_set_allocator_custom(fx.builder, &allocator, fx.error)
+        );
+        index.reset(svs_index_build(fx.builder, fx.data.data(), NUM_VECTORS, fx.error));
+        failure.check(fx.error, SVS_ERROR_OUT_OF_MEMORY);
+        CATCH_REQUIRE(index == nullptr);
     }
 }
 
@@ -359,6 +383,7 @@ CATCH_TEST_CASE(
     const auto scenario = GENERATE(
         Failure::CallerHeap,
         Failure::JobHeap,
+        Failure::Growth,
         Failure::Worker,
         Failure::Rejected,
         Failure::NoCode,
@@ -446,6 +471,12 @@ CATCH_TEST_CASE(
             CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_RUNTIME);
         } else {
             CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
+        }
+        if (scenario == Failure::Growth) {
+            const auto expected = "Custom allocator failed to allocate memory: (" +
+                                  std::to_string(SVS_ERROR_INVALID_OPERATION) +
+                                  ") allocation rejected";
+            CATCH_CHECK(svs_error_get_message(fx.error) == expected);
         }
         if (scenario == Failure::Overlap) {
             CATCH_REQUIRE(other_added);
