@@ -170,6 +170,9 @@ struct AddFixture {
         params.sync_kind = SVS_SYNC_KIND_FINE_GRAIN;
         params.blocksize_elements = std::bit_ceil(base);
         generate_random_test_data(fx.data, base + 2, DIMENSION, 42);
+        for (size_t id = fx.ids.size(); id < base; ++id) {
+            fx.ids.push_back(id);
+        }
         owner.reset(svs_index_build_dynamic_ex(
             fx.builder, fx.data.data(), fx.ids.data(), base, &params, fx.error
         ));
@@ -194,6 +197,46 @@ struct AddFixture {
 
     std::array<size_t, K> search(const float* query) {
         return search_with_distances(query).first;
+    }
+
+    void add_deleted_slots(size_t live) {
+        // Neither added point is the entry point. Leave one Empty and one Deleted.
+        for (size_t id = live; id <= live + 1; ++id) {
+            CATCH_REQUIRE(svs_index_dynamic_add_points(
+                owner.get(), point(id), &id, 1, nullptr, fx.error
+            ));
+            CATCH_REQUIRE(
+                svs_index_dynamic_delete_points(owner.get(), &id, 1, nullptr, fx.error)
+            );
+            if (id == live) {
+                CATCH_REQUIRE(svs_index_dynamic_consolidate(owner.get(), fx.error));
+            }
+        }
+    }
+
+    void check_live_points(size_t live) {
+        size_t size = 0;
+        CATCH_REQUIRE(svs_index_get_size(owner.get(), &size, fx.error));
+        CATCH_REQUIRE(size == live);
+        for (size_t id = live; id <= live + 1; ++id) {
+            bool present = true;
+            CATCH_REQUIRE(svs_index_dynamic_has_id(owner.get(), id, &present, fx.error));
+            CATCH_REQUIRE_FALSE(present);
+        }
+        std::vector<float> data(live * DIMENSION);
+        CATCH_REQUIRE(svs_index_reconstruct(
+            owner.get(), fx.ids.data(), size, data.data(), DIMENSION, fx.error
+        ));
+        CATCH_REQUIRE(std::equal(data.begin(), data.end(), fx.data.begin()));
+    }
+
+    void check_reinsert(size_t id) {
+        CATCH_REQUIRE(
+            svs_index_dynamic_add_points(owner.get(), point(id), &id, 1, nullptr, fx.error)
+        );
+        bool present = false;
+        CATCH_REQUIRE(svs_index_dynamic_has_id(owner.get(), id, &present, fx.error));
+        CATCH_REQUIRE(present);
     }
 };
 
@@ -868,17 +911,7 @@ CATCH_TEST_CASE(
         auto source = test.owner.get();
         CATCH_REQUIRE(svs_index_builder_set_storage(fx.builder, storage.get(), fx.error));
 
-        // Neither added point is the entry point. Leave one Empty and one Deleted.
-        for (size_t id = full_block; id <= soft_deleted; ++id) {
-            CATCH_REQUIRE(svs_index_dynamic_add_points(
-                source, test.point(id), &id, 1, nullptr, fx.error
-            ));
-            CATCH_REQUIRE(svs_index_dynamic_delete_points(source, &id, 1, nullptr, fx.error)
-            );
-            if (id == full_block) {
-                CATCH_REQUIRE(svs_index_dynamic_consolidate(source, fx.error));
-            }
-        }
+        test.add_deleted_slots(full_block);
         auto convert = [&] {
             return svs_index_convert_dynamic_ex(fx.builder, source, &params, fx.error);
         };
@@ -914,19 +947,7 @@ CATCH_TEST_CASE(
         CATCH_REQUIRE(svs_error_get_code(fx.error) == SVS_ERROR_OUT_OF_MEMORY);
         CATCH_REQUIRE(test.failures.memory.live_bytes.load() == bytes_before);
 
-        size_t size = 0;
-        CATCH_REQUIRE(svs_index_get_size(source, &size, fx.error));
-        CATCH_REQUIRE(size == full_block);
-        for (size_t id = full_block; id <= soft_deleted; ++id) {
-            bool present = true;
-            CATCH_REQUIRE(svs_index_dynamic_has_id(source, id, &present, fx.error));
-            CATCH_REQUIRE_FALSE(present);
-        }
-        std::array<float, full_block * svs_test::DIMENSION> data;
-        CATCH_REQUIRE(svs_index_reconstruct(
-            source, fx.ids.data(), size, data.data(), svs_test::DIMENSION, fx.error
-        ));
-        CATCH_REQUIRE(std::equal(data.begin(), data.end(), fx.data.begin()));
+        test.check_live_points(full_block);
         CATCH_REQUIRE(test.search_with_distances(test.point(0)) == live_query);
         CATCH_REQUIRE(
             test.search_with_distances(test.point(soft_deleted)) == deleted_query
@@ -934,12 +955,86 @@ CATCH_TEST_CASE(
 
         converted.reset(convert());
         CATCH_REQUIRE(converted != nullptr);
-        CATCH_REQUIRE(svs_index_dynamic_add_points(
-            source, test.point(soft_deleted), &soft_deleted, 1, nullptr, fx.error
-        ));
-        bool present = false;
-        CATCH_REQUIRE(svs_index_dynamic_has_id(source, soft_deleted, &present, fx.error));
-        CATCH_REQUIRE(present);
+        test.check_reinsert(soft_deleted);
     }
     CATCH_FAIL("conversion allocation sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API failed fine-grained stream save leaves the live index unchanged and usable",
+    "[c_api][index][dynamic][sync][stream][exceptions]"
+) {
+    const bool fail_write = GENERATE(false, true);
+    CATCH_CAPTURE(fail_write);
+    // The vectors alone fill two 64 KiB buffers, so a write can fail after a
+    // successful full buffer and before the final partial flush.
+    const size_t live = fail_write ? 1024 : full_block;
+    const size_t soft_deleted = live + 1;
+
+    // Keep the callback allocation-free so the heap sweep targets SVS alone.
+    struct Sink {
+        size_t fail_at = 0;
+        size_t calls = 0;
+        size_t first_size = 0;
+        size_t last_size = 0;
+
+        static bool write(void* self, const void*, size_t bytes, svs_error_h) {
+            auto& sink = *static_cast<Sink*>(self);
+            if (++sink.calls == 1) {
+                sink.first_size = bytes;
+            }
+            sink.last_size = bytes;
+            return sink.calls != sink.fail_at;
+        }
+    };
+    svs_stream_interface_ops ops = SVS_INIT_STREAM_OPS(nullptr, Sink::write);
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{Failure::CallerHeap, live};
+        test.add_deleted_slots(live);
+        const auto live_query = test.search_with_distances(test.point(0));
+        const auto deleted_query = test.search_with_distances(test.point(soft_deleted));
+        const size_t bytes_before = test.failures.memory.live_bytes.load();
+        auto save = [&](Sink& sink) {
+            svs_stream_interface stream = SVS_MAKE_INTERFACE(&sink, ops);
+            return svs_index_save_stream(test.owner.get(), &stream, test.fx.error);
+        };
+
+        Sink sink;
+        bool ok, injected;
+        if (fail_write) {
+            sink.fail_at = n;
+            ok = save(sink);
+            injected = sink.calls >= n;
+        } else {
+            FailNthAllocation failure(n);
+            ok = save(sink);
+            injected = failure.failed();
+        }
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(n > 1);
+            if (fail_write) {
+                CATCH_REQUIRE(sink.calls >= 3);
+                CATCH_REQUIRE(sink.last_size < sink.first_size);
+            }
+            return;
+        }
+        CATCH_REQUIRE_FALSE(ok);
+        // A write callback can return false without providing an error code.
+        const auto expected = fail_write ? SVS_ERROR_UNKNOWN : SVS_ERROR_OUT_OF_MEMORY;
+        CATCH_REQUIRE(svs_error_get_code(test.fx.error) == expected);
+        CATCH_REQUIRE(test.failures.memory.live_bytes.load() == bytes_before);
+        test.check_live_points(live);
+        CATCH_REQUIRE(test.search_with_distances(test.point(0)) == live_query);
+        CATCH_REQUIRE(
+            test.search_with_distances(test.point(soft_deleted)) == deleted_query
+        );
+
+        Sink retry;
+        CATCH_REQUIRE(save(retry));
+        CATCH_REQUIRE(retry.calls > 0);
+        test.check_reinsert(soft_deleted);
+    }
+    CATCH_FAIL("stream save failure sweep did not finish");
 }
