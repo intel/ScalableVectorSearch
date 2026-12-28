@@ -21,6 +21,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <svs/lib/exception.h>
 
@@ -96,18 +97,23 @@ class out_of_memory : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Carries the code a callback (e.g. a stream interface) reported, so wrap_exceptions
-// can surface it verbatim instead of collapsing it to SVS_ERROR_RUNTIME.
-class coded_error : public std::runtime_error {
-  public:
-    coded_error(svs_error_code_t code, const std::string& msg)
-        : std::runtime_error(msg)
-        , code_{code} {}
+// Keep the callback's code and message even if adding context runs out of memory.
+struct coded_error : std::exception {
+    coded_error(const char* source, svs_error_desc&& result) noexcept
+        : error{std::move(result)} {
+        if (error.message.empty()) {
+            // Preserve the allocation failure fallback in svs_error_get_message().
+            return;
+        }
+        try {
+            error.message = std::string(source) + ": (" + std::to_string(error.code) +
+                            ") " + error.message;
+        } catch (...) {}
+    }
 
-    svs_error_code_t code() const noexcept { return code_; }
+    const char* what() const noexcept override { return error.message.c_str(); }
 
-  private:
-    svs_error_code_t code_;
+    svs_error_desc error;
 };
 
 // A helper to wrap C++ exceptions and convert them to C error codes/messages.
@@ -137,9 +143,10 @@ Result wrap_exceptions(Callable&& func, svs_error_h err, Result err_res = {}) no
     } catch (const std::bad_alloc& ex) {
         svs_error_set(err, SVS_ERROR_OUT_OF_MEMORY, ex.what());
         return err_res;
-    } catch (const svs::c_runtime::coded_error& ex) {
-        // Must precede std::runtime_error, its base class, or this clause is unreachable.
-        svs_error_set(err, ex.code(), ex.what());
+    } catch (svs::c_runtime::coded_error& ex) {
+        if (err) {
+            *err = std::move(ex.error);
+        }
         return err_res;
     } catch (const std::logic_error& ex) {
         svs_error_set(err, SVS_ERROR_INVALID_OPERATION, ex.what());

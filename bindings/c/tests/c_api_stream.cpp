@@ -30,6 +30,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <vector>
 
 namespace {
@@ -412,6 +413,10 @@ CATCH_TEST_CASE("C API Stream Save and Load", "[c_api][index][stream]") {
         svs_stream_interface fail_stream = SVS_MAKE_INTERFACE(nullptr, fail_ops);
         CATCH_REQUIRE_FALSE(svs_index_save_stream(index, &fail_stream, error));
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_OUT_OF_MEMORY);
+        const auto expected = "Stream write callback failed: (" +
+                              std::to_string(SVS_ERROR_OUT_OF_MEMORY) +
+                              ") simulated allocator exhaustion";
+        CATCH_CHECK(svs_error_get_message(error) == expected);
 
         svs_index_free(index);
     }
@@ -422,6 +427,12 @@ CATCH_TEST_CASE("C API Stream Save and Load", "[c_api][index][stream]") {
         svs_index_h loaded = svs_index_load_stream(builder, &fail_stream, error);
         CATCH_REQUIRE(loaded == nullptr);
         CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_OUT_OF_MEMORY);
+        const auto expected = "Stream read callback failed: (" +
+                              std::to_string(SVS_ERROR_OUT_OF_MEMORY) +
+                              ") simulated allocator exhaustion";
+        CATCH_CHECK(svs_error_get_message(error) == expected);
+
+        CATCH_CHECK(svs_index_load_stream(builder, &fail_stream, nullptr) == nullptr);
     }
 
     CATCH_SECTION("Short reads and EOF on load") {
