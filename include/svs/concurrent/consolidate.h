@@ -117,10 +117,10 @@ class GraphConsolidator {
     }
 
     ///
-    /// Add all neighbors and neighbor-of-deleted-neighbors to the set `all_candidates`.
-    /// When a deleted neighbor leads only to ineligible vertices (or `src`), read their
-    /// neighbors too, level by level, until a level gives an eligible vertex. This keeps
-    /// a route out of `src`, e.g. for a deleted entry point.
+    /// Collect the retained neighbors of `src`. For each removed neighbor, follow
+    /// every branch through ineligible vertices and collect the eligible neighbors it
+    /// reaches. An exit on one branch can lead back toward `src` while another branch
+    /// is the only route to surviving vertices.
     ///
     /// @param all_candidates In-out parameter. After this function call, `all_candidates`
     ///        will contain the full set of neighbor candidate indices.
@@ -149,9 +149,7 @@ class GraphConsolidator {
                     visited.erase(v);
                 }
                 walk.clear();
-                bool found = false;
                 size_t next = 0;
-                size_t level_end = 0;
                 for (I node = dst;;) {
                     // SeqLock retry: a concurrent consolidate may be writing node's
                     // neighbors if node is not deleted in the other consolidate's view.
@@ -163,11 +161,10 @@ class GraphConsolidator {
                         }
                         const auto& others = graph_.get_node(node);
                         // A new neighbor must be eligible: another consolidation may
-                        // already have collected the in-neighbors of a Deleted one.
+                        // already have collected the in-neighbors of a claimed one.
                         for (auto other : others) {
                             if (eligible(other)) {
                                 all_candidates.insert(other);
-                                found = found || other != src;
                             } else if (other != src && visited.insert(other).second) {
                                 walk.push_back(other);
                             }
@@ -177,11 +174,8 @@ class GraphConsolidator {
                         }
                         svs::detail::pause();
                     }
-                    if (next == level_end) {
-                        if (found || next == walk.size()) {
-                            break;
-                        }
-                        level_end = walk.size();
+                    if (next == walk.size()) {
+                        break;
                     }
                     node = walk[next++];
                 }
@@ -210,7 +204,7 @@ class GraphConsolidator {
         for (auto dst : all_candidates) {
             if (is_deleted(dst)) {
                 // The walk cannot collect a candidate that fails both predicates.
-                // If it was reclaimed since collection, retry through its retained list.
+                // If it became ineligible, retry through its retained list.
                 if (!eligible(dst)) {
                     return false;
                 }
@@ -244,19 +238,19 @@ class GraphConsolidator {
         for (auto i : local_ids) {
             I src = global_ids[i];
 
+            // The source may have been claimed since the work set was gathered.
+            auto node_lock = graph_.lock_node(src);
             if (is_deleted(src)) {
                 continue;
             }
 
-            // Protect the complete read/prune/write, not just the final stores.
-            auto node_lock = graph_.lock_node(src);
             const auto& neighbors = graph_.get_node(src);
             if (std::none_of(neighbors.begin(), neighbors.end(), is_deleted)) {
                 continue;
             }
 
             const auto& src_data = accessor(data_, src);
-            // A concurrent deletion can invalidate the neighbor that stopped the walk.
+            // A concurrent deletion can invalidate a candidate before publication.
             // Keep the old edges until the replacement can be published in full.
             for (;;) {
                 populate_candidates(
@@ -320,7 +314,6 @@ class GraphConsolidator {
                 }
             }
             reverse_edges->collect(lib::narrow_cast<I>(d), work, is_deleted);
-            reverse_edges->reset_node(lib::narrow_cast<I>(d));
         }
         return std::vector<I>(work.begin(), work.end());
     }
@@ -334,15 +327,17 @@ class GraphConsolidator {
     ) {
         const size_t num_work = work_ids.size();
         const size_t update_batch_size = std::min(params_.update_batch_size, num_work);
-        const size_t thread_batch_size = 500;
+        const size_t num_threads = threadpool_.size();
 
-        threads::SequentialTLS<ConsolidateThreadLocal<I>> tls{threadpool_.size()};
+        threads::SequentialTLS<ConsolidateThreadLocal<I>> tls{num_threads};
 
         size_t start = 0;
         while (start < num_work) {
             size_t stop = std::min(num_work, start + update_batch_size);
             auto global_ids = std::span<const I>(work_ids).subspan(start, stop - start);
             threads::UnitRange<size_t> local_range{0, global_ids.size()};
+            const size_t thread_batch_size =
+                std::min<size_t>(500, lib::div_round_up(global_ids.size(), num_threads));
 
             threads::parallel_for(
                 threadpool_,
@@ -367,14 +362,35 @@ class GraphConsolidator {
     /// Reverse-edge-driven consolidation: process only the in-neighbors of the deleted
     /// nodes `deleted_ids`, discovered via the graph's reverse-edge index.
     /// `eligible` returns `true` if a vertex may get a new edge.
+    /// With worker-local `scratch`, repair the sources inline to avoid a nested pool
+    /// dispatch.
     ///
     template <typename DeletedSet, typename Deleted, typename Eligible>
     void operator()(
-        const DeletedSet& deleted_ids, const Deleted& is_deleted, const Eligible& eligible
+        const DeletedSet& deleted_ids,
+        const Deleted& is_deleted,
+        const Eligible& eligible,
+        scratch_type* scratch = nullptr
     ) {
         auto work_ids = gather_work_set(deleted_ids, is_deleted);
         assert(int(work_ids.size()) > -1);
-        run_driver(work_ids, is_deleted, eligible);
+        if (scratch == nullptr) {
+            run_driver(work_ids, is_deleted, eligible);
+        } else if (!work_ids.empty()) {
+            generate_updates(
+                std::span<const I>{work_ids},
+                {0, work_ids.size()},
+                *scratch,
+                is_deleted,
+                eligible
+            );
+        }
+        // A failed repair needs its incoming edges for retry.
+        for (auto d : deleted_ids) {
+            if (is_deleted(d)) {
+                graph_.reverse_edges()->reset_node(lib::narrow_cast<I>(d));
+            }
+        }
     }
 
     ///
@@ -441,6 +457,7 @@ void consolidate(
 /// Reverse-edge-driven consolidation over an explicit deleted set `deleted_ids`. Requires
 /// `graph.reverse_edges() != nullptr`; only the in-neighbors of `deleted_ids` are visited.
 /// `eligible` returns `true` if a vertex may get a new edge.
+/// See `GraphConsolidator::operator()` for the worker-local `scratch` contract.
 ///
 template <
     graphs::MemoryGraph Graph,
@@ -460,11 +477,12 @@ void consolidate(
     const Distance& distance,
     const DeletedSet& deleted_ids,
     Deleted&& is_deleted,
-    const Eligible& eligible
+    const Eligible& eligible,
+    ConsolidateThreadLocal<typename Graph::index_type>* scratch = nullptr
 ) {
     ConsolidationParameters params{200'000, prune_to, max_candidate_pool_size, alpha};
     auto consolidator = GraphConsolidator{graph, data, threadpool, distance, params};
-    consolidator(deleted_ids, is_deleted, eligible);
+    consolidator(deleted_ids, is_deleted, eligible, scratch);
 }
 
 } // namespace svs::index::vamana::concurrent

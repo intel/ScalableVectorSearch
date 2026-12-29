@@ -57,10 +57,13 @@ RegularSlot to_regular_slot(cc::SlotMetadata s) {
             return RegularSlot::Valid;
         case cc::SlotMetadata::Deleted:
             return RegularSlot::Deleted;
-        case cc::SlotMetadata::Pending:
-            break;
+        default:
+            // Prebuilt headers may predate Consolidating. Reject all transient states.
+            throw ANNEXCEPTION(
+                "Cannot convert slot state {}. Expected Empty, Valid or Deleted",
+                cc::name(s)
+            );
     }
-    throw ANNEXCEPTION("Cannot convert an index with in-flight insertions");
 }
 
 cc::SlotMetadata to_concurrent_slot(RegularSlot s) {
