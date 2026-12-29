@@ -64,6 +64,7 @@ struct AddFailures {
     TrackingAllocator memory;
     Failure scenario;
     size_t remaining = 0;
+    std::function<void()> before_job;
     std::function<void()> on_failure;
     std::string rejection;
     bool fail_formatting = false;
@@ -88,6 +89,10 @@ struct AddFailures {
         try {
             state.pool.parallel_for(
                 [&](size_t i) {
+                    if (state.before_job) {
+                        // The callback can submit another job to this pool.
+                        std::exchange(state.before_job, {})();
+                    }
                     if (state.scenario == Failure::JobHeap && state.remaining) {
                         // Only count allocations inside SVS. Each call waits for its
                         // single job, so the next worker can resume the countdown.
@@ -788,6 +793,65 @@ CATCH_TEST_CASE(
         check_index();
     }
     CATCH_FAIL("consolidation allocation sweep did not finish");
+}
+
+CATCH_TEST_CASE(
+    "C API retries a failed full consolidation overlapping a deletion task",
+    "[c_api][index][dynamic][sync][exceptions]"
+) {
+    constexpr size_t first = full_block;
+    constexpr size_t second = full_block + 1;
+    for (size_t n = 1; n < kMaxAllocations; ++n) {
+        CATCH_CAPTURE(n);
+        AddFixture test{Failure::JobHeap, full_block};
+        auto index = test.owner.get();
+        auto error = test.fx.error;
+        for (auto id : {first, second}) {
+            CATCH_REQUIRE(
+                svs_index_dynamic_add_points(index, test.point(id), &id, 1, nullptr, error)
+            );
+        }
+        CATCH_REQUIRE(svs_index_dynamic_delete_points(index, &first, 1, nullptr, error));
+        std::unique_ptr<svs_task, decltype(&svs_task_drop)> task{
+            svs_task_create_points_deletion(index, &second, 1, nullptr, error),
+            svs_task_drop};
+        CATCH_REQUIRE(task != nullptr);
+
+        // Pause the deletion task after it selects the second slot. The other
+        // worker can then fail while consolidating both slots in a full pass.
+        bool injected = false;
+        bool ok = false;
+        test.failures.before_job = [&] {
+            injected =
+                test.inject(n, [&] { ok = svs_index_dynamic_consolidate(index, error); });
+        };
+        // Keep the full pass's error intact when the deletion task resumes.
+        CATCH_REQUIRE(svs_task_complete(task.get(), nullptr));
+        task.release();
+        if (!injected) {
+            CATCH_REQUIRE(ok);
+            CATCH_REQUIRE(n > 1);
+            return;
+        }
+        CATCH_REQUIRE_FALSE(ok);
+        CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_OUT_OF_MEMORY);
+
+        auto check_index = [&] {
+            test.check_live_points(full_block);
+            for (size_t id = 0; id < full_block; ++id) {
+                CATCH_CAPTURE(id);
+                const auto found = test.search(test.point(id));
+                CATCH_REQUIRE_THAT(found, Catch::Matchers::Contains(id));
+                for (auto result : found) {
+                    CATCH_REQUIRE(result < full_block);
+                }
+            }
+        };
+        check_index();
+        CATCH_REQUIRE(svs_index_dynamic_consolidate(index, error));
+        check_index();
+    }
+    CATCH_FAIL("overlapping consolidation allocation sweep did not finish");
 }
 
 CATCH_TEST_CASE(
