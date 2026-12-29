@@ -21,11 +21,14 @@
 #include "catch2/catch_test_macros.hpp"
 
 // Standard library
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -114,6 +117,43 @@ inline void generate_random_test_data(
     for (auto& x : data) {
         x = dist(rng);
     }
+}
+
+// In-memory sink/source backing the stream interface tests, capped at `max_read` per call
+// so tests can force short reads.
+struct MemoryStream {
+    std::vector<char> bytes;
+    size_t pos = 0;
+    size_t max_read = std::numeric_limits<size_t>::max();
+};
+
+inline size_t memory_stream_read(void* self, void* buf, size_t n, svs_error_h /*out_err*/) {
+    auto* stream = static_cast<MemoryStream*>(self);
+    size_t remaining = stream->bytes.size() - stream->pos;
+    size_t to_copy = std::min({n, remaining, stream->max_read});
+    std::memcpy(buf, stream->bytes.data() + stream->pos, to_copy);
+    stream->pos += to_copy;
+    return to_copy;
+}
+
+inline bool
+memory_stream_write(void* self, const void* buf, size_t n, svs_error_h /*out_err*/) {
+    auto* stream = static_cast<MemoryStream*>(self);
+    const auto* src = static_cast<const char*>(buf);
+    stream->bytes.insert(stream->bytes.end(), src, src + n);
+    return true;
+}
+
+// Cancel interface state: counts its polls and returns true from poll number
+// `cancel_after` + 1.
+struct CancelState {
+    std::atomic<size_t> calls{0};
+    size_t cancel_after = static_cast<size_t>(-1);
+};
+
+inline bool cancel_after_polls(void* self) {
+    auto* state = static_cast<CancelState*>(self);
+    return state->calls.fetch_add(1) >= state->cancel_after;
 }
 
 // Sequential threadpool for testing

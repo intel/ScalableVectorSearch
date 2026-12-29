@@ -919,6 +919,36 @@ SVS_API svs_algorithm_h svs_algorithm_create_vamana(
     svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Create a Flat (exhaustive search) algorithm configuration
+/// @details An index created with a Flat algorithm compares every query with every
+/// stored vector. It supports:
+/// - svs_index_build, svs_index_load, svs_index_load_stream, svs_index_save and
+///   svs_index_save_stream;
+/// - svs_index_search_topk with a cancel interface and without an ID filter;
+/// - svs_index_get_distance, svs_index_get_size, svs_index_get_all_ids,
+///   svs_index_get_num_threads, svs_index_set_num_threads and
+///   svs_index_get_search_params.
+///
+/// With a Flat algorithm the following fail with SVS_ERROR_NOT_IMPLEMENTED:
+/// svs_index_search_topk with an ID filter, svs_index_search_range,
+/// svs_index_reconstruct, svs_index_get_memory_usage, svs_index_get_memory_breakdown,
+/// the svs_index_builder_estimate_* functions, the svs_index_convert* functions, the
+/// functions that create a dynamic index (svs_index_build_dynamic,
+/// svs_index_load_dynamic, svs_index_load_stream_dynamic and their @c _ex variants),
+/// and the creation of an index by a builder with LeanVec storage.
+/// @param data_batch_size Default number of stored vectors a search scans at a time; all
+/// threads of the index work on the same batch. 0 selects the library default
+/// @param query_batch_size Default number of queries a thread takes at a time. 0 divides
+/// the queries of each search evenly among the threads of the index
+/// @param out_err An optional error handle to capture errors
+/// @return A handle to the created Flat algorithm
+/// @remarks The batch sizes are the search parameters of an index created with this
+/// algorithm: a search given NULL search parameters uses them, and
+/// svs_index_get_search_params returns them. They do not change the search results.
+SVS_API svs_algorithm_h svs_algorithm_create_flat(
+    size_t data_batch_size, size_t query_batch_size, svs_error_h out_err /*=NULL*/
+);
+
 /// @brief Get algorithm type from an algorithm handle
 /// @param algorithm The algorithm handle
 /// @param out_type Pointer to store the retrieved algorithm type
@@ -1014,6 +1044,19 @@ SVS_API svs_search_params_h svs_search_params_create_vamana(
     size_t search_window_size, svs_error_h out_err /*=NULL*/
 );
 
+/// @brief Create Flat search parameters
+/// @param data_batch_size Number of stored vectors a search scans at a time; 0 selects
+/// the library default
+/// @param query_batch_size Number of queries a thread takes at a time; 0 divides the
+/// queries of each search evenly among the threads of the index
+/// @param out_err An optional error handle to capture errors
+/// @return A handle to the created Flat search parameters
+/// @remarks See svs_algorithm_create_flat for the batch sizes. The handle has no setters
+/// for them: create another handle to search with other sizes.
+SVS_API svs_search_params_h svs_search_params_create_flat(
+    size_t data_batch_size, size_t query_batch_size, svs_error_h out_err /*=NULL*/
+);
+
 /// @brief Free the search parameters handle
 /// @param params The search parameters handle to free
 SVS_API void svs_search_params_free(svs_search_params_h params);
@@ -1030,6 +1073,9 @@ SVS_API void svs_search_params_free(svs_search_params_h params);
 /// true when the call starts (and the call is otherwise valid), no search is run and
 /// @c out_results holds no results. The call is reported cancelled only if the interface
 /// returned true during the call.
+/// A Flat index polls the interface at call start, for every stored vector a thread
+/// scans and once when the scan ends; a cancelled search of a Flat index holds no
+/// results.
 /// @note @p params must not be modified (including by another call to this function)
 /// while a search using it is running; handles are not internally synchronized.
 /// @param params The search parameters handle
@@ -1071,6 +1117,30 @@ SVS_API bool svs_search_params_vamana_get_buffer_capacity(
 /// size
 SVS_API bool svs_search_params_vamana_set_buffer_capacity(
     svs_search_params_h params, size_t buffer_capacity, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the data batch size of Flat search parameters
+/// @param params The Flat search parameters handle
+/// @param out_data_batch_size Pointer to store the data batch size; 0 means the library
+/// default (see svs_algorithm_create_flat)
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if params or out_data_batch_size is NULL, or if
+/// params is not Flat search parameters
+SVS_API bool svs_search_params_flat_get_data_batch_size(
+    svs_search_params_h params, size_t* out_data_batch_size, svs_error_h out_err /*=NULL*/
+);
+
+/// @brief Get the query batch size of Flat search parameters
+/// @param params The Flat search parameters handle
+/// @param out_query_batch_size Pointer to store the query batch size; 0 means an even
+/// division among threads (see svs_algorithm_create_flat)
+/// @param out_err An optional error handle to capture errors
+/// @return true on success, false on failure
+/// @error SVS_ERROR_INVALID_ARGUMENT if params or out_query_batch_size is NULL, or if
+/// params is not Flat search parameters
+SVS_API bool svs_search_params_flat_get_query_batch_size(
+    svs_search_params_h params, size_t* out_query_batch_size, svs_error_h out_err /*=NULL*/
 );
 
 /// @brief Get the number of search iterations ahead for which candidate vectors are
@@ -1739,6 +1809,10 @@ SVS_API bool svs_index_get_all_ids(
 /// @return true on success, false on failure
 /// @error SVS_ERROR_INVALID_ARGUMENT if caller-owned buffers in @p out_results hold
 /// fewer than @p num_queries + 1 offsets or @p num_queries * @p k results
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p search_params were created for another
+/// algorithm than the one of @p index
+/// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a Flat index and @p id_filter is not
+/// NULL
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a dynamic index with
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
 /// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
@@ -1804,6 +1878,9 @@ SVS_API bool svs_index_search_topk(
 /// @error SVS_ERROR_INVALID_ARGUMENT if @p radius is not greater than 0
 /// @error SVS_ERROR_INVALID_ARGUMENT if caller-owned buffers in @p out_results are too
 /// small for the results; @p out_results is left unchanged
+/// @error SVS_ERROR_INVALID_ARGUMENT if @p search_params were created for another
+/// algorithm than the one of @p index
+/// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a Flat index
 /// @error SVS_ERROR_NOT_IMPLEMENTED if @p index is a dynamic index with
 /// SVS_SYNC_KIND_FINE_GRAIN and @p num_queries is greater than 1
 /// @error SVS_ERROR_CANCELLED if the cancel interface of @p search_params returned true;
@@ -2055,16 +2132,17 @@ SVS_API bool svs_index_set_num_threads(
     svs_index_h index, size_t num_threads, svs_error_h out_err /*=NULL*/
 );
 
-/// @brief Get the search window size, search buffer capacity and prefetch settings the
-/// index currently uses by default
+/// @brief Get the search parameters the index currently uses by default: the search
+/// window size, search buffer capacity and prefetch settings of a Vamana index, or the
+/// batch sizes of a Flat index
 /// @param index The index handle
 /// @param out_err An optional error handle to capture errors
 /// @return A new search parameters handle, to be freed with svs_search_params_free, or
 /// NULL on failure
-/// @remarks Unlike parameters from svs_search_params_create_vamana, the returned handle
-/// carries the index's prefetch settings; see svs_search_params_get_prefetch_lookahead.
-/// Other search settings of the index are not carried, so a search with the handle uses
-/// the searched index's own.
+/// @remarks Unlike parameters from svs_search_params_create_vamana, the handle returned
+/// for a Vamana index carries the index's prefetch settings; see
+/// svs_search_params_get_prefetch_lookahead. Other search settings of the index are not
+/// carried, so a search with the handle uses the searched index's own.
 /// @error On failure, if out_err is provided, it will contain:
 /// - SVS_ERROR_INVALID_ARGUMENT if index is NULL
 /// - SVS_ERROR_RUNTIME for other runtime failures

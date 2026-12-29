@@ -24,6 +24,7 @@
 #include <svs/concepts/data.h>
 #include <svs/core/data/simple.h>
 #include <svs/core/distance.h>
+#include <svs/extensions/flat/scalar.h>
 #include <svs/extensions/vamana/scalar.h>
 #include <svs/lib/datatype.h>
 #include <svs/lib/dispatcher.h>

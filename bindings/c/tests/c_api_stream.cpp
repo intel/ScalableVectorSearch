@@ -38,30 +38,6 @@ namespace {
 // API, so tests that depend on it hardcode the value.
 constexpr size_t STREAM_BUFFER_SIZE = 64 * 1024;
 
-// In-memory sink/source backing the stream interface tests, capped at `max_read` per call
-// so tests can force short reads.
-struct MemoryStream {
-    std::vector<char> bytes;
-    size_t pos = 0;
-    size_t max_read = std::numeric_limits<size_t>::max();
-};
-
-size_t memory_stream_read(void* self, void* buf, size_t n, svs_error_h /*out_err*/) {
-    auto* stream = static_cast<MemoryStream*>(self);
-    size_t remaining = stream->bytes.size() - stream->pos;
-    size_t to_copy = std::min({n, remaining, stream->max_read});
-    std::memcpy(buf, stream->bytes.data() + stream->pos, to_copy);
-    stream->pos += to_copy;
-    return to_copy;
-}
-
-bool memory_stream_write(void* self, const void* buf, size_t n, svs_error_h /*out_err*/) {
-    auto* stream = static_cast<MemoryStream*>(self);
-    const auto* src = static_cast<const char*>(buf);
-    stream->bytes.insert(stream->bytes.end(), src, src + n);
-    return true;
-}
-
 bool always_fail_write(
     void* /*self*/, const void* /*buf*/, size_t /*n*/, svs_error_h /*out_err*/
 ) {

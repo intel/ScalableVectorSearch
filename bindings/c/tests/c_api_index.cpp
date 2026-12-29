@@ -1882,20 +1882,6 @@ CATCH_TEST_CASE(
     svs_error_free(error);
 }
 
-namespace {
-// Cancel interface state: counts its polls and returns true from poll number
-// `cancel_after` + 1.
-struct CancelState {
-    std::atomic<size_t> calls{0};
-    size_t cancel_after = static_cast<size_t>(-1);
-};
-
-bool cancel_after_polls(void* self) {
-    auto* state = static_cast<CancelState*>(self);
-    return state->calls.fetch_add(1) >= state->cancel_after;
-}
-} // namespace
-
 CATCH_TEST_CASE("C API Search Cancel Interface", "[c_api][index][search][cancel]") {
     const size_t NUM_VECTORS = 1000;
     const size_t NUM_QUERIES = 5;

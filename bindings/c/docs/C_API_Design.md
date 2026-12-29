@@ -315,7 +315,7 @@ svs_index_h index = svs_index_build_dynamic_ex(
 ```
 
 **Future Extensions:**
-- Additional algorithms (Flat, IVF)
+- Additional algorithms (IVF)
 
 ### 2. Index Builder
 
@@ -350,7 +350,8 @@ plan capacity up front:
   search would use for a given query count, neighbor count, search parameters, and
   optional ID filter (a non-zero `filter_rate` is factored into the estimate).
 
-Estimates are approximate and currently supported for the Vamana algorithm.
+Estimates are approximate and currently supported for the Vamana algorithm; a builder
+with another algorithm fails them with `SVS_ERROR_NOT_IMPLEMENTED`.
 
 ### 3. Algorithm Configuration
 
@@ -363,9 +364,13 @@ Defines the search algorithm and its parameters.
   - Default search window size
   - Alpha parameter (pruning threshold)
   - Search history mode
+- **Flat** - Exhaustive brute-force search, static index only
+  - Default data and query batch sizes of a search
+
+A function that an algorithm does not support fails with `SVS_ERROR_NOT_IMPLEMENTED`;
+`svs_algorithm_create_flat()` lists what a Flat index supports.
 
 **Future Support:**
-- **Flat** - Exhaustive brute-force search
 - **IVF** - Inverted file with clustering
 
 ### 4. Storage Configuration
@@ -522,6 +527,14 @@ Configures runtime search behavior (algorithm-specific).
   - Smaller values: faster but less accurate
   - Typically 50-200 for good recall
 
+**Flat Search Parameters:**
+- **Data batch size** and **query batch size** - How the scan is split among the
+  threads; they change the speed of a search, not its results. 0 leaves the choice to
+  the library.
+
+Search parameters belong to one algorithm: a search with parameters created for another
+algorithm than the one of the index fails with `SVS_ERROR_INVALID_ARGUMENT`.
+
 **Usage:**
 ```c
 svs_search_results_t results = SVS_INIT_SEARCH_RESULTS();
@@ -537,6 +550,15 @@ svs_search_params_free(params);
 svs_index_search_topk(
     index, queries, num_queries, k, &results, NULL, NULL, err
 );
+
+// A Flat index takes Flat search parameters
+svs_search_params_h flat_params = svs_search_params_create_flat(
+    /*data_batch_size=*/0, /*query_batch_size=*/0, err
+);
+svs_index_search_topk(
+    flat_index, queries, num_queries, k, &results, flat_params, NULL, err
+);
+svs_search_params_free(flat_params);
 
 // Range search: rows have a variable length, read them with svs_search_results_row()
 svs_index_search_range(
@@ -585,7 +607,7 @@ A search cut short fails, and its results are valid:
 
 | Cut short by | Error code | Rows |
 |---|---|---|
-| the cancel interface, during the search | `SVS_ERROR_CANCELLED` | neighbors found so far |
+| the cancel interface, during the search | `SVS_ERROR_CANCELLED` | neighbors found so far; empty for a Flat index |
 | the cancel interface, already set at call start | `SVS_ERROR_CANCELLED` | empty, nothing searched |
 | the filter hit rate, during the search | `SVS_ERROR_FILTER_TOO_STRICT` | neighbors found so far |
 
@@ -742,9 +764,9 @@ for full signatures, parameters, and Doxygen documentation.
 |-------|---------------|
 | **Version** | `svs_get_version`, `svs_get_version_string` |
 | **Error** | `svs_error_create` / `_free` / `_set` / `_ok` / `_get_code` / `_get_message` |
-| **Algorithm** | `svs_algorithm_create_vamana`, `svs_algorithm_get_type`, `svs_algorithm_vamana_{get,set}_{alpha,graph_degree,build_window_size,use_search_history}`, `svs_algorithm_free` |
+| **Algorithm** | `svs_algorithm_create_{vamana,flat}`, `svs_algorithm_get_type`, `svs_algorithm_vamana_{get,set}_{alpha,graph_degree,build_window_size,use_search_history}`, `svs_algorithm_free` |
 | **Storage** | `svs_storage_create_{simple,sq,lvq,leanvec}`, `svs_storage_get_kind`, `svs_storage_free` |
-| **Search params** | `svs_search_params_create_vamana`, `svs_search_params_vamana_get_window_size`, `svs_search_params_vamana_{get,set}_buffer_capacity`, `svs_search_params_get_prefetch_{lookahead,step}`, `svs_search_params_set_prefetch`, `svs_search_params_free` |
+| **Search params** | `svs_search_params_create_{vamana,flat}`, `svs_search_params_flat_get_{data,query}_batch_size`, `svs_search_params_vamana_get_window_size`, `svs_search_params_vamana_{get,set}_buffer_capacity`, `svs_search_params_get_prefetch_{lookahead,step}`, `svs_search_params_set_prefetch`, `svs_search_params_free` |
 | **Builder** | `svs_index_builder_create`, `svs_index_builder_set_{storage,threadpool,threadpool_custom,allocator,allocator_custom}`, `svs_index_builder_free` |
 | **Memory estimation** | `svs_index_builder_estimate_memory`, `svs_index_builder_estimate_memory_dynamic[_ex]`, `svs_index_builder_estimate_search_memory`, `svs_index_builder_estimate_search_memory_dynamic[_ex]`, `svs_index_builder_get_default_blocksize_bytes` |
 | **Index lifecycle** | `svs_index_build`, `svs_index_build_dynamic[_ex]`, `svs_index_convert`, `svs_index_convert_dynamic[_ex]`, `svs_index_load`, `svs_index_load_dynamic[_ex]`, `svs_index_load_stream`, `svs_index_load_stream_dynamic[_ex]`, `svs_index_save`, `svs_index_save_stream`, `svs_index_free` |
@@ -777,3 +799,4 @@ for full signatures, parameters, and Doxygen documentation.
   - [`dynamic.c`](../../../examples/c/dynamic.c) – dynamic index with add / delete / consolidate
   - [`save_load.c`](../../../examples/c/save_load.c) – persisting and reloading indices from disk
   - [`save_load_stream.c`](../../../examples/c/save_load_stream.c) – stream-based index save and load
+  - [`flat.c`](../../../examples/c/flat.c) – exhaustive search with a Flat index

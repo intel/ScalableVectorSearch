@@ -33,12 +33,14 @@ set(SVS_C_API_HEADERS
 
 set(SVS_C_API_SOURCES
     src/algorithm.hpp
+    src/algorithm_flat.hpp
     src/algorithm_vamana.hpp
     src/dispatcher_concurrent_vamana.hpp
     src/dispatcher_dynamic_vamana_copy.hpp
     src/error.hpp
     src/filtered_search.hpp
     src/index.hpp
+    src/index_flat.hpp
     src/index_vamana.hpp
     src/index_builder.hpp
     src/leanvec_training_data.hpp
@@ -50,15 +52,18 @@ set(SVS_C_API_SOURCES
     src/types_support.hpp
 
     src/algorithm.cpp
+    src/algorithm_flat.cpp
     src/algorithm_vamana.cpp
     src/error.cpp
     src/svs_c.cpp
+    src/dispatcher_flat.cpp
     src/dispatcher_vamana.cpp
     src/dispatcher_dynamic_vamana.cpp
     src/dispatcher_concurrent_vamana.cpp
     src/leanvec_training_data.cpp
     src/data_builder.cpp
     src/index_builder.cpp
+    src/index_flat.cpp
     src/index_vamana.cpp
 )
 

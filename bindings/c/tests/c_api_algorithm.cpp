@@ -197,3 +197,57 @@ CATCH_TEST_CASE("C API Vamana Algorithm", "[c_api][algorithm][vamana]") {
         svs_error_free(error);
     }
 }
+
+CATCH_TEST_CASE("C API Flat Algorithm", "[c_api][algorithm][flat]") {
+    svs_error_h error = svs_error_create();
+
+    CATCH_SECTION("Flat Algorithm Creation") {
+        // (0, 0) leaves both batch sizes to the library.
+        for (size_t batch_size : {size_t{0}, size_t{1000}}) {
+            svs_algorithm_h algorithm =
+                svs_algorithm_create_flat(batch_size, batch_size, error);
+            CATCH_REQUIRE(algorithm != nullptr);
+            CATCH_REQUIRE(svs_error_ok(error) == true);
+
+            svs_algorithm_type_t type = SVS_ALGORITHM_TYPE_VAMANA;
+            CATCH_REQUIRE(svs_algorithm_get_type(algorithm, &type, error));
+            CATCH_REQUIRE(type == SVS_ALGORITHM_TYPE_FLAT);
+
+            svs_algorithm_free(algorithm);
+        }
+
+        svs_algorithm_h algorithm = svs_algorithm_create_flat(0, 0, nullptr);
+        CATCH_REQUIRE(algorithm != nullptr);
+        svs_algorithm_free(algorithm);
+    }
+
+    CATCH_SECTION("Vamana accessors reject a Flat algorithm") {
+        svs_algorithm_h algorithm = svs_algorithm_create_flat(0, 0, error);
+        CATCH_REQUIRE(algorithm != nullptr);
+
+        float alpha = 0.0f;
+        size_t value = 0;
+        bool flag = false;
+        auto require_rejected = [&](bool ok) {
+            CATCH_REQUIRE_FALSE(ok);
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        };
+        require_rejected(svs_algorithm_vamana_get_alpha(algorithm, &alpha, error));
+        require_rejected(svs_algorithm_vamana_set_alpha(algorithm, 1.2f, error));
+        require_rejected(svs_algorithm_vamana_get_graph_degree(algorithm, &value, error));
+        require_rejected(svs_algorithm_vamana_set_graph_degree(algorithm, 32, error));
+        require_rejected(
+            svs_algorithm_vamana_get_build_window_size(algorithm, &value, error)
+        );
+        require_rejected(svs_algorithm_vamana_set_build_window_size(algorithm, 64, error));
+        require_rejected(
+            svs_algorithm_vamana_get_use_search_history(algorithm, &flag, error)
+        );
+        require_rejected(svs_algorithm_vamana_set_use_search_history(algorithm, true, error)
+        );
+
+        svs_algorithm_free(algorithm);
+    }
+
+    svs_error_free(error);
+}
