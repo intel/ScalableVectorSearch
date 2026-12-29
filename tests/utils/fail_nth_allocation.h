@@ -86,6 +86,12 @@ class FailNthAllocation {
 void* operator new(std::size_t size) {
     return counted_allocate(size, alignof(std::max_align_t));
 }
+// Some runtimes bypass the throwing overload for new (std::nothrow).
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return counted_allocate(size, alignof(std::max_align_t));
+    } catch (const std::bad_alloc&) { return nullptr; }
+}
 void* operator new[](std::size_t size) {
     return counted_allocate(size, alignof(std::max_align_t));
 }
