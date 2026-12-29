@@ -46,6 +46,19 @@ template <svs::HasDataType T> struct AsTypeList<T> {
     using type = lib::Types<T>;
 };
 
+/// Throws for a query type that a manager does not accept. A type of its own rather than a
+/// lambda in `ManagerImpl::dispatch_queries`, so that all managers accepting the same query
+/// types share one copy of it.
+template <lib::TypeList QueryTypes> struct ThrowUnsupportedQueryType {
+    [[noreturn]] SVS_NOINLINE void operator()(svs::DataType data_type) const {
+        throw ANNEXCEPTION(
+            "Unsupported datatype! Got: {}. Expected one of: {}.",
+            data_type,
+            fmt::join(QueryTypes::data_types(), ", ")
+        );
+    }
+};
+
 }; // namespace detail
 
 /// @brief Convert a query-type definition to a `svs::lib::Types` type.
@@ -189,13 +202,7 @@ class ManagerImpl : public ManagerInterface<IFace> {
                 const auto view = data::ConstSimpleDataView<T>(data);
                 f(view);
             },
-            [&](svs::DataType data_type) {
-                throw ANNEXCEPTION(
-                    "Unsupported datatype! Got: {}. Expected one of: {}.",
-                    data_type,
-                    fmt::join(QueryTypes::data_types(), ", ")
-                );
-            }
+            detail::ThrowUnsupportedQueryType<QueryTypes>{}
         );
     }
 

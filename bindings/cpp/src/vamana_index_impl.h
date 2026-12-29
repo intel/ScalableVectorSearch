@@ -213,6 +213,13 @@ class VamanaIndexImpl {
         IDFilter* filter = nullptr,
         IDGrouper* grouper = nullptr
     ) const {
+        // Primary-only LeanVec has no secondary data to correct the reduced-dimension
+        // distances, so they cannot be compared against the radius.
+        if (storage::is_leanvec_primary_only_storage(storage_kind_)) {
+            throw StatusException{
+                ErrorCode::NOT_IMPLEMENTED,
+                "Range search is not supported for primary-only LeanVec storage"};
+        }
         if (radius <= 0) {
             throw StatusException{
                 ErrorCode::INVALID_ARGUMENT, "radius must be greater than 0"};
@@ -621,6 +628,18 @@ struct VamanaIndexLeanVecImpl : public VamanaIndexImpl {
             case StorageKind::LeanVec8x8:
                 return f(
                     storage::StorageType<StorageKind::LeanVec8x8, allocator_type>{},
+                    std::forward<Args>(args)...
+                );
+            case StorageKind::LeanVecLVQ4PrimaryOnly:
+                return f(
+                    storage::
+                        StorageType<StorageKind::LeanVecLVQ4PrimaryOnly, allocator_type>{},
+                    std::forward<Args>(args)...
+                );
+            case StorageKind::LeanVecLVQ8PrimaryOnly:
+                return f(
+                    storage::
+                        StorageType<StorageKind::LeanVecLVQ8PrimaryOnly, allocator_type>{},
                     std::forward<Args>(args)...
                 );
             default:
