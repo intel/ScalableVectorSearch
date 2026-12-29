@@ -691,7 +691,7 @@ CATCH_TEST_CASE("C API Stream Save and Load", "[c_api][index][stream]") {
         svs_index_free(index);
     }
 
-    CATCH_SECTION("Dynamic stream load with sync kind") {
+    CATCH_SECTION("Dynamic directory and stream loads with sync kind") {
         std::vector<size_t> ids(NUM_VECTORS);
         std::iota(ids.begin(), ids.end(), size_t{0});
         const size_t BLOCK_SIZE = 1024 * 1024;
@@ -733,6 +733,37 @@ CATCH_TEST_CASE("C API Stream Save and Load", "[c_api][index][stream]") {
         CATCH_REQUIRE(svs_index_dynamic_get_sync_kind(loaded, &kind, error));
         CATCH_REQUIRE(kind == SVS_SYNC_KIND_NONE);
         svs_index_free(loaded);
+
+        TempDir dir;
+        CATCH_REQUIRE(svs_index_save(index, dir.string().c_str(), error));
+        svs_index_builder_h smaller_builder = svs_index_builder_create(
+            SVS_DISTANCE_METRIC_EUCLIDEAN, DIMENSION - 1, algorithm, error
+        );
+        CATCH_REQUIRE(smaller_builder != nullptr);
+        CATCH_REQUIRE(svs_index_builder_set_threadpool(
+            smaller_builder, SVS_THREADPOOL_KIND_SINGLE_THREAD, 1, error
+        ));
+
+        for (auto sync_kind :
+             {SVS_SYNC_KIND_NONE, SVS_SYNC_KIND_GLOBAL, SVS_SYNC_KIND_FINE_GRAIN}) {
+            CATCH_CAPTURE(sync_kind);
+            params.sync_kind = sync_kind;
+            CATCH_REQUIRE(
+                svs_index_load_dynamic_ex(
+                    smaller_builder, dir.string().c_str(), &params, error
+                ) == nullptr
+            );
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+
+            stream.pos = 0;
+            CATCH_REQUIRE(
+                svs_index_load_stream_dynamic_ex(
+                    smaller_builder, &in_stream, &params, error
+                ) == nullptr
+            );
+            CATCH_REQUIRE(svs_error_get_code(error) == SVS_ERROR_INVALID_ARGUMENT);
+        }
+        svs_index_builder_free(smaller_builder);
         svs_index_free(index);
     }
 
