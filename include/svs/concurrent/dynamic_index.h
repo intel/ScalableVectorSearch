@@ -2365,6 +2365,15 @@ class MutableVamanaIndex {
     ///   unlinked and set to `Empty`, except for the routing anchor: that single
     ///   Deleted slot remains traversable, but never returnable, until `compact()`.
     ///
+    /// * If another consolidation fails, its rollback can cancel work in this call.
+    ///   This call then skips the cancelled slots and can return a smaller count
+    ///   without throwing. A rollback can also return a previously counted slot to
+    ///   `Deleted` without restoring its ID mapping. Retrying by external ID cannot
+    ///   reach that slot. Pass the original `DeleteResponse` to `consolidate_edges_of`
+    ///   or call `consolidate()` or `compact()`.
+    ///
+    /// @param ids External IDs to consolidate.
+    ///
     /// @returns The number of listed IDs that were consolidated.
     ///
     template <typename T> size_t consolidate(const T& ids) {
@@ -2401,6 +2410,11 @@ class MutableVamanaIndex {
     ///
     /// * Listed slots that are not currently Deleted, or are outside the index, are
     ///   skipped.
+    ///
+    /// * The rollback rules for `consolidate(ids)` apply here too. This call can
+    ///   return a partial count without throwing. Even a slot counted as consolidated
+    ///   can revert to `Deleted`. Keep `response` if you want to retry those slots
+    ///   before the next compaction.
     ///
     /// @param response What `delete_entries()` reported.
     ///

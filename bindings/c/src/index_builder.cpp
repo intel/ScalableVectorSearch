@@ -136,6 +136,17 @@ void validate_builder_compatibility(
     }
 }
 
+void validate_loaded_dimension(size_t loaded_dimension, size_t builder_dimension) {
+    // Add and search receive raw buffers sized for the builder's dimension.
+    if (loaded_dimension != builder_dimension) {
+        throw std::invalid_argument(fmt::format(
+            "Loaded index dimension {} does not match builder dimension {}",
+            loaded_dimension,
+            builder_dimension
+        ));
+    }
+}
+
 // FINE_GRAIN is served by the concurrent index; other kinds by the regular one.
 bool uses_concurrent_index(svs_sync_kind_t sync_kind) {
     return sync_kind == SVS_SYNC_KIND_FINE_GRAIN;
@@ -334,6 +345,7 @@ std::shared_ptr<DynamicIndex> IndexBuilder::load_dynamic(
                                block_params,
                                get_logger()
                            );
+        validate_loaded_dimension(index.dimensions(), dimension);
         return make_dynamic_index(*this, std::move(index), sync_kind);
     }
     return nullptr;
@@ -369,15 +381,7 @@ std::shared_ptr<DynamicIndex> IndexBuilder::load_stream_dynamic(
                                block_params,
                                get_logger()
                            );
-        // Add and search receive raw buffers sized for the builder's dimension.
-        const auto loaded_dimension = index.dimensions();
-        if (uses_concurrent_index(sync_kind) && loaded_dimension != dimension) {
-            throw std::invalid_argument(fmt::format(
-                "Loaded index dimension {} does not match builder dimension {}",
-                loaded_dimension,
-                dimension
-            ));
-        }
+        validate_loaded_dimension(index.dimensions(), dimension);
         return make_dynamic_index(*this, std::move(index), sync_kind);
     }
     return nullptr;
