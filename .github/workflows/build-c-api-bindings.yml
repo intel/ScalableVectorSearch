@@ -15,6 +15,11 @@
 name: Build and test C API bindings
 
 on:
+  # Temporary: abicheck takes ABI baselines only from push/dispatch runs on main, not
+  # merge_group runs. Remove once https://github.com/abicheck/abicheck/issues/2464 is fixed.
+  push:
+    branches:
+      - main
   pull_request:
     paths-ignore:
       - 'bindings/cpp/**'
@@ -27,13 +32,14 @@ on:
 permissions:
   contents: read
 
-# This allows a subsequently queued workflow run to interrupt previous runs
+# Push runs keyed by SHA so main builds are never cancelled: each is the ABI baseline for PRs based on it.
 concurrency:
-  group: '${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}'
+  group: '${{ github.workflow }} @ ${{ github.event_name == ''push'' && github.sha || github.event.pull_request.head.label || github.head_ref || github.ref }}'
   cancel-in-progress: true
 
 jobs:
   build-c-api-bindings:
+    # Renaming this job, its upload step or its matrix breaks the abi-check publisher-* inputs.
     name: Build and unit tests for C API (${{ matrix.name }})
     runs-on: ubuntu-22.04
     strategy:
@@ -72,7 +78,8 @@ jobs:
         with:
           name: svs-c-api${{ matrix.suffix }}
           path: svs-c-api${{ matrix.suffix }}.tar.gz
-          retention-days: 7
+          # Extend main retention for ABI comparison; keep PR builds short-lived.
+          retention-days: ${{ github.ref == 'refs/heads/main' && 30 || 7 }}
 
       # Run unit tests that were built as part of this job
       - name: Run unit tests in Docker container
@@ -124,3 +131,30 @@ jobs:
             -e SUFFIX=${{ matrix.suffix }} \
             svs-manylinux228:latest \
             /bin/bash .github/scripts/test-c-api-bindings.sh
+
+  abi-check:
+    name: ABI check against main
+    needs: build-c-api-bindings
+    # The queue's base build is often still running; the PR run already compared (abicheck#2464).
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The public-only variant builds from the same headers.
+      - uses: ./.github/actions/abi-check
+        with:
+          workflow: build-c-api-bindings.yml
+          artifact: svs-c-api
+          # Must match the producer job and step names, or PRs find no base build.
+          publisher-job: Build and unit tests for C API (with static library)
+          publisher-step: Upload C API bindings artifacts
+          suppressions: .github/abi-suppressions.yml
