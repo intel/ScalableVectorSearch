@@ -76,7 +76,7 @@ struct Index {
     virtual size_t get_num_threads() const = 0;
     virtual void set_num_threads(size_t num_threads) = 0;
     virtual svs::index::vamana::MemoryBreakdown get_memory_breakdown() const = 0;
-    virtual svs::index::vamana::VamanaSearchParameters get_search_parameters() const = 0;
+    virtual std::shared_ptr<Algorithm::SearchParams> get_search_params() const = 0;
     virtual size_t size() const = 0;
     // Every ID a search can return, in no particular order.
     virtual std::vector<size_t> get_all_ids() const = 0;

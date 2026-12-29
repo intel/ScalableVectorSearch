@@ -17,6 +17,7 @@
 #include "svs/c/svs_c.h"
 
 #include "algorithm.hpp"
+#include "algorithm_vamana.hpp"
 #include "allocator.hpp"
 #include "error.hpp"
 #include "index.hpp"
@@ -872,12 +873,8 @@ void set_memory_breakdown(
     }
 }
 
-struct DynamicIndexParams {
-    svs::data::BlockingParameters block_params;
-    svs_sync_kind_t sync_kind = SVS_SYNC_KIND_NONE;
-};
-
-DynamicIndexParams read_dynamic_index_params(const svs_dynamic_index_params_t* params) {
+svs::c_runtime::DynamicIndexParams
+read_dynamic_index_params(const svs_dynamic_index_params_t* params) {
     using namespace svs::c_runtime;
     if (params == nullptr) {
         return {};
@@ -1158,20 +1155,11 @@ extern "C" svs_index_h svs_index_build(
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_GT_THAN(num_vectors, 0);
             EXPECT_ARG_NOT_NULL(data);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for index building"
-            );
             auto src_data = svs::data::ConstSimpleDataView<float>(
                 data, num_vectors, builder->impl->dimension
             );
 
             auto index = builder->impl->build(src_data);
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index build failed");
-                return svs_index_h{nullptr};
-            }
-
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1194,10 +1182,6 @@ extern "C" svs_index_h svs_index_build_dynamic(
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_GT_THAN(num_vectors, 0);
             EXPECT_ARG_NOT_NULL(data);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index building"
-            );
             auto src_data = svs::data::ConstSimpleDataView<float>(
                 data, num_vectors, builder->impl->dimension
             );
@@ -1216,11 +1200,6 @@ extern "C" svs_index_h svs_index_build_dynamic(
                 std::span(ids, num_vectors),
                 make_blocking_parameters(blocksize_bytes)
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index build failed");
-                return svs_index_h{nullptr};
-            }
-
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1243,10 +1222,6 @@ extern "C" svs_index_h svs_index_build_dynamic_ex(
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_GT_THAN(num_vectors, 0);
             EXPECT_ARG_NOT_NULL(data);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index building"
-            );
             auto dynamic_params = read_dynamic_index_params(params);
             auto src_data = svs::data::ConstSimpleDataView<float>(
                 data, num_vectors, builder->impl->dimension
@@ -1265,11 +1240,6 @@ extern "C" svs_index_h svs_index_build_dynamic_ex(
                 dynamic_params.block_params,
                 dynamic_params.sync_kind
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index build failed");
-                return svs_index_h{nullptr};
-            }
-
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1289,17 +1259,9 @@ extern "C" svs_index_h svs_index_load_dynamic(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(directory);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index loading"
-            );
             auto index = builder->impl->load_dynamic(
                 std::filesystem::path{directory}, make_blocking_parameters(blocksize_bytes)
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1319,20 +1281,12 @@ extern "C" svs_index_h svs_index_load_dynamic_ex(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(directory);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index loading"
-            );
             auto dynamic_params = read_dynamic_index_params(params);
             auto index = builder->impl->load_dynamic(
                 std::filesystem::path{directory},
                 dynamic_params.block_params,
                 dynamic_params.sync_kind
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1348,15 +1302,7 @@ svs_index_load(svs_index_builder_h builder, const char* directory, svs_error_h o
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(directory);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for index loading"
-            );
             auto index = builder->impl->load(std::filesystem::path{directory});
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index load failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1373,18 +1319,10 @@ extern "C" svs_index_h svs_index_load_stream(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(stream);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for index loading"
-            );
             StreamBuf::validate(stream, /*need_write=*/false);
             auto index = builder->impl->load_stream(
                 std::make_unique<InputStream>(*stream->ops, stream->self)
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index load failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1404,19 +1342,11 @@ extern "C" svs_index_h svs_index_load_stream_dynamic(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(stream);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index loading"
-            );
             StreamBuf::validate(stream, /*need_write=*/false);
             auto index = builder->impl->load_stream_dynamic(
                 std::make_unique<InputStream>(*stream->ops, stream->self),
                 make_blocking_parameters(blocksize_bytes)
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1436,10 +1366,6 @@ extern "C" svs_index_h svs_index_load_stream_dynamic_ex(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(stream);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index loading"
-            );
             StreamBuf::validate(stream, /*need_write=*/false);
             auto dynamic_params = read_dynamic_index_params(params);
             auto index = builder->impl->load_stream_dynamic(
@@ -1447,10 +1373,6 @@ extern "C" svs_index_h svs_index_load_stream_dynamic_ex(
                 dynamic_params.block_params,
                 dynamic_params.sync_kind
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1466,15 +1388,7 @@ svs_index_convert(svs_index_builder_h builder, svs_index_h src_index, svs_error_
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(src_index);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for index conversion"
-            );
             auto index = builder->impl->copy(src_index->impl);
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index conversion failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1494,10 +1408,6 @@ extern "C" svs_index_h svs_index_convert_dynamic(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(src_index);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index conversion"
-            );
             INVALID_ARGUMENT_IF(
                 std::dynamic_pointer_cast<DynamicIndex>(src_index->impl) == nullptr,
                 "Source index is not a dynamic index"
@@ -1505,10 +1415,6 @@ extern "C" svs_index_h svs_index_convert_dynamic(
             auto index = builder->impl->copy_dynamic(
                 src_index->impl, make_blocking_parameters(blocksize_bytes)
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index conversion failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -1528,10 +1434,6 @@ extern "C" svs_index_h svs_index_convert_dynamic_ex(
         [&]() {
             EXPECT_ARG_NOT_NULL(builder);
             EXPECT_ARG_NOT_NULL(src_index);
-            NOT_IMPLEMENTED_IF(
-                (builder->impl->algorithm->type != SVS_ALGORITHM_TYPE_VAMANA),
-                "Only Vamana algorithm is currently supported for dynamic index conversion"
-            );
             INVALID_ARGUMENT_IF(
                 std::dynamic_pointer_cast<DynamicIndex>(src_index->impl) == nullptr,
                 "Source index is not a dynamic index"
@@ -1540,10 +1442,6 @@ extern "C" svs_index_h svs_index_convert_dynamic_ex(
             auto index = builder->impl->copy_dynamic(
                 src_index->impl, dynamic_params.block_params, dynamic_params.sync_kind
             );
-            if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index conversion failed");
-                return svs_index_h{nullptr};
-            }
             auto result = new svs_index;
             result->impl = index;
             return result;
@@ -2062,11 +1960,8 @@ svs_index_get_search_params(svs_index_h index, svs_error_h out_err) {
             EXPECT_ARG_NOT_NULL(index);
             auto& index_ptr = index->impl;
             INVALID_ARGUMENT_IF(index_ptr == nullptr, "Invalid index handle");
-            auto params = std::make_shared<AlgorithmVamana::SearchParams>(
-                index_ptr->get_search_parameters()
-            );
             auto result = new svs_search_params;
-            result->impl = std::move(params);
+            result->impl = index_ptr->get_search_params();
             return result;
         },
         out_err

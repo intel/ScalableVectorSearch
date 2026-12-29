@@ -18,6 +18,7 @@
 #include "allocator.hpp"
 #include "storage.hpp"
 #include "threadpool.hpp"
+#include "types_support.hpp"
 
 #include <svs/concepts/data.h>
 #include <svs/core/data/simple.h>
@@ -27,34 +28,10 @@
 #include <svs/lib/threads/threadpool.h>
 #include <svs/orchestrators/vamana.h>
 
-#include <filesystem>
-#include <istream>
-#include <memory>
-
 namespace svs::c_runtime {
-svs::Vamana dispatch_vamana_index_build(
+svs::Vamana dispatch_vamana_index_create(
     const svs::index::vamana::VamanaBuildParameters& build_params,
-    svs::data::ConstSimpleDataView<float> data,
-    const Storage* storage,
-    svs::DistanceType distance_type,
-    svs::threads::ThreadPoolHandle pool,
-    const AllocatorBuilder& allocator_builder,
-    svs::logging::logger_ptr logger
-);
-
-svs::Vamana dispatch_vamana_index_load(
-    const svs::index::vamana::VamanaBuildParameters& build_params,
-    const std::filesystem::path& directory,
-    const Storage* storage,
-    svs::DistanceType distance_type,
-    svs::threads::ThreadPoolHandle pool,
-    const AllocatorBuilder& allocator_builder,
-    svs::logging::logger_ptr logger
-);
-
-svs::Vamana dispatch_vamana_index_load_stream(
-    const svs::index::vamana::VamanaBuildParameters& build_params,
-    std::unique_ptr<std::istream> stream,
+    IndexSource source,
     const Storage* storage,
     svs::DistanceType distance_type,
     svs::threads::ThreadPoolHandle pool,

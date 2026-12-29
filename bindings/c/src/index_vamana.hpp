@@ -82,9 +82,7 @@ struct IndexVamana : public Index {
         return index.get_memory_breakdown();
     }
 
-    svs::index::vamana::VamanaSearchParameters get_search_parameters() const override {
-        return index.get_search_parameters();
-    }
+    std::shared_ptr<Algorithm::SearchParams> get_search_params() const override;
 
     size_t size() const override { return index.size(); }
 
@@ -172,10 +170,7 @@ struct DynamicIndexVamana : public DynamicIndex {
         return index.get_memory_breakdown();
     }
 
-    svs::index::vamana::VamanaSearchParameters get_search_parameters() const override {
-        auto lock = read_lock();
-        return index.get_search_parameters();
-    }
+    std::shared_ptr<Algorithm::SearchParams> get_search_params() const override;
 
     size_t size() const override {
         auto lock = read_lock();
