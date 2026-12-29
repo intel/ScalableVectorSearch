@@ -52,6 +52,7 @@ setup(
     package_dir={'': 'src'},
     cmake_install_dir='src/svs',
     cmake_args = cmake_args,
+    python_requires=">=3.11",
     install_requires = [
         "numpy>=1.10.0, <3",   # keep in-sync with `pyproject.toml`
         "archspec>=0.2.0", # keep in-sync with `pyproject.toml`
@@ -67,10 +68,11 @@ setup(
         "Environment :: Console",
         "Operating System :: POSIX :: Linux",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
+        "Programming Language :: Python :: 3.15",
         "Intended Audience :: Developers",
         "Intended Audience :: Science/Research",
         "Intended Audience :: Other Audience",

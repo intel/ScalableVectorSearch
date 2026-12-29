@@ -38,9 +38,6 @@ requirements:
   build:
     # required for MAP_HUGE_* defines in allocator.h
     - kernel-headers_linux-64 ==4.18.0  # [linux]
-    - python 3.10.*          # Build tool only
-  run:
-    - python >=3.10
 
 # Simple test validation handled in GitHub Actions
 

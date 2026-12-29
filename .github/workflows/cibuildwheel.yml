@@ -40,6 +40,11 @@ jobs:
         cd ${GITHUB_WORKSPACE}/docker/x86_64/manylinux228
         docker build -t svs-manylinux228 .
 
+    # scalable-vs requires Python >= 3.11; the runner's default is 3.10.
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
     - name: Install cibuildwheel
       run: python -m pip install cibuildwheel
 
