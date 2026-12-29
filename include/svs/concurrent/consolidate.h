@@ -295,9 +295,9 @@ class GraphConsolidator {
     ///
     /// `R(d)` holds every in-neighbor of `d`, except one that drops its edge to `d` right
     /// now. A consolidation can then free `d` while that edge is still visible. This is
-    /// safe: without `reuse_empty`, only compaction reuses a freed slot, and it waits for
-    /// all writers. `R(d)` is not reset: freed slots keep their lists and `R` must match
-    /// them, and a failed repair needs `R(d)` to retry.
+    /// safe: only compaction reuses a freed slot, and it waits for all writers. `R(d)` is
+    /// not reset: freed slots keep their lists and `R` must match them, and a failed
+    /// repair needs `R(d)` to retry.
     ///
     template <typename DeletedSet, typename Deleted>
     std::vector<I>
