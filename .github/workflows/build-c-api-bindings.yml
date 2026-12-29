@@ -15,6 +15,11 @@
 name: Build and test C API bindings
 
 on:
+  # Temporary: abicheck takes ABI baselines only from push/dispatch runs on main, not
+  # merge_group runs. Remove once https://github.com/abicheck/abicheck/issues/2464 is fixed.
+  push:
+    branches:
+      - main
   pull_request:
     paths-ignore:
       - 'bindings/cpp/**'
@@ -130,6 +135,8 @@ jobs:
   abi-check:
     name: ABI check against main
     needs: build-c-api-bindings
+    # The queue's base build is often still running; the PR run already compared (abicheck#2464).
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
