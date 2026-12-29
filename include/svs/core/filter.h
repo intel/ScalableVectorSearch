@@ -80,9 +80,10 @@ class HitRateFilter {
             if (cancel_()) {
                 return true;
             }
-            // Read the hits first: they never exceed the calls read after them.
-            const auto hits = hits_.load(std::memory_order_relaxed);
+            // Read the calls first: a thread paused between the loads then sees too high
+            // a rate; the other order gives too low a rate and stops the search falsely.
             const auto calls = calls_.load(std::memory_order_relaxed);
+            const auto hits = hits_.load(std::memory_order_relaxed);
             if (calls >= min_calls_ &&
                 static_cast<float>(hits) / static_cast<float>(calls) < min_rate_) {
                 stopped_by_rate_.store(true, std::memory_order_relaxed);
