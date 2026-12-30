@@ -24,7 +24,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <streambuf>
-#include <string>
+#include <utility>
 #include <vector>
 
 namespace svs::c_runtime {
@@ -109,11 +109,7 @@ class StreamBuf : public std::streambuf {
             );
         }
         if (impl_error.code != SVS_OK) {
-            throw coded_error(
-                impl_error.code,
-                "Stream read callback failed: (" + std::to_string(impl_error.code) + ") " +
-                    impl_error.message
-            );
+            throw coded_error("Stream read callback failed", std::move(impl_error));
         }
         if (n == 0) {
             return traits_type::eof();
@@ -146,11 +142,7 @@ class StreamBuf : public std::streambuf {
                 if (impl_error.code == SVS_OK) {
                     impl_error.code = SVS_ERROR_UNKNOWN;
                 }
-                throw coded_error(
-                    impl_error.code,
-                    "Stream write callback failed: (" + std::to_string(impl_error.code) +
-                        ") " + impl_error.message
-                );
+                throw coded_error("Stream write callback failed", std::move(impl_error));
             }
             written_ += n;
         }

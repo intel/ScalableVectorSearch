@@ -1168,7 +1168,7 @@ extern "C" svs_index_h svs_index_build(
 
             auto index = builder->impl->build(src_data);
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index build failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Index build failed");
                 return svs_index_h{nullptr};
             }
 
@@ -1217,7 +1217,7 @@ extern "C" svs_index_h svs_index_build_dynamic(
                 make_blocking_parameters(blocksize_bytes)
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index build failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Dynamic index build failed");
                 return svs_index_h{nullptr};
             }
 
@@ -1266,7 +1266,7 @@ extern "C" svs_index_h svs_index_build_dynamic_ex(
                 dynamic_params.sync_kind
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index build failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Dynamic index build failed");
                 return svs_index_h{nullptr};
             }
 
@@ -1297,7 +1297,7 @@ extern "C" svs_index_h svs_index_load_dynamic(
                 std::filesystem::path{directory}, make_blocking_parameters(blocksize_bytes)
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1330,7 +1330,7 @@ extern "C" svs_index_h svs_index_load_dynamic_ex(
                 dynamic_params.sync_kind
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1354,7 +1354,7 @@ svs_index_load(svs_index_builder_h builder, const char* directory, svs_error_h o
             );
             auto index = builder->impl->load(std::filesystem::path{directory});
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index load failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Index load failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1382,7 +1382,7 @@ extern "C" svs_index_h svs_index_load_stream(
                 std::make_unique<InputStream>(*stream->ops, stream->self)
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index load failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Index load failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1414,7 +1414,7 @@ extern "C" svs_index_h svs_index_load_stream_dynamic(
                 make_blocking_parameters(blocksize_bytes)
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1448,7 +1448,7 @@ extern "C" svs_index_h svs_index_load_stream_dynamic_ex(
                 dynamic_params.sync_kind
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Dynamic index load failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1472,7 +1472,7 @@ svs_index_convert(svs_index_builder_h builder, svs_index_h src_index, svs_error_
             );
             auto index = builder->impl->copy(src_index->impl);
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Index conversion failed");
+                svs_error_set(out_err, SVS_ERROR_RUNTIME, "Index conversion failed");
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1506,7 +1506,9 @@ extern "C" svs_index_h svs_index_convert_dynamic(
                 src_index->impl, make_blocking_parameters(blocksize_bytes)
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index conversion failed");
+                svs_error_set(
+                    out_err, SVS_ERROR_RUNTIME, "Dynamic index conversion failed"
+                );
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1541,7 +1543,9 @@ extern "C" svs_index_h svs_index_convert_dynamic_ex(
                 src_index->impl, dynamic_params.block_params, dynamic_params.sync_kind
             );
             if (index == nullptr) {
-                SET_ERROR(out_err, SVS_ERROR_RUNTIME, "Dynamic index conversion failed");
+                svs_error_set(
+                    out_err, SVS_ERROR_RUNTIME, "Dynamic index conversion failed"
+                );
                 return svs_index_h{nullptr};
             }
             auto result = new svs_index;
@@ -1628,11 +1632,13 @@ class SearchCancel {
     // Reports how the search ended: a fired interface wins over the status it returned.
     bool report(svs_error_code_t status, svs_error_h out_err) const {
         if (fired_.load(std::memory_order_relaxed)) {
-            SET_ERROR(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
+            svs_error_set(out_err, SVS_ERROR_CANCELLED, "Search cancelled by callback");
             return false;
         }
         if (status == SVS_ERROR_FILTER_TOO_STRICT) {
-            SET_ERROR(out_err, status, "Search stopped: filter hit rate below filter_rate");
+            svs_error_set(
+                out_err, status, "Search stopped: filter hit rate below filter_rate"
+            );
             return false;
         }
         return true;

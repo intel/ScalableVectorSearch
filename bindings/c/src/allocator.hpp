@@ -26,6 +26,8 @@
 #include <svs/lib/memory.h>
 #include <svs/lib/meta.h>
 
+#include <utility>
+
 namespace svs {
 namespace c_runtime {
 
@@ -105,10 +107,12 @@ class AllocatorBuilder {
 
             auto result = ops_.allocate(self_, n * sizeof(T), alignof(T), &err);
             if (result == nullptr) {
-                throw svs::c_runtime::out_of_memory(
-                    "Custom allocator failed to allocate memory: (" +
-                    std::to_string(err.code) + ") " + err.message
-                );
+                // Include the allocator's own code in the diagnostic before mapping
+                // a null result to SVS_ERROR_OUT_OF_MEMORY.
+                coded_error failure{
+                    "Custom allocator failed to allocate memory", std::move(err)};
+                failure.error.code = SVS_ERROR_OUT_OF_MEMORY;
+                throw failure;
             }
             return static_cast<value_type*>(result);
         }

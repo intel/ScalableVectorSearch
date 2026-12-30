@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <thread>
+#include <utility>
 
 namespace svs::c_runtime {
 
@@ -60,7 +61,7 @@ class ThreadPoolBuilder {
             std::vector<std::exception_ptr> exceptions(n);
             auto svs_param = std::make_pair(&f, &exceptions);
             svs_error_desc impl_error{
-                SVS_ERROR_UNKNOWN, "Unknown error in custom threadpool parallel_for"};
+                SVS_ERROR_RUNTIME, "Unknown error in custom threadpool parallel_for"};
             if (!ops_.parallel_for(
                     self_,
                     [](void* svs_param, size_t i) {
@@ -75,9 +76,11 @@ class ThreadPoolBuilder {
                     n,
                     &impl_error
                 )) {
-                throw std::runtime_error(
-                    "Custom threadpool parallel_for failed: (" +
-                    std::to_string(impl_error.code) + ") " + impl_error.message
+                if (impl_error.code == SVS_OK) {
+                    impl_error.code = SVS_ERROR_RUNTIME;
+                }
+                throw coded_error(
+                    "Custom threadpool parallel_for failed", std::move(impl_error)
                 );
             }
             auto it = std::find_if(

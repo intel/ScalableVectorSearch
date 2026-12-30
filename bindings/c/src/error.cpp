@@ -25,10 +25,13 @@ extern "C" bool svs_error_set(svs_error_h err, svs_error_code_t code, const char
     if (!err) {
         return false;
     }
+    err->code = code;
     try {
         err->message = message != nullptr ? message : "";
-    } catch (const std::exception& e) { return false; }
-    err->code = code;
+    } catch (...) {
+        err->message.clear();
+        return false;
+    }
     return true;
 }
 extern "C" bool svs_error_ok(svs_error_h err) { return err && err->code == SVS_OK; }
@@ -36,6 +39,13 @@ extern "C" svs_error_code_t svs_error_get_code(svs_error_h err) {
     return err ? err->code : SVS_ERROR_INVALID_ARGUMENT;
 }
 extern "C" const char* svs_error_get_message(svs_error_h err) {
-    return err ? err->message.c_str() : "Invalid error handle";
+    if (!err) {
+        return "Invalid error handle";
+    }
+    if (err->message.empty()) {
+        return err->code == SVS_OK ? "Success"
+                                   : "Failed to allocate memory for error message";
+    }
+    return err->message.c_str();
 }
 extern "C" void svs_error_free(svs_error_h err) { delete err; }

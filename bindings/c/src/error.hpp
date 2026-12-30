@@ -17,24 +17,19 @@
 
 #include "svs/c/svs_c.h"
 
+#include <exception>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <svs/lib/exception.h>
 
 // C API error structure
 struct svs_error_desc {
     svs_error_code_t code = SVS_OK;
-    std::string message = "Success";
+    std::string message;
 };
-
-#define SET_ERROR(err, c, msg)      \
-    do {                            \
-        if (err) {                  \
-            (err)->code = (c);      \
-            (err)->message = (msg); \
-        }                           \
-    } while (0)
 
 #define NOT_IMPLEMENTED_IF(cond, msg)                   \
     do {                                                \
@@ -102,62 +97,68 @@ class out_of_memory : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Carries the code a callback (e.g. a stream interface) reported, so wrap_exceptions
-// can surface it verbatim instead of collapsing it to SVS_ERROR_RUNTIME.
-class coded_error : public std::runtime_error {
-  public:
-    coded_error(svs_error_code_t code, const std::string& msg)
-        : std::runtime_error(msg)
-        , code_{code} {}
+// Keep the callback's code and message even if adding context runs out of memory.
+struct coded_error : std::exception {
+    coded_error(const char* source, svs_error_desc&& result) noexcept
+        : error{std::move(result)} {
+        if (error.message.empty()) {
+            // Preserve the allocation failure fallback in svs_error_get_message().
+            return;
+        }
+        try {
+            error.message = std::string(source) + ": (" + std::to_string(error.code) +
+                            ") " + error.message;
+        } catch (...) {}
+    }
 
-    svs_error_code_t code() const noexcept { return code_; }
+    const char* what() const noexcept override { return error.message.c_str(); }
 
-  private:
-    svs_error_code_t code_;
+    svs_error_desc error;
 };
 
 // A helper to wrap C++ exceptions and convert them to C error codes/messages.
 template <typename Callable, typename Result = std::invoke_result_t<Callable>>
 Result wrap_exceptions(Callable&& func, svs_error_h err, Result err_res = {}) noexcept {
     try {
-        SET_ERROR(err, SVS_OK, "Success");
+        svs_error_set(err, SVS_OK, nullptr);
         return func();
     } catch (const std::invalid_argument& ex) {
-        SET_ERROR(err, SVS_ERROR_INVALID_ARGUMENT, ex.what());
+        svs_error_set(err, SVS_ERROR_INVALID_ARGUMENT, ex.what());
         return err_res;
     } catch (const svs::c_runtime::not_implemented& ex) {
-        SET_ERROR(err, SVS_ERROR_NOT_IMPLEMENTED, ex.what());
+        svs_error_set(err, SVS_ERROR_NOT_IMPLEMENTED, ex.what());
         return err_res;
     } catch (const svs::c_runtime::invalid_operation& ex) {
-        SET_ERROR(err, SVS_ERROR_INVALID_OPERATION, ex.what());
+        svs_error_set(err, SVS_ERROR_INVALID_OPERATION, ex.what());
         return err_res;
     } catch (const svs::c_runtime::unsupported_hw& ex) {
-        SET_ERROR(err, SVS_ERROR_UNSUPPORTED_HW, ex.what());
+        svs_error_set(err, SVS_ERROR_UNSUPPORTED_HW, ex.what());
         return err_res;
     } catch (const svs::c_runtime::out_of_memory& ex) {
-        SET_ERROR(err, SVS_ERROR_OUT_OF_MEMORY, ex.what());
+        svs_error_set(err, SVS_ERROR_OUT_OF_MEMORY, ex.what());
         return err_res;
     } catch (const svs::lib::ANNException& ex) {
-        SET_ERROR(err, SVS_ERROR_GENERIC, ex.what());
+        svs_error_set(err, SVS_ERROR_GENERIC, ex.what());
         return err_res;
     } catch (const std::bad_alloc& ex) {
-        SET_ERROR(err, SVS_ERROR_OUT_OF_MEMORY, ex.what());
+        svs_error_set(err, SVS_ERROR_OUT_OF_MEMORY, ex.what());
         return err_res;
-    } catch (const svs::c_runtime::coded_error& ex) {
-        // Must precede std::runtime_error, its base class, or this clause is unreachable.
-        SET_ERROR(err, ex.code(), ex.what());
+    } catch (svs::c_runtime::coded_error& ex) {
+        if (err) {
+            *err = std::move(ex.error);
+        }
         return err_res;
     } catch (const std::logic_error& ex) {
-        SET_ERROR(err, SVS_ERROR_INVALID_OPERATION, ex.what());
+        svs_error_set(err, SVS_ERROR_INVALID_OPERATION, ex.what());
         return err_res;
     } catch (const std::runtime_error& ex) {
-        SET_ERROR(err, SVS_ERROR_RUNTIME, ex.what());
+        svs_error_set(err, SVS_ERROR_RUNTIME, ex.what());
         return err_res;
     } catch (const std::exception& ex) {
-        SET_ERROR(err, SVS_ERROR_UNKNOWN, ex.what());
+        svs_error_set(err, SVS_ERROR_UNKNOWN, ex.what());
         return err_res;
     } catch (...) {
-        SET_ERROR(err, SVS_ERROR_UNKNOWN, "An unknown error has occurred.");
+        svs_error_set(err, SVS_ERROR_UNKNOWN, "An unknown error has occurred.");
         return err_res;
     }
 }
