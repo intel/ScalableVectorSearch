@@ -2897,15 +2897,14 @@ void validate_loaded_graph(Graph& graph, std::span<const SlotMetadata> status) {
         // v0.6.0 could save links to Empty slots. Assembly clears their rows, and
         // compaction assumes no incoming edges when it drops or reuses a slot.
         auto neighbors = row.subspan(1, degree);
-        auto removed = std::ranges::remove_if(neighbors, [&](auto dst) {
+        const auto last = std::remove_if(neighbors.begin(), neighbors.end(), [&](auto dst) {
             if (dst >= n) {
                 throw ANNEXCEPTION("Node {} has neighbor {} outside [0, {})", src, dst, n);
             }
             return status[dst] == SlotMetadata::Empty;
         });
-        if (!removed.empty()) {
-            row.front() -= lib::narrow_cast<typename Graph::index_type>(removed.size());
-        }
+        row.front() =
+            lib::narrow_cast<typename Graph::index_type>(last - neighbors.begin());
     }
 }
 } // namespace detail
