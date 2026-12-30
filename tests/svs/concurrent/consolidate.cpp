@@ -147,6 +147,41 @@ CATCH_TEST_CASE(
     CATCH_CHECK(graph.has_edge(0, 4));
 }
 
+CATCH_TEST_CASE(
+    "Consolidation keeps a valid neighbor despite a deleted neighbor's backlink",
+    "[concurrent][graph_index]"
+) {
+    using Idx = uint32_t;
+    constexpr Idx src = 0, removed = 1, pending = 2, valid = 3;
+    constexpr std::array<float, 4> positions{0, 1, 2, 3};
+    svs::data::ConstSimpleDataView<float> data{positions.data(), positions.size(), 1};
+    svs::threads::SequentialThreadPool pool;
+    auto graph = graphs::SimpleGraph<Idx>(data.size(), 2);
+    graph.enable_reverse_edges();
+    graph.add_edge(src, removed);
+    graph.add_edge(src, pending);
+    graph.add_edge(removed, src);
+    graph.add_edge(removed, valid);
+
+    // If src takes the first settled position, pruning skips it and the closer
+    // Pending neighbor prunes the only Valid alternative.
+    svs::index::vamana::concurrent::consolidate(
+        graph,
+        data,
+        pool,
+        graph.max_degree(),
+        data.size(),
+        1.2f,
+        svs::distance::DistanceL2{},
+        std::array{removed},
+        [](Idx id) { return id == removed; },
+        [](Idx id) { return id != removed; },
+        nullptr,
+        [](Idx id) { return id == src || id == valid; }
+    );
+    CATCH_REQUIRE(graph.has_edge(src, valid));
+}
+
 CATCH_TEST_CASE("Concurrent Graph Consolidation", "[concurrent][graph_index]") {
     // The concurrent consolidate requires the concurrent graph type: its
     // `add_edge` returns `AddEdgeResult` rather than a degree, and it carries the

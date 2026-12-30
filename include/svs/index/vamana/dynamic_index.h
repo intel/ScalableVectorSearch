@@ -200,6 +200,8 @@ void save_dynamic_index(
 }
 
 template <typename Index> void save_dynamic_index(Index& index, std::ostream& os) {
+    // Without it, the caller's stream swallows its failures, including a failed allocation.
+    auto throwing = lib::ThrowingStreamScope{os};
     if constexpr (!Index::saves_slot_status) {
         // Post-consolidation, all entries should be "valid".
         // Therefore, we don't need to save the slot metadata.
@@ -1705,7 +1707,7 @@ template <typename Metadata> struct VamanaStateLoader {
 
         return VamanaStateLoader{
             SVS_LOAD_MEMBER_AT_(table, parameters),
-            svs::lib::load_at<IDTranslator>(table, "translation"),
+            svs::lib::load_at<IDTranslator>(table, "translation", assume_datasize),
             std::move(status),
         };
     }

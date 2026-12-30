@@ -21,12 +21,18 @@ include(FetchContent)
 # This hopefully allows us to modify our CMake infrastructure after an
 # initial configuration without the patch being applied again and failing.
 set(TOML_PATCH "${CMAKE_CURRENT_LIST_DIR}/patches/tomlplusplus_v330.patch")
+# toml++ converts floats, and integers on Apple, through its own string streams. These
+# swallow a failed allocation: a load reports a parse error, a save writes a short value.
+# A separate file lets the script also patch trees that already have the first patch.
+set(TOML_EXCEPTIONS_PATCH "${CMAKE_CURRENT_LIST_DIR}/patches/tomlplusplus_v330_exceptions.patch")
 FetchContent_Declare(
     tomlplusplus
     GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
     GIT_TAG        v3.3.0
     PATCH_COMMAND
     ${CMAKE_CURRENT_LIST_DIR}/patches/apply_patch_toml.sh ${TOML_PATCH}
+    COMMAND
+    ${CMAKE_CURRENT_LIST_DIR}/patches/apply_patch_toml.sh ${TOML_EXCEPTIONS_PATCH}
 )
 
 # Set the override variable to enable toml++ installation.

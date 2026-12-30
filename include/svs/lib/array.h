@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "svs/lib/exception.h"
 #include "svs/lib/memory.h"
 #include "svs/lib/meta.h"
 #include "svs/lib/narrow.h"
@@ -426,7 +427,21 @@ template <typename T, typename Dims, typename Alloc = lib::Allocator<T>> class D
         : pointer_{nullptr}
         , dims_{std::move(dims)}
         , allocator_{allocator} {
-        size_t sz = size();
+        // Check each factor before multiplication. Once size() wraps, even an
+        // allocator that checks its byte count would receive too few elements.
+        const auto limit = atraits::max_size(allocator_);
+        size_t sz = 1;
+        for (const auto dim : this->dims()) {
+            if (sz != 0 && dim > limit / sz) {
+                throw ANNEXCEPTION(
+                    "Array size {} * {} exceeds the allocator limit of {} elements",
+                    sz,
+                    dim,
+                    limit
+                );
+            }
+            sz *= dim;
+        }
         pointer_ = atraits::allocate(allocator_, sz);
         for (pointer p = pointer_, e = pointer_ + sz; p != e; ++p) {
             atraits::construct(allocator_, std::to_address(p));

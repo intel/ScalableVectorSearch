@@ -260,8 +260,16 @@ template <bool Concurrent> class IDTranslatorBase {
         auto i = lib::narrow<internal_id_type>(internal_id);
         // Storing the reserved ID would leave `e` mapped while slot `i` reads as unmapped.
         check_external_not_reserved(&e, &e + 1);
-        external_to_internal_[e] = i;
         store_external(i, e);
+        try {
+            // Rehashing can throw if the allocator runs out of memory.
+            external_to_internal_[e] = i;
+        } catch (...) {
+            // Undo changes.
+            // Can't throw: existing slot is reused
+            store_external(i, invalid_external_id);
+            throw;
+        }
     }
 
     ///
@@ -270,8 +278,8 @@ template <bool Concurrent> class IDTranslatorBase {
     ///     marked for deletion but the translator entry was not yet cleaned up).
     ///
     /// Throws if an external ID already maps to a non-stale internal ID.
-    ///  The batch is validated in full before any mutation, so on throw the
-    /// translation maps are left unmodified.
+    /// Validation failures leave both maps unchanged. If insertion throws, the new
+    /// mappings are removed, but stale mappings already cleared are not restored.
     ///
     /// @param external Container of external IDs to insert.
     /// @param internal Container of internal IDs to insert (same length as external).
@@ -321,7 +329,19 @@ template <bool Concurrent> class IDTranslatorBase {
             if (found != external_to_internal_.end()) {
                 store_external(found->second, invalid_external_id);
             }
-            insert_translation(*e, *i);
+            try {
+                insert_translation(*e, *i);
+            } catch (...) {
+                external_to_internal_.erase(*e);
+                auto ui = int_begin;
+                for (auto ue = ext_begin; ue != e; ++ue, ++ui) {
+                    store_external(
+                        lib::narrow_cast<internal_id_type>(*ui), invalid_external_id
+                    );
+                    external_to_internal_.erase(*ue);
+                }
+                throw;
+            }
         }
     }
 
@@ -637,27 +657,50 @@ template <bool Concurrent> class IDTranslatorBase {
         }
     }
 
-    static IDTranslatorBase load(const lib::ContextFreeLoadTable& table, std::istream& is) {
+    /// Load unique mappings described by `table` from `is`. Reject internal IDs
+    /// outside [0, num_slots) before growing the reverse table. The default leaves
+    /// standalone sparse translators unrestricted by an index's slot count.
+    static IDTranslatorBase load(
+        const lib::ContextFreeLoadTable& table,
+        std::istream& is,
+        size_t num_slots = std::numeric_limits<size_t>::max()
+    ) {
         IDTranslatorBase::validate(table);
         auto num_points = lib::load_at<size_t>(table, "num_points");
+        if (num_points > num_slots) {
+            throw ANNEXCEPTION("Cannot map {} IDs to {} slots", num_points, num_slots);
+        }
 
         auto translator = IDTranslatorBase{};
         for (size_t i = 0; i < num_points; ++i) {
             auto external_id = lib::read_binary<external_id_type>(is);
             auto internal_id = lib::read_binary<internal_id_type>(is);
+            if (internal_id >= num_slots) {
+                throw ANNEXCEPTION(
+                    "Internal ID {} must be below {}", internal_id, num_slots
+                );
+            }
+            if (translator.has_external(external_id)) {
+                throw ANNEXCEPTION("Duplicate external ID {}", external_id);
+            }
+            if (translator.has_internal(internal_id)) {
+                throw ANNEXCEPTION("Duplicate internal ID {}", internal_id);
+            }
             translator.insert_translation(external_id, internal_id);
         }
         return translator;
     }
 
-    static IDTranslatorBase load(const lib::LoadTable& table) {
+    static IDTranslatorBase load(
+        const lib::LoadTable& table, size_t num_slots = std::numeric_limits<size_t>::max()
+    ) {
         IDTranslatorBase::validate(table);
 
         // Now that we've more-or-less validated the metadata, time to start loading
         // the points.
         auto resolved = table.resolve_at("filename");
         auto is = lib::open_read(resolved);
-        return IDTranslatorBase::load(table, is);
+        return IDTranslatorBase::load(table, is, num_slots);
     }
 
   private:

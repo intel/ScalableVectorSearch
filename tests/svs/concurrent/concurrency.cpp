@@ -45,6 +45,9 @@
 // catch2
 #include "catch2/catch_test_macros.hpp"
 
+// tests
+#include "tests/utils/concurrent_index.h"
+
 // third-party
 #include "tsl/robin_set.h"
 
@@ -238,46 +241,7 @@ void add_batch(
     index.add_points(batch, batch_ids);
 }
 
-// With no writer running, R(n) must hold exactly the in-neighbors of n, repeats included.
-void check_exact_reverse_edges(const ConcurrentGraph& graph) {
-    const auto* reverse_edges = graph.reverse_edges();
-    CATCH_REQUIRE(reverse_edges != nullptr);
-
-    const size_t num_nodes = graph.n_nodes();
-    std::vector<std::vector<size_t>> expected(num_nodes);
-    size_t out_of_range = 0;
-    for (size_t src = 0; src < num_nodes; ++src) {
-        for (auto dst : graph.get_node(svs::lib::narrow_cast<Idx>(src))) {
-            if (dst < num_nodes) {
-                expected[dst].push_back(src);
-            } else {
-                ++out_of_range;
-            }
-        }
-    }
-
-    size_t mismatches = 0;
-    size_t first_mismatch = num_nodes;
-    auto unused = tsl::robin_set<size_t>{};
-    std::vector<size_t> actual;
-    for (size_t dst = 0; dst < num_nodes; ++dst) {
-        actual.clear();
-        // collect() calls the filter once per entry, so rejecting each one lists R(dst).
-        reverse_edges->collect(svs::lib::narrow_cast<Idx>(dst), unused, [&](size_t m) {
-            actual.push_back(m);
-            return true;
-        });
-        std::sort(actual.begin(), actual.end());
-        std::sort(expected[dst].begin(), expected[dst].end());
-        if (actual != expected[dst]) {
-            ++mismatches;
-            first_mismatch = std::min(first_mismatch, dst);
-        }
-    }
-    CATCH_INFO("first mismatching node: " << first_mismatch);
-    CATCH_REQUIRE(out_of_range == 0);
-    CATCH_REQUIRE(mismatches == 0);
-}
+using svs_test::check_exact_reverse_edges;
 
 } // namespace
 
@@ -306,6 +270,56 @@ CATCH_TEST_CASE("Concurrent MutableVamanaIndex quiescent recall", "[concurrent][
     // A correctly built Vamana graph at this window size should be well above 0.9.
     CATCH_INFO("quiescent recall@" << kNumNeighbors << " = " << recall);
     CATCH_REQUIRE(recall > 0.90);
+}
+
+CATCH_TEST_CASE(
+    "Concurrent single-point additions keep every point reachable", "[concurrent][index]"
+) {
+    constexpr size_t dim = 8, num_writers = 8, per_writer = 50;
+    constexpr size_t count = num_writers * per_writer + 1;
+    auto points = svs::data::SimpleData<float>(count, dim);
+    for (size_t id = 0; id < count; ++id) {
+        auto row = points.get_datum(id);
+        for (size_t j = 0; j < dim; ++j) {
+            row[j] = 10.0f * (static_cast<float>(id + j) / (count + dim));
+        }
+    }
+
+    svs::index::vamana::VamanaBuildParameters parameters;
+    parameters.alpha = 1.2f;
+    parameters.graph_max_degree = 16;
+    parameters.window_size = 32;
+    auto index =
+        build_index(points.get_datum(count - 1), dim, std::array{count - 1}, 1, parameters);
+    // Run on each writer's calling thread so the pool cannot serialize the additions.
+    index->set_threadpool(svs::threads::SequentialThreadPool{});
+
+    std::array<std::future<void>, num_writers> writers;
+    std::barrier start{static_cast<std::ptrdiff_t>(writers.size())};
+    for (size_t w = 0; w < writers.size(); ++w) {
+        writers[w] = std::async(std::launch::async, [&, w] {
+            start.arrive_and_wait();
+            for (size_t id = w * per_writer; id < (w + 1) * per_writer; ++id) {
+                auto row = points.get_datum(id);
+                index->add_points(
+                    svs::data::ConstSimpleDataView<float>{row.data(), 1, dim},
+                    std::array{id}
+                );
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.get();
+    }
+
+    CATCH_REQUIRE(index->size() == count);
+    auto search = index->get_search_parameters();
+    search.buffer_config({count});
+    auto results = svs::QueryResult<size_t>{count, 1};
+    index->search(results.view(), points, search);
+    for (size_t id = 0; id < count; ++id) {
+        CATCH_REQUIRE(results.index(id, 0) == id);
+    }
 }
 
 CATCH_TEST_CASE(

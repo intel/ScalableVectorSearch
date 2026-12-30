@@ -1,0 +1,33 @@
+diff --git a/include/toml++/impl/parser.inl b/include/toml++/impl/parser.inl
+--- a/include/toml++/impl/parser.inl
++++ b/include/toml++/impl/parser.inl
+@@ -1942,6 +1942,8 @@
+ #else
+ 			{
+ 				std::stringstream ss;
++				// SVS: rethrow a failed allocation; by default the stream only sets badbit.
++				ss.exceptions(std::ios::badbit);
+ 				ss.imbue(std::locale::classic());
+ 				ss.write(chars, static_cast<std::streamsize>(length));
+ 				if ((ss >> result))
+diff --git a/include/toml++/impl/print_to_stream.inl b/include/toml++/impl/print_to_stream.inl
+--- a/include/toml++/impl/print_to_stream.inl
++++ b/include/toml++/impl/print_to_stream.inl
+@@ -142,6 +142,8 @@
+ 		else
+ 		{
+ 			std::ostringstream ss;
++			// SVS: rethrow a failed allocation, as in parser.inl.
++			ss.exceptions(std::ios::badbit);
+ 			ss.imbue(std::locale::classic());
+ 			ss << std::uppercase << std::setbase(base);
+ 			if (min_digits)
+@@ -203,6 +205,8 @@
+ #else
+
+ 				std::ostringstream ss;
++				// SVS: rethrow a failed allocation, as in parser.inl.
++				ss.exceptions(std::ios::badbit);
+ 				ss.imbue(std::locale::classic());
+ 				if (!relaxed_precision)
+ 					ss.precision(std::numeric_limits<T>::max_digits10);
