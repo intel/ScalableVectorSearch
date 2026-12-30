@@ -2875,7 +2875,7 @@ auto auto_dynamic_build(
 // Assembly
 namespace detail {
 template <typename Graph>
-void validate_loaded_graph(const Graph& graph, std::span<const SlotMetadata> status) {
+void validate_loaded_graph(Graph& graph, std::span<const SlotMetadata> status) {
     const size_t n = graph.n_nodes();
     if (status.size() != n) {
         throw ANNEXCEPTION("Loaded {} slot states for {} nodes", status.size(), n);
@@ -2887,21 +2887,24 @@ void validate_loaded_graph(const Graph& graph, std::span<const SlotMetadata> sta
             continue;
         }
         // get_node() clamps the degree for concurrent readers, hiding malformed rows.
-        const auto row = graph.raw_row(lib::narrow<typename Graph::index_type>(src));
+        auto row = graph.get_data().get_datum(src);
         const auto degree = row.front();
         if (degree > max_degree) {
             throw ANNEXCEPTION(
                 "Node {} has degree {} above the maximum {}", src, degree, max_degree
             );
         }
-        for (auto dst : row.subspan(1, degree)) {
+        // v0.6.0 could save links to Empty slots. Assembly clears their rows, and
+        // compaction assumes no incoming edges when it drops or reuses a slot.
+        auto neighbors = row.subspan(1, degree);
+        auto removed = std::ranges::remove_if(neighbors, [&](auto dst) {
             if (dst >= n) {
                 throw ANNEXCEPTION("Node {} has neighbor {} outside [0, {})", src, dst, n);
             }
-            // Compaction can drop or reuse a hole without repairing its incoming edges.
-            if (status[src] == SlotMetadata::Valid && status[dst] == SlotMetadata::Empty) {
-                throw ANNEXCEPTION("Node {} points to Empty slot {}", src, dst);
-            }
+            return status[dst] == SlotMetadata::Empty;
+        });
+        if (!removed.empty()) {
+            row.front() -= lib::narrow_cast<typename Graph::index_type>(removed.size());
         }
     }
 }

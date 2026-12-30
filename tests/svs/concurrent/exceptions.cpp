@@ -1042,8 +1042,11 @@ CATCH_TEST_CASE(
             CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("above the maximum"));
         }
         CATCH_SECTION("Valid slot with an Empty neighbor") {
-            graph.replace_node(index->entry_point(), std::vector<Idx>{hole});
-            CATCH_REQUIRE_THROWS_WITH(load(), ContainsSubstring("points to Empty slot"));
+            const auto entry = index->entry_point();
+            graph.replace_node(entry, std::vector<Idx>{hole});
+            auto loaded = load();
+            CATCH_REQUIRE(loaded.view_graph().get_node_degree(entry) == 0);
+            svs_test::check_exact_reverse_edges(loaded.view_graph());
         }
     }
 
@@ -1115,11 +1118,17 @@ CATCH_TEST_CASE(
             CATCH_SECTION("Valid slot with an Empty neighbor") {
                 const auto valid = std::ranges::find(status, cc::SlotMetadata::Valid);
                 CATCH_REQUIRE(valid != status.end());
-                graph.add_edge(svs::lib::narrow<Idx>(valid - status.begin()), hole);
+                const auto src = svs::lib::narrow<Idx>(valid - status.begin());
+                const auto entry = index->entry_point();
+                graph.replace_node(src, std::vector<Idx>{hole, entry});
+                graph.add_edge(entry, hole);
                 svs::lib::save_to_stream(graph, stream);
-                CATCH_REQUIRE_THROWS_WITH(
-                    load(), ContainsSubstring("points to Empty slot")
-                );
+                auto loaded = load();
+                const auto& repaired = loaded.view_graph();
+                CATCH_REQUIRE(repaired.get_node_degree(src) == 1);
+                CATCH_REQUIRE(repaired.has_edge(src, entry));
+                CATCH_REQUIRE(repaired.get_node_degree(entry) == 0);
+                svs_test::check_exact_reverse_edges(repaired);
             }
             CATCH_SECTION("Empty rows may retain stale edges") {
                 graph.get_data().get_datum(hole)[0] = kMaxDegree + 1;
