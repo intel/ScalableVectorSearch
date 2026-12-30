@@ -1548,6 +1548,8 @@ SVS_API svs_index_h svs_index_load(
 /// @param blocksize_bytes The block size in bytes for dynamic index loading (0 for default)
 /// @param out_err An optional error handle to capture errors
 /// @return A handle to the loaded dynamic index
+/// @error SVS_ERROR_INVALID_ARGUMENT if the loaded index dimension differs from
+///   the dimension configured in @p builder
 SVS_API svs_index_h svs_index_load_dynamic(
     svs_index_builder_h builder,
     const char* directory,
@@ -1564,6 +1566,8 @@ SVS_API svs_index_h svs_index_load_dynamic(
 /// @remarks The block parameters only affect the in-memory layout, not the on-disk
 /// format. The sync kind is not persisted with the index and must be passed on every load.
 /// @error SVS_ERROR_INVALID_ARGUMENT if @p params is invalid (see svs_dynamic_index_params)
+/// @error SVS_ERROR_INVALID_ARGUMENT if the loaded index dimension differs from
+///   the dimension configured in @p builder
 SVS_API svs_index_h svs_index_load_dynamic_ex(
     svs_index_builder_h builder,
     const char* directory,
@@ -1602,6 +1606,8 @@ SVS_API svs_index_h svs_index_load_stream(
 /// @remarks The native encoding carries no total length, so a load may read up to 64 KiB
 ///   past the end of the index. Callers embedding it in a larger stream must frame the
 ///   payload (e.g. with a length prefix) and bound reads to that frame.
+/// @error SVS_ERROR_INVALID_ARGUMENT if the loaded index dimension differs from
+///   the dimension configured in @p builder
 SVS_API svs_index_h svs_index_load_stream_dynamic(
     svs_index_builder_h builder,
     svs_stream_i stream,
@@ -1623,6 +1629,8 @@ SVS_API svs_index_h svs_index_load_stream_dynamic(
 ///   native encoding carries no total length, so a load may read up to 64 KiB past the end
 ///   of the index; frame the payload if embedding it in a larger stream.
 /// @error SVS_ERROR_INVALID_ARGUMENT if @p params is invalid (see svs_dynamic_index_params)
+/// @error SVS_ERROR_INVALID_ARGUMENT if the loaded index dimension differs from
+///   the dimension configured in @p builder
 SVS_API svs_index_h svs_index_load_stream_dynamic_ex(
     svs_index_builder_h builder,
     svs_stream_i stream,
