@@ -246,12 +246,21 @@ template <typename T> class HugepageAllocator {
     }
 
     [[nodiscard]] T* allocate(size_t n) {
+        // mmap cannot create a zero-length mapping. Use the regular allocator for
+        // empty arrays so they still have a pointer suitable for zero-length copies.
+        if (n == 0) {
+            return lib::Allocator<T>{}.allocate(0);
+        }
         return static_cast<T*>(
             detail::GenericHugepageAllocator().allocate(sizeof(T) * n, force_)
         );
     }
 
-    void deallocate(void* ptr, size_t SVS_UNUSED(n)) {
+    void deallocate(void* ptr, size_t n) {
+        if (n == 0) {
+            lib::Allocator<T>{}.deallocate(static_cast<T*>(ptr), 0);
+            return;
+        }
         detail::GenericHugepageAllocator::deallocate(ptr);
     }
 

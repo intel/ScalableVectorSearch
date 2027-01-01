@@ -422,6 +422,9 @@ class MutableVamanaIndex {
         max_candidates_ = build_parameters_.max_candidate_pool_size;
         prune_to_ = build_parameters_.prune_to;
         use_full_search_history_ = build_parameters_.use_full_search_history;
+        if (data_.size() == 0) {
+            return;
+        }
         // Perform graph construction.
         auto builder = VamanaBuilder(
             graph_,
@@ -439,7 +442,8 @@ class MutableVamanaIndex {
     }
 
     ///
-    /// Build a graph from scratch.
+    /// Build a graph from scratch. A dataset with known dimensions and zero rows
+    /// can be populated later with `add_points`.
     ///
     template <typename ExternalIds, typename ThreadPoolProto>
     MutableVamanaIndex(
@@ -452,7 +456,7 @@ class MutableVamanaIndex {
     )
         : graph_(Graph{data.size(), parameters.graph_max_degree})
         , data_(std::move(data))
-        , entry_point_{}
+        , entry_point_{0}
         , status_(data_.size(), SlotMetadata::Valid)
         , first_empty_{data_.size()}
         , translator_()
@@ -479,8 +483,11 @@ class MutableVamanaIndex {
         // Setup the initial translation of external to internal ids.
         translator_.insert(external_ids, threads::UnitRange<Idx>(0, external_ids.size()));
 
-        // Compute the entry point.
-        entry_point_.push_back(extensions::compute_entry_point(data_, threadpool_));
+        if (data_.size() == 0) {
+            return;
+        }
+        entry_point_[0] =
+            lib::narrow<Idx>(extensions::compute_entry_point(data_, threadpool_));
 
         // Perform graph construction.
         auto sp = get_search_parameters();
@@ -781,7 +788,7 @@ class MutableVamanaIndex {
                 query,
                 distance,
                 buffer,
-                vamana::EntryPointInitializer<Idx>{lib::as_const_span(entry_point_)},
+                vamana::EntryPointInitializer<Idx>{search_entry_points()},
                 builder,
                 prefetch_parameters,
                 EarlyStop{done, early}
@@ -1009,7 +1016,9 @@ class MutableVamanaIndex {
 
     ///
     /// @brief Add the points with the given external IDs to the dataset.
-    //
+    ///
+    /// If the index has no live points, the first added point becomes the entry point.
+    ///
     /// When `delete_entries` is called, a soft deletion is performed, marking the entries
     /// as `deleted`. When `consolidate` is called, the state of these deleted entries
     /// becomes `empty`. When `add_points` is called with the `reuse_empty` flag enabled,
@@ -1036,6 +1045,11 @@ class MutableVamanaIndex {
                 num_ids
             );
         }
+
+        if (num_points == 0) {
+            return {};
+        }
+        const bool was_empty = size() == 0;
 
         // Gather all empty slots.
         std::vector<size_t> slots{};
@@ -1085,6 +1099,11 @@ class MutableVamanaIndex {
         copy_points(points, slots);
         clear_lists(slots);
 
+        // The first slot may be nonzero when deleted points still occupy the graph.
+        if (was_empty) {
+            entry_point_[0] = lib::narrow<Idx>(slots.front());
+        }
+
         // Patch in the new neighbors.
         auto parameters = VamanaBuildParameters{
             alpha_,
@@ -1112,9 +1131,7 @@ class MutableVamanaIndex {
             status_[i] = SlotMetadata::Valid;
         }
 
-        if (!slots.empty()) {
-            first_empty_ = std::max(first_empty_, slots.back() + 1);
-        }
+        first_empty_ = std::max(first_empty_, slots.back() + 1);
         return slots;
     }
 
@@ -1150,6 +1167,11 @@ class MutableVamanaIndex {
     }
 
   private:
+    // Serialization always stores one entry point. An empty index has none to visit.
+    std::span<const Idx> search_entry_points() const {
+        return size() == 0 ? std::span<const Idx>{} : lib::as_const_span(entry_point_);
+    }
+
     void delete_entry(size_t i) {
         SlotMetadata& meta = getindex(status_, i);
         assert(meta == SlotMetadata::Valid);
@@ -1282,10 +1304,8 @@ class MutableVamanaIndex {
         }
         status_.resize(max_index);
 
-        // Update entry points.
-        for (auto& ep : entry_point_) {
-            ep = old_to_new_id_map.at(ep);
-        }
+        // An empty graph has no entry point to remap.
+        entry_point_[0] = max_index == 0 ? 0 : old_to_new_id_map.at(entry_point());
     }
 
     ///// Threading Interface
@@ -1347,6 +1367,11 @@ class MutableVamanaIndex {
 
     ///// Mutation
     void consolidate() {
+        if (size() == 0) {
+            std::fill(status_.begin(), status_.end(), SlotMetadata::Empty);
+            entry_point_[0] = 0;
+            return;
+        }
         auto check_is_deleted = [&](size_t i) { return this->is_deleted(i); };
         std::function<bool(size_t)> valid = [&](size_t i) {
             return !(this->is_deleted(i));
@@ -1504,7 +1529,7 @@ class MutableVamanaIndex {
     /// This function is meant to provide a means for implementing experimental algorithms
     /// on the contained data structures.
     template <typename F> void experimental_escape_hatch(F&& f) const {
-        std::invoke(SVS_FWD(f), graph_, data_, distance_, lib::as_const_span(entry_point_));
+        std::invoke(SVS_FWD(f), graph_, data_, distance_, search_entry_points());
     }
 
     /////
@@ -1753,7 +1778,8 @@ auto auto_dynamic_build(
     auto threadpool = threads::as_threadpool(std::move(threadpool_proto));
     auto data = svs::detail::dispatch_load(SVS_FWD(data_proto), threadpool);
     auto external_ids = svs::detail::dispatch_load(SVS_FWD(external_ids_proto), threadpool);
-    auto entry_point = extensions::compute_entry_point(data, threadpool);
+    auto entry_point =
+        data.size() == 0 ? 0 : extensions::compute_entry_point(data, threadpool);
 
     // Perform graph construction.
     auto verified_parameters = parameters;

@@ -62,6 +62,12 @@ static_assert(std::is_same_v<typename Traits::is_always_equal, std::true_type>);
 CATCH_TEST_CASE("Testing Allocator", "[allocators]") {
     CATCH_SECTION("Testing `HugepageAllocator`") {
         constexpr size_t num_elements = 1024;
+        CATCH_SECTION("Empty allocations do not map pages") {
+            auto allocator = svs::HugepageAllocator<float>{true};
+            auto* ptr = allocator.allocate(0);
+            CATCH_REQUIRE(svs::detail::GenericHugepageAllocator::get_allocations().empty());
+            allocator.deallocate(ptr, 0);
+        }
         CATCH_SECTION("Basic Behavior") {
             {
                 auto v = std::vector<size_t, svs::HugepageAllocator<size_t>>(num_elements);
