@@ -38,6 +38,7 @@
 // stl
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -656,6 +657,13 @@ template <bool Concurrent> class IDTranslatorBase {
         // Now that we've more-or-less validated the metadata, time to start loading
         // the points.
         auto resolved = table.resolve_at("filename");
+        // An empty translation has no ID pairs to write. Only accept an empty file
+        // when the metadata agrees, since open_read rejects zero-length files.
+        if (lib::load_at<size_t>(table, "num_points") == 0 &&
+            std::filesystem::is_regular_file(resolved) &&
+            std::filesystem::is_empty(resolved)) {
+            return {};
+        }
         auto is = lib::open_read(resolved);
         return IDTranslatorBase::load(table, is);
     }

@@ -627,6 +627,112 @@ CATCH_TEST_CASE("Vamana Cancelled Search", "[graph_index][dynamic_index][cancel]
     }
 }
 
+CATCH_TEST_CASE(
+    "Build and populate an empty DynamicVamana",
+    "[graph_index][dynamic_index][empty_dynamic_vamana]"
+) {
+    using Data = svs::data::BlockedData<float>;
+    using Distance = svs::distance::DistanceL2;
+    const svs::index::vamana::VamanaBuildParameters parameters{1.2f, 8, 10, 20, 8, true};
+    const auto ids = std::vector<size_t>{};
+    auto points = svs::data::SimpleData<float>(1, 2);
+    points.set_datum(0, std::vector<float>{1, 2});
+
+    CATCH_SECTION("Direct construction") {
+        auto index = svs::index::vamana::MutableVamanaIndex(
+            parameters, Data(0, 2), ids, Distance(), 1
+        );
+        CATCH_REQUIRE(index.size() == 0);
+        CATCH_REQUIRE(index.dimensions() == 2);
+        auto empty = svs::data::SimpleData<float>(0, 2);
+        CATCH_REQUIRE_THROWS_AS(
+            index.add_points(empty.cview(), std::vector<size_t>{42}), svs::ANNException
+        );
+        CATCH_REQUIRE(index.add_points(empty.cview(), ids).empty());
+        auto results = svs::QueryResult<size_t>(1, 1);
+        const svs::index::vamana::VamanaSearchParameters sp{{1, 1}, false, 0, 0};
+        CATCH_REQUIRE(index.search(results.view(), points.cview(), sp));
+        CATCH_REQUIRE(results.index(0, 0) == std::numeric_limits<size_t>::max());
+        index.add_points(points.cview(), std::vector<size_t>{42});
+        CATCH_REQUIRE(index.search(results.view(), points.cview(), sp));
+        CATCH_REQUIRE(results.index(0, 0) == 42);
+    }
+
+    CATCH_SECTION("Save and load before the first insertion") {
+        auto index =
+            svs::DynamicVamana::build<float>(parameters, Data(0, 2), ids, Distance(), 1);
+        std::stringstream stream;
+        index.save(stream);
+        auto loaded = svs::DynamicVamana::assemble<float, Data>(stream, Distance(), 1);
+        CATCH_REQUIRE(loaded.size() == 0);
+        CATCH_REQUIRE(loaded.dimensions() == 2);
+        loaded.add_points(points.cview(), std::vector<size_t>{42});
+        CATCH_REQUIRE(loaded.search(points.cview(), 1).index(0, 0) == 42);
+    }
+}
+
+CATCH_TEST_CASE(
+    "Repopulate DynamicVamana after deleting every point",
+    "[graph_index][dynamic_index][empty_dynamic_vamana]"
+) {
+    const svs::index::vamana::VamanaBuildParameters parameters{1.2f, 8, 10, 20, 8, true};
+    const svs::index::vamana::VamanaSearchParameters sp{{3, 3}, false, 0, 0};
+    auto data = svs::data::BlockedData<float>(2, 2);
+    data.set_datum(0, std::vector<float>{0, 0});
+    data.set_datum(1, std::vector<float>{1, 0});
+    const auto ids = std::vector<size_t>{42, 87};
+    auto index = svs::index::vamana::MutableVamanaIndex(
+        parameters, std::move(data), ids, svs::distance::DistanceL2(), 1
+    );
+    auto queries = svs::data::SimpleData<float>(1, 2);
+    queries.set_datum(0, std::vector<float>{0, 0});
+    auto results = svs::QueryResult<size_t>(1, 3);
+    CATCH_REQUIRE(index.search(results.view(), queries.cview(), sp));
+    CATCH_REQUIRE(results.index(0, 0) == 42);
+    index.delete_entries(ids);
+    CATCH_REQUIRE(index.size() == 0);
+
+    bool reuse_empty = false;
+    CATCH_SECTION("Before consolidation") {
+        CATCH_REQUIRE_THROWS_AS(index.compact(), std::logic_error);
+    }
+    CATCH_SECTION("Reuse consolidated slots") {
+        index.consolidate();
+        reuse_empty = true;
+    }
+    CATCH_SECTION("After compaction") {
+        index.consolidate();
+        index.compact();
+        CATCH_REQUIRE(index.view_data().size() == 0);
+    }
+
+    CATCH_REQUIRE(index.search(results.view(), queries.cview(), sp));
+    const auto marker = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < results.n_neighbors(); ++i) {
+        CATCH_REQUIRE(results.index(0, i) == marker);
+    }
+    auto range = svs::RangeQueryResult<size_t>{};
+    CATCH_REQUIRE(index.range_search(
+        range, queries.cview(), 100.0f, svs::index::vamana::no_result_limit, sp
+    ));
+    CATCH_REQUIRE(range.n_queries() == 1);
+    CATCH_REQUIRE(range.n_results() == 0);
+
+    auto points = svs::data::SimpleData<float>(2, 2);
+    points.set_datum(0, std::vector<float>{5, 0});
+    points.set_datum(1, std::vector<float>{0, 2});
+    const auto slots = index.add_points(points.cview(), ids, reuse_empty);
+    CATCH_REQUIRE(index.entry_point() == slots.front());
+    index.consolidate();
+    index.compact();
+    index.debug_check_invariants(false);
+    CATCH_REQUIRE(index.search(results.view(), queries.cview(), sp));
+    CATCH_REQUIRE(results.index(0, 0) == 87);
+    CATCH_REQUIRE(results.distance(0, 0) == 4.0f);
+    CATCH_REQUIRE(results.index(0, 1) == 42);
+    CATCH_REQUIRE(results.index(0, 2) == marker);
+}
+
 // The entry point reaches only a few of the points: a search pads its row instead of
 // filling it with points the graph does not lead to.
 CATCH_TEST_CASE("Vamana Search Of A Disconnected Graph", "[graph_index][dynamic_index]") {

@@ -500,6 +500,14 @@ CATCH_TEMPLATE_TEST_CASE(
         /// Saving and loading
         ///
 
+        CATCH_SECTION("Saving and reloading an empty translation") {
+            svs_test::prepare_temp_directory();
+            auto tempdir = svs_test::temp_directory();
+            svs::lib::save_to_disk(Translator{}, tempdir);
+            auto reloaded = svs::lib::load_from_disk<Translator>(tempdir);
+            CATCH_REQUIRE(reloaded.size() == 0);
+        }
+
         CATCH_SECTION("Saving and Reloading") {
             svs_test::prepare_temp_directory();
             auto tempdir = svs_test::temp_directory();
